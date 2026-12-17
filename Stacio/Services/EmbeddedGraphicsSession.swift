@@ -6,6 +6,45 @@ public enum GraphicsPixelFormat: Equatable {
     case bgra8Unorm
 }
 
+protocol DesktopFrameSource: AnyObject {
+    func setDisplayUpdateHandler(_ handler: @escaping () -> Void)
+    func takeDisplayFrame() -> DesktopFrameUpdate?
+}
+
+// Protected by each session's stateLock. Request exactly one main-queue wakeup
+// per burst. A resize or a transition back from throttling needs a full copy.
+private struct DesktopDamage {
+    var handler: (() -> Void)?
+    private var region = CGRect.null
+    private var needsFullFrame = true
+
+    mutating func reset() {
+        region = .null
+        needsFullFrame = true
+    }
+
+    mutating func add(_ patch: CGRect) -> (() -> Void)? {
+        let first = region.isNull
+        region = region.union(patch)
+        return first ? handler : nil
+    }
+
+    mutating func take(_ frame: @autoclosure () -> GraphicsFrame) -> DesktopFrameUpdate? {
+        guard !region.isNull else { return nil }
+        let snapshot = frame()
+        let changed = needsFullFrame
+            ? CGRect(x: 0, y: 0, width: snapshot.width, height: snapshot.height) : region
+        region = .null
+        needsFullFrame = false
+        return DesktopFrameUpdate(frame: snapshot, changedRegion: changed)
+    }
+}
+
+struct DesktopFrameUpdate {
+    let frame: GraphicsFrame
+    let changedRegion: CGRect
+}
+
 public struct GraphicsFrame: Equatable {
     public let width: Int
     public let height: Int
@@ -69,6 +108,19 @@ public protocol EmbeddedGraphicsSession: AnyObject {
     func start() throws
     func stop()
     func sendInput(_ event: GraphicsInputEvent)
+    func setDisplayRefreshRate(_ framesPerSecond: Int)
+}
+
+public extension EmbeddedGraphicsSession {
+    func setDisplayRefreshRate(_ framesPerSecond: Int) {}
+}
+
+enum DesktopRefreshRate {
+    static let maximum = 240
+
+    static func limit(_ fps: Int) -> Int {
+        min(maximum, max(1, fps))
+    }
 }
 
 // MARK: - Lifecycle 协议（VNC/RDP 等需要连接状态通知的会话）
@@ -100,23 +152,32 @@ public extension EmbeddedGraphicsSessionLifecycle {
     func setClipboardSynchronizationEnabled(_ enabled: Bool) {}
 }
 
-private struct GraphicsPasteboardSnapshot {
-    let changeCount: Int
-    let text: String?
-}
+struct GraphicsPasteboardReader {
+    struct Snapshot {
+        let changeCount: Int
+        let text: String?
+    }
 
-private func generalPasteboardSnapshot() -> GraphicsPasteboardSnapshot {
-    let readSnapshot = {
-        let pasteboard = NSPasteboard.general
-        return GraphicsPasteboardSnapshot(
-            changeCount: pasteboard.changeCount,
-            text: pasteboard.string(forType: .string)
-        )
+    var source: () -> NSPasteboard = { .general }
+
+    var changeCount: Int { read { $0.changeCount } }
+
+    func snapshot(ifChangedSince previous: Int) -> Snapshot? {
+        read { pasteboard in
+            let count = pasteboard.changeCount
+            // Querying types or materializing a promised string can involve
+            // another process. Unchanged clipboard contents need neither.
+            guard count != previous else { return nil }
+            let text = pasteboard.types?.contains(.fileURL) == true ? nil : pasteboard.string(forType: .string)
+            guard pasteboard.changeCount == count else { return nil }
+            return Snapshot(changeCount: count, text: text)
+        }
     }
-    if Thread.isMainThread {
-        return readSnapshot()
+
+    private func read<T>(_ body: (NSPasteboard) -> T) -> T {
+        if Thread.isMainThread { return body(source()) }
+        return DispatchQueue.main.sync { body(source()) }
     }
-    return DispatchQueue.main.sync(execute: readSnapshot)
 }
 
 struct VNCAdapterLineBuffer {
@@ -174,23 +235,64 @@ struct VNCAdapterLineBuffer {
 }
 
 final class VNCSerializedLineWriter: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "stacio.vnc.input", qos: .userInitiated)
     private let lock = NSLock()
     private let writeOperation: (Data) throws -> Void
+    private var pendingBytes = 0
+    private var pendingLines = 0
+    private var finished = false
 
     init(writeOperation: @escaping (Data) throws -> Void) {
         self.writeOperation = writeOperation
     }
 
-    func write(_ data: Data) {
+    // The adapter only drains stdin once its handshake completes. A full
+    // pipe must not block AppKit, or accumulate unbounded input in memory.
+    @discardableResult
+    func write(_ data: Data, ifCurrent: @escaping () -> Bool = { true }) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        try? writeOperation(data)
+        guard !finished, pendingLines < 4096, data.count <= 8 * 1024 * 1024 - pendingBytes else {
+            return false
+        }
+        pendingBytes += data.count
+        pendingLines += 1
+        queue.async { [self] in
+            defer {
+                lock.withLock {
+                    pendingBytes -= data.count
+                    pendingLines -= 1
+                }
+            }
+            guard !lock.withLock({ finished }), ifCurrent() else { return }
+            try? writeOperation(data)
+        }
+        return true
+    }
+
+    func finish(sendClose: Bool = false) {
+        lock.withLock {
+            guard !finished else { return }
+            finished = true
+            if sendClose {
+                queue.async { [self] in try? writeOperation(Data("{\"type\":\"close\"}\n".utf8)) }
+            }
+        }
     }
 }
 
 // MARK: - VNC 会话实现
 
-public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle {
+private final class VNCForwardLifetime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lease: DesktopForwardLease?
+
+    init(_ lease: DesktopForwardLease) { self.lease = lease }
+
+    func finish() { lock.withLock { lease = nil } }
+}
+
+public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle, DesktopFrameSource {
     private static let maximumDesktopDimension = 8_192
     private static let maximumClipboardBytes = 1_048_576
     private static let maximumAdapterLineBytes = 96 * 1024 * 1024
@@ -227,6 +329,7 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
 
     private let host: String
     private let port: UInt16
+    private let desktopForwardID: String?
     private let password: String?
     private let quality: Int
     private let maxFps: Int
@@ -243,6 +346,23 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
     private var canvasWidth: Int = 0
     private var canvasHeight: Int = 0
     private var canvasBytesPerRow: Int = 0
+    private var frameDeliveryPending = false
+    private var batchDamage = CGRect.null
+    private var displayDamage = DesktopDamage()
+
+    func setDisplayUpdateHandler(_ handler: @escaping () -> Void) {
+        stateLock.lock()
+        displayDamage.handler = handler
+        displayDamage.reset()
+        stateLock.unlock()
+    }
+
+    func takeDisplayFrame() -> DesktopFrameUpdate? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !isStopped, let frame = latestFrameValue else { return nil }
+        return displayDamage.take(frame)
+    }
     private let stateLock = NSLock()
     private var isStopped = false
     private var hasConnected = false
@@ -254,22 +374,31 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
     private var pasteboardTimer: DispatchSourceTimer?
     private let pasteboardLock = NSLock()
     private let pasteboardQueue = DispatchQueue(label: "stacio.vnc.pasteboard")
+    var pasteboardReader = GraphicsPasteboardReader()
     private var currentPointerButtons: Int = 0
+
+    public func setDisplayRefreshRate(_ framesPerSecond: Int) {
+        guard sessionIsActive else { return }
+        let fps = min(maxFps, DesktopRefreshRate.limit(framesPerSecond))
+        sendJSON(["type": "display_refresh", "fps": fps])
+    }
 
     public init(
         host: String,
         port: UInt16,
         password: String?,
         quality: Int = 7,
-        maxFps: Int = 30,
+        maxFps: Int = 240,
         adapterExecutablePath: String,
-        appLog: StacioLogWriting? = StacioLogStore.shared
+        appLog: StacioLogWriting? = StacioLogStore.shared,
+        desktopForwardID: String? = nil
     ) {
         self.host = host
         self.port = port
+        self.desktopForwardID = desktopForwardID
         self.password = password
         self.quality = max(1, min(10, quality))
-        self.maxFps = max(1, min(60, maxFps))
+        self.maxFps = DesktopRefreshRate.limit(maxFps)
         self.adapterExecutablePath = adapterExecutablePath
         self.appLog = appLog
         self.stdoutLineBuffer = VNCAdapterLineBuffer(
@@ -290,20 +419,30 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
 
-        process.executableURL = URL(fileURLWithPath: adapterExecutablePath)
-        process.arguments = buildLaunchArguments()
-        if let password, !password.isEmpty {
-            process.environment = ProcessInfo.processInfo.environment.merging(
-                ["STACIO_VNC_PASSWORD": password]
-            ) { _, sessionValue in
-                sessionValue
-            }
+        let forward: DesktopForwardLease?
+        do {
+            forward = try desktopForwardID.map { try acquireDesktopForward(runtimeId: $0) }
+        } catch TunnelError.InvalidTransition {
+            throw DesktopRouteError.stopped
+        } catch TunnelError.SshFailed {
+            throw DesktopRouteError.connectionFailed("SSH 网关正在重连，请在隧道恢复后重试。")
         }
+        let connectHost = forward == nil ? host : "127.0.0.1"
+        let connectPort = forward?.port() ?? port
+        process.executableURL = URL(fileURLWithPath: adapterExecutablePath)
+        process.arguments = buildLaunchArguments(host: connectHost, port: connectPort)
+        var environment = ProcessInfo.processInfo.environment
+        environment["STACIO_VNC_PASSWORD"] = password.flatMap { $0.isEmpty ? nil : $0 }
+        process.environment = environment
         process.standardInput = stdinPipe
         process.standardOutput = stdoutPipe
         process.standardError = FileHandle.standardError
 
-        process.terminationHandler = { [weak self] terminated in
+        let forwardLifetime = forward.map(VNCForwardLifetime.init)
+        process.terminationHandler = { [weak self, forwardLifetime] terminated in
+            // The child may not have dialed yet when Stop is pressed. Never
+            // release its port to another process while it is still alive.
+            forwardLifetime?.finish()
             let code = terminated.terminationStatus
             self?.appLog?.append(
                 level: code == 0 ? .info : .error,
@@ -320,10 +459,14 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
             }
         }
 
+        guard forward?.isReady() != false else {
+            throw DesktopRouteError.connectionFailed("桌面隧道不可用，请在隧道恢复后重试。")
+        }
         try process.run()
 
         self.process = process
         self.stdinPipe = stdinPipe
+        _ = fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         self.stdinWriter = VNCSerializedLineWriter { data in
             try stdinPipe.fileHandleForWriting.write(contentsOf: data)
         }
@@ -360,17 +503,18 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
 
         stopPasteboardMonitor()
 
-        sendJSON(["type": "close"])
-
-        let process = self.process
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
-            if process?.isRunning == true {
-                process?.terminate()
-            }
-        }
+        stdinWriter?.finish(sendClose: true)
+        terminateAdapterIfNeeded()
 
         if !connected {
             onDisconnected?("会话已停止")
+        }
+    }
+
+    private func terminateAdapterIfNeeded() {
+        guard let process else { return }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+            if process.isRunning { process.terminate() }
         }
     }
 
@@ -473,7 +617,7 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
 
     // MARK: - 启动参数
 
-    private func buildLaunchArguments() -> [String] {
+    private func buildLaunchArguments(host: String, port: UInt16) -> [String] {
         var args: [String] = ["\(host):\(port)"]
         args.append(contentsOf: ["--quality", "\(quality)"])
         args.append(contentsOf: ["--max-fps", "\(maxFps)"])
@@ -529,7 +673,7 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
                       self.sessionIsActive,
                       self.isClipboardSynchronizationEnabled else { return }
                 self.onClipboard?(text)
-                let newCount = generalPasteboardSnapshot().changeCount
+                let newCount = self.pasteboardReader.changeCount
                 self.pasteboardLock.lock()
                 self.lastPasteboardChangeCount = newCount
                 self.pasteboardLock.unlock()
@@ -546,16 +690,21 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
             onNetworkStatus?(rttMs, mode)
         case "error":
             let message = json["message"] as? String ?? "未知错误"
-            handleAdapterError(message: message)
+            handleAdapterError(message: sanitizedAdapterMessage(message))
         case "disconnected":
             let reason = json["reason"] as? String ?? "连接断开"
-            handleDisconnected(reason: reason)
+            handleDisconnected(reason: sanitizedAdapterMessage(reason))
         default:
             break
         }
     }
 
     // MARK: - 事件处理
+
+    private func sanitizedAdapterMessage(_ message: String) -> String {
+        guard let password, !password.isEmpty else { return message }
+        return message.replacingOccurrences(of: password, with: "<redacted>")
+    }
 
     private func handleConnected(width: Int, height: Int, name: String) {
         guard let layout = Self.canvasLayout(width: width, height: height) else { return }
@@ -572,6 +721,7 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         canvasWidth = width
         canvasHeight = height
         canvasBytesPerRow = layout.bytesPerRow
+        batchDamage = .null
         canvas = [UInt8](repeating: 0, count: layout.byteCount)
         onConnected?(width, height, name)
     }
@@ -596,6 +746,7 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         canvasWidth = width
         canvasHeight = height
         canvasBytesPerRow = layout.bytesPerRow
+        batchDamage = CGRect(x: 0, y: 0, width: width, height: height)
         canvas = resizedCanvas
     }
 
@@ -633,6 +784,7 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
               let jpegData = Data(base64Encoded: dataBase64)
         else { return }
         applyJPEGToCanvas(jpegData, x: x, y: y, width: w, height: h)
+        batchDamage = batchDamage.union(CGRect(x: x, y: y, width: w, height: h))
         if json["batch_end"] as? Bool != false {
             deliverCanvasFrame()
         }
@@ -731,6 +883,8 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         lifecycleStateValue = .disconnected(reason: reason)
         stateLock.unlock()
 
+        stdinWriter?.finish()
+        terminateAdapterIfNeeded()
         stopPasteboardMonitor()
         onDisconnected?(reason)
     }
@@ -747,6 +901,8 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         lifecycleStateValue = .disconnected(reason: message)
         stateLock.unlock()
 
+        stdinWriter?.finish()
+        terminateAdapterIfNeeded()
         stopPasteboardMonitor()
         appLog?.append(
             level: .error,
@@ -768,6 +924,7 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         }
         stateLock.unlock()
 
+        stdinWriter?.finish()
         stdoutPipe?.fileHandleForReading.readabilityHandler = nil
         stopPasteboardMonitor()
 
@@ -829,16 +986,31 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
             stateLock.unlock()
             return
         }
+        let firstFrame = latestFrameValue == nil
+        let resized = latestFrameValue?.width != frame.width || latestFrameValue?.height != frame.height
         latestFrameValue = frame
+        let patch = batchDamage
+        batchDamage = .null
+        if !resized, displayDamage.handler != nil {
+            let wake = displayDamage.add(patch)
+            stateLock.unlock()
+            wake?()
+            return
+        }
+        displayDamage.reset()
+        // Decoding runs on the stdout queue. If AppKit is busy, keep a single
+        // pending callback instead of retaining every Retina-sized snapshot.
+        let needsDelivery = !frameDeliveryPending
+        if !firstFrame { frameDeliveryPending = true }
         stateLock.unlock()
-        if Thread.isMainThread {
-            guard sessionIsActive else { return }
-            onFrame?(frame)
-        } else {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.sessionIsActive else { return }
-                self.onFrame?(frame)
-            }
+        guard needsDelivery else { return }
+        DispatchQueue.main.async { [weak self, initial = firstFrame ? frame : nil] in
+            guard let self else { return }
+            self.stateLock.lock()
+            if initial == nil { self.frameDeliveryPending = false }
+            let current = self.isStopped ? nil : initial ?? self.latestFrameValue
+            self.stateLock.unlock()
+            if let current { self.onFrame?(current) }
         }
     }
 
@@ -846,7 +1018,7 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
 
     private func startPasteboardMonitor() {
         stopPasteboardMonitor()
-        let initialChangeCount = generalPasteboardSnapshot().changeCount
+        let initialChangeCount = pasteboardReader.changeCount
         let timer = DispatchSource.makeTimerSource(queue: pasteboardQueue)
         timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
         timer.setEventHandler { [weak self] in
@@ -874,14 +1046,14 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
 
     private func checkPasteboard() {
         guard sessionIsActive, isClipboardSynchronizationEnabled else { return }
-        let snapshot = generalPasteboardSnapshot()
-        pasteboardLock.lock()
-        let didChange = snapshot.changeCount != lastPasteboardChangeCount
-        if didChange {
+        let previous = pasteboardLock.withLock { lastPasteboardChangeCount }
+        guard let snapshot = pasteboardReader.snapshot(ifChangedSince: previous) else { return }
+        let accepted = pasteboardLock.withLock {
+            guard lastPasteboardChangeCount == previous, pasteboardTimer != nil else { return false }
             lastPasteboardChangeCount = snapshot.changeCount
+            return true
         }
-        pasteboardLock.unlock()
-        guard didChange,
+        guard accepted,
               let text = snapshot.text,
               !text.isEmpty,
               Self.clipboardTextFits(text)
@@ -890,7 +1062,10 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         sendJSON([
             "type": "clipboard",
             "text": text
-        ])
+        ], ifCurrent: { [weak self] in
+            guard let self, self.isClipboardSynchronizationEnabled else { return false }
+            return self.pasteboardLock.withLock { self.lastPasteboardChangeCount == snapshot.changeCount }
+        })
     }
 
     private static func clipboardTextFits(_ text: String) -> Bool {
@@ -921,12 +1096,14 @@ public final class EmbeddedVNCGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         }
     }
 
-    private func sendJSON(_ payload: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
-              let line = String(data: data, encoding: .utf8)
-        else { return }
-        let lineData = Data((line + "\n").utf8)
-        stdinWriter?.write(lineData)
+    private func sendJSON(_ payload: [String: Any], ifCurrent: @escaping () -> Bool = { true }) {
+        guard let stdinWriter, var data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        data.append(0x0A)
+        if !stdinWriter.write(data, ifCurrent: ifCurrent) {
+            // Dropping a key-up or mouse-up would leave the remote desktop
+            // in an unknown input state. End this attachment explicitly.
+            handleAdapterError(message: "VNC 输入积压过多，请重新连接。")
+        }
     }
 
     private var sessionIsActive: Bool {
@@ -1066,7 +1243,8 @@ public protocol EmbeddedVNCGraphicsSessionFactory: AnyObject {
         quality: Int,
         maxFps: Int,
         adapterExecutablePath: String,
-        appLog: StacioLogWriting?
+        appLog: StacioLogWriting?,
+        desktopForwardID: String?
     ) -> EmbeddedGraphicsSessionLifecycle
 }
 
@@ -1080,7 +1258,8 @@ public final class DefaultEmbeddedVNCGraphicsSessionFactory: EmbeddedVNCGraphics
         quality: Int,
         maxFps: Int,
         adapterExecutablePath: String,
-        appLog: StacioLogWriting?
+        appLog: StacioLogWriting?,
+        desktopForwardID: String?
     ) -> EmbeddedGraphicsSessionLifecycle {
         EmbeddedVNCGraphicsSession(
             host: host,
@@ -1089,7 +1268,8 @@ public final class DefaultEmbeddedVNCGraphicsSessionFactory: EmbeddedVNCGraphics
             quality: quality,
             maxFps: maxFps,
             adapterExecutablePath: adapterExecutablePath,
-            appLog: appLog
+            appLog: appLog,
+            desktopForwardID: desktopForwardID
         )
     }
 }
@@ -1098,7 +1278,24 @@ public final class DefaultEmbeddedVNCGraphicsSessionFactory: EmbeddedVNCGraphics
 // RDP 使用进程内 IronRDP 会话：帧、指针、键鼠和文本剪贴板均通过
 // UniFFI 与图形面板双向桥接，不依赖外部 RDP 窗口。
 
-public struct EmbeddedRDPSessionOptions: Equatable {
+struct RDPCertificateChallenge: Equatable {
+    let issue: RdpCertificateIssue
+    let sha256: Data
+    let host: String
+    let port: UInt16
+
+    var reason: String {
+        switch issue {
+        case .unknownIssuer: return "系统不信任此远程桌面证书的签发者。"
+        case .nameMismatch: return "证书中的名称与远程桌面地址不一致。"
+        case .changed: return "服务器提供的证书与此标签页之前信任的证书不同。"
+        }
+    }
+}
+
+public struct EmbeddedRDPSessionOptions: Equatable, CustomDebugStringConvertible {
+    public var debugDescription: String { "EmbeddedRDPSessionOptions(security: \(security), size: \(width)x\(height))" }
+    public let desktopForwardID: String?
     public let host: String
     public let port: UInt16
     public let user: String
@@ -1107,12 +1304,18 @@ public struct EmbeddedRDPSessionOptions: Equatable {
     public let width: Int
     public let height: Int
     public let quality: Int
+    public let scalePercent: UInt32
+    public let fitsWindow: Bool
     public let ignoreCert: Bool
+    public let certificatePin: Data?
     public let security: RDPSecurityType
     public let drive: String?  // "name:localpath"
+    var selectedDrive: ValidatedRDPDrive?
+    public let usbDevices: [RdpUsbSelection]
 
     public init(
         host: String,
+        desktopForwardID: String? = nil,
         port: UInt16,
         user: String,
         password: String,
@@ -1120,10 +1323,15 @@ public struct EmbeddedRDPSessionOptions: Equatable {
         width: Int = 1280,
         height: Int = 800,
         quality: Int = 7,
+        scalePercent: UInt32 = 100,
+        fitsWindow: Bool = true,
         ignoreCert: Bool = false,
+        certificatePin: Data? = nil,
         security: RDPSecurityType = .nla,
-        drive: String? = nil
+        drive: String? = nil,
+        usbDevices: [RdpUsbSelection] = []
     ) {
+        self.desktopForwardID = desktopForwardID
         self.host = host
         self.port = port
         self.user = user
@@ -1132,9 +1340,13 @@ public struct EmbeddedRDPSessionOptions: Equatable {
         self.width = width
         self.height = height
         self.quality = max(1, min(10, quality))
+        self.scalePercent = min(500, max(100, scalePercent))
+        self.fitsWindow = fitsWindow
         self.ignoreCert = ignoreCert
+        self.certificatePin = certificatePin
         self.security = security
         self.drive = drive
+        self.usbDevices = usbDevices
     }
 }
 
@@ -1192,19 +1404,37 @@ public enum EmbeddedRDPGraphicsSessionError: Error, Equatable, LocalizedError {
 struct ValidatedRDPDrive: Equatable {
     let name: String
     let localPath: String
+    let device: UInt64
+    let inode: UInt64
+
+    func matchesDirectory(_ other: Self) -> Bool {
+        device == other.device && inode == other.inode && localPath == other.localPath
+    }
 }
 
 struct RDPAdaptiveQualityState: Equatable {
     private(set) var desiredQuality: Int
     private(set) var effectiveQuality: Int
-    private(set) var effectiveMaxFPS: Int
+    private(set) var displayFPS: Int
     private var networkMode = "normal"
 
-    init(desiredQuality: Int) {
+    var effectiveMaxFPS: Int {
+        switch effectiveQuality {
+        case ...3: return min(displayFPS, 8)
+        case ...6: return min(displayFPS, 15)
+        default: return displayFPS
+        }
+    }
+
+    init(desiredQuality: Int, displayFPS: Int = 30) {
+        self.displayFPS = DesktopRefreshRate.limit(displayFPS)
         let quality = Self.clamp(desiredQuality)
         self.desiredQuality = quality
         self.effectiveQuality = quality
-        self.effectiveMaxFPS = Self.maxFPS(forQuality: quality)
+    }
+
+    mutating func setDisplayRefreshRate(_ fps: Int) {
+        displayFPS = DesktopRefreshRate.limit(fps)
     }
 
     @discardableResult
@@ -1227,13 +1457,10 @@ struct RDPAdaptiveQualityState: Equatable {
         switch networkMode {
         case "poor":
             effectiveQuality = min(desiredQuality, 5)
-            effectiveMaxFPS = min(Self.maxFPS(forQuality: desiredQuality), 15)
         case "very_poor":
             effectiveQuality = min(desiredQuality, 2)
-            effectiveMaxFPS = min(Self.maxFPS(forQuality: desiredQuality), 8)
         default:
             effectiveQuality = desiredQuality
-            effectiveMaxFPS = Self.maxFPS(forQuality: desiredQuality)
         }
         return effectiveQuality != previousQuality
     }
@@ -1241,18 +1468,10 @@ struct RDPAdaptiveQualityState: Equatable {
     private static func clamp(_ quality: Int) -> Int {
         max(1, min(10, quality))
     }
-
-    private static func maxFPS(forQuality quality: Int) -> Int {
-        switch quality {
-        case ...3: return 8
-        case ...6: return 15
-        default: return 30
-        }
-    }
 }
 
-public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle {
-    private static let maximumDesktopDimension = 8_192
+public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle, DesktopFrameSource {
+    static let maximumDesktopDimension = 8_192
     private static let maximumClipboardUTF16CodeUnits = (1_048_576 - 2) / 2
     public var onFrame: ((GraphicsFrame) -> Void)?
     public var onPointerPosition: ((_ x: Int, _ y: Int) -> Void)?
@@ -1271,7 +1490,7 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
     public var latestFrame: GraphicsFrame? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return latestFrameValue
+        return frameCanvasWidth > 0 ? canvasSnapshotLocked() : nil
     }
     public var isClipboardSynchronizationEnabled: Bool {
         stateLock.lock()
@@ -1280,9 +1499,19 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
     }
 
     private let options: EmbeddedRDPSessionOptions
+    private var initialDriveInvalid = false
+    // A fast TLS failure can arrive before the pane binds its callbacks.
+    private var certificateChallengeValue: RDPCertificateChallenge?
+    var certificateChallenge: RDPCertificateChallenge? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return certificateChallengeValue
+    }
     private let appLog: StacioLogWriting?
     private let frameClock: () -> TimeInterval
 
+    private let redirectionQueue = DispatchQueue(label: "Stacio.RDP.redirection", qos: .userInitiated)
+    private let filePasteQueue = DispatchQueue(label: "Stacio.RDP.filePaste", qos: .userInitiated)
     private let rdpSessionFactory: () -> any RdpSessionProtocol
     private var rdpSession: (any RdpSessionProtocol)?
     private var delegate: RDPDelegateBridge?
@@ -1292,7 +1521,7 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
     private var isStopped = false
     private var hasConnected = false
     private var lifecycleStateValue: EmbeddedGraphicsLifecycleState = .connecting
-    private var latestFrameValue: GraphicsFrame?
+    private var displayDamage = DesktopDamage()
     private var frameCanvas = Data()
     private var frameCanvasWidth = 0
     private var frameCanvasHeight = 0
@@ -1300,7 +1529,11 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
     private var lastWidth: Int
     private var lastHeight: Int
     private var lastDeliveredFrameTime: TimeInterval?
-    private var currentMaxFps: Int
+    // Serialize the timer with incoming patches so an older snapshot cannot
+    // overtake a freshly decoded desktop. Never call the pane under stateLock.
+    private let frameDeliveryLock = NSRecursiveLock()
+    private var scheduledFrame: DispatchWorkItem?
+    private var scheduledFrameID: UInt64 = 0
     private var adaptiveQualityState: RDPAdaptiveQualityState
     private var networkMode = "normal"
     private var lastPasteboardChangeCount = 0
@@ -1308,6 +1541,7 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
     private var pasteboardTimer: DispatchSourceTimer?
     private let pasteboardLock = NSLock()
     private let pasteboardQueue = DispatchQueue(label: "stacio.rdp.pasteboard")
+    var pasteboardReader = GraphicsPasteboardReader()
 
     // adapterExecutablePath is retained for API compatibility with the
     // process-based factory, but the embedded IronRDP client runs in-process
@@ -1321,7 +1555,8 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
             options: options,
             adapterExecutablePath: adapterExecutablePath,
             appLog: appLog,
-            frameClock: { ProcessInfo.processInfo.systemUptime }
+            frameClock: { ProcessInfo.processInfo.systemUptime },
+            rdpSessionFactory: { options.desktopForwardID.map { RdpSession.viaDesktopForward(runtimeId: $0) } ?? RdpSession() }
         )
     }
 
@@ -1338,9 +1573,13 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         self.rdpSessionFactory = rdpSessionFactory
         self.lastWidth = options.width
         self.lastHeight = options.height
-        let adaptiveQualityState = RDPAdaptiveQualityState(desiredQuality: options.quality)
-        self.adaptiveQualityState = adaptiveQualityState
-        self.currentMaxFps = adaptiveQualityState.effectiveMaxFPS
+        self.adaptiveQualityState = RDPAdaptiveQualityState(desiredQuality: options.quality)
+    }
+
+    public func setDisplayRefreshRate(_ framesPerSecond: Int) {
+        stateLock.lock()
+        adaptiveQualityState.setDisplayRefreshRate(framesPerSecond)
+        stateLock.unlock()
     }
 
     public func start() throws {
@@ -1356,7 +1595,14 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
                 options.height
             )
         }
-        let validatedDrive = try Self.validateDrive(options.drive)
+        let validatedDrive: ValidatedRDPDrive?
+        if let selected = options.selectedDrive {
+            // A desktop retry may follow a local rename or removal. Keep the
+            // desktop usable, but do not share a new directory at the old path.
+            validatedDrive = try? Self.validateDrive(options.drive, matching: selected)
+        } else {
+            validatedDrive = try Self.validateDrive(options.drive)
+        }
 
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
@@ -1372,17 +1618,20 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         let generation = connectionGeneration
         let bridge = RDPDelegateBridge(owner: self, generation: generation)
         rdpSession = session
+        initialDriveInvalid = options.selectedDrive != nil && validatedDrive == nil
         delegate = bridge
+        certificateChallengeValue = nil
         isStopped = false
         hasConnected = false
         lifecycleStateValue = .connecting
-        latestFrameValue = nil
         frameCanvas = Data()
         frameCanvasWidth = 0
         frameCanvasHeight = 0
         lastDeliveredFrameTime = nil
-        adaptiveQualityState = RDPAdaptiveQualityState(desiredQuality: options.quality)
-        currentMaxFps = adaptiveQualityState.effectiveMaxFPS
+        cancelScheduledFrameLocked()
+        adaptiveQualityState = RDPAdaptiveQualityState(
+            desiredQuality: options.quality, displayFPS: adaptiveQualityState.displayFPS
+        )
         networkMode = "normal"
         lastRemoteClipboardText = nil
         buttonMask = 0
@@ -1417,31 +1666,21 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
             domain: options.domain,
             width: UInt16(clamping: options.width),
             height: UInt16(clamping: options.height),
+            scalePercent: options.scalePercent,
             quality: UInt8(clamping: options.quality),
             security: security,
             ignoreCertificate: options.ignoreCert,
+            certificatePin: options.certificatePin,
             driveName: validatedDrive?.name,
             drivePath: validatedDrive?.localPath,
+            usbDevices: options.usbDevices,
             delegate: bridge
         )
     }
 
-    static func validateDrive(_ rawDrive: String?) throws -> ValidatedRDPDrive? {
-        guard let rawDrive else { return nil }
-        guard let separator = rawDrive.firstIndex(of: ":") else {
-            throw EmbeddedRDPGraphicsSessionError.invalidDriveFormat
-        }
-
-        let name = rawDrive[..<separator]
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let pathStart = rawDrive.index(after: separator)
-        let rawPath = rawDrive[pathStart...]
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else {
-            throw EmbeddedRDPGraphicsSessionError.emptyDriveName
-        }
+    static func isValidDriveName(_ name: String) -> Bool {
         let scalars = name.unicodeScalars
-        let isSafeName = scalars.count <= 32
+        return scalars.count <= 32
             && scalars.contains(where: Self.isASCIIAlphanumeric)
             && scalars.allSatisfy { scalar in
                 Self.isASCIIAlphanumeric(scalar)
@@ -1450,15 +1689,30 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
                     || scalar == "_"
                     || scalar == "-"
             }
-        guard isSafeName else {
+    }
+
+    static func validateDrive(_ rawDrive: String?, matching selected: ValidatedRDPDrive? = nil) throws -> ValidatedRDPDrive? {
+        guard let rawDrive else { return nil }
+        guard let separator = rawDrive.firstIndex(of: ":") else {
+            throw EmbeddedRDPGraphicsSessionError.invalidDriveFormat
+        }
+
+        let name = rawDrive[..<separator]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let pathStart = rawDrive.index(after: separator)
+        let rawPath = String(rawDrive[pathStart...])
+        guard !name.isEmpty else {
+            throw EmbeddedRDPGraphicsSessionError.emptyDriveName
+        }
+        guard isValidDriveName(name) else {
             throw EmbeddedRDPGraphicsSessionError.unsafeDriveName
         }
-        guard !rawPath.isEmpty else {
+        guard !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw EmbeddedRDPGraphicsSessionError.emptyDrivePath
         }
 
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: rawPath, isDirectory: &isDirectory) else {
+        guard !rawPath.utf8.contains(0), FileManager.default.fileExists(atPath: rawPath, isDirectory: &isDirectory) else {
             throw EmbeddedRDPGraphicsSessionError.missingDriveDirectory(rawPath)
         }
         guard isDirectory.boolValue else {
@@ -1469,7 +1723,14 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
             .standardizedFileURL
             .resolvingSymlinksInPath()
             .path
-        return ValidatedRDPDrive(name: name, localPath: canonicalPath)
+        let attributes = try FileManager.default.attributesOfItem(atPath: canonicalPath)
+        guard attributes[.type] as? FileAttributeType == .typeDirectory,
+              let device = attributes[.systemNumber] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber else { throw RdpRedirectError.LocalAccess }
+        let resolved = ValidatedRDPDrive(name: name, localPath: canonicalPath,
+                                         device: device.uint64Value, inode: inode.uint64Value)
+        if let selected, selected != resolved { throw RdpRedirectError.LocalAccess }
+        return resolved
     }
 
     private static func isASCIIAlphanumeric(_ scalar: Unicode.Scalar) -> Bool {
@@ -1486,6 +1747,7 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         stateLock.lock()
         let alreadyStopped = isStopped
         isStopped = true
+        cancelScheduledFrameLocked()
         let connected = hasConnected
         connectionGeneration &+= 1
         if connectionGeneration == 0 {
@@ -1501,15 +1763,12 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         }
         stateLock.unlock()
 
-        guard !alreadyStopped else {
-            lifecycleLock.unlock()
-            return
-        }
-
-        stopPasteboardMonitor()
+        // A disconnect callback ends presentation, but the underlying client
+        // still needs closing. Taking it above makes repeated Stop calls safe.
+        if !alreadyStopped { stopPasteboardMonitor() }
         session?.close()
         lifecycleLock.unlock()
-        if !connected {
+        if !alreadyStopped && !connected {
             onDisconnected?("会话已停止")
         }
     }
@@ -1542,16 +1801,13 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         }
         stateLock.unlock()
         switch event {
-        case .resize(let width, let height, _):
-            guard width > 0,
+        case .resize(let width, let height, let scale):
+            guard options.fitsWindow, width > 0,
                   height > 0,
                   width <= Self.maximumDesktopDimension,
                   height <= Self.maximumDesktopDimension else { return }
-            stateLock.lock()
-            lastWidth = width
-            lastHeight = height
-            stateLock.unlock()
-            session.requestResize(width: UInt32(clamping: width), height: UInt32(clamping: height))
+            let percent = scale.isFinite ? UInt32((min(5, max(1, scale)) * 100).rounded()) : 100
+            session.requestResize(width: UInt32(clamping: width), height: UInt32(clamping: height), scalePercent: percent)
         case .mouseMoved(let x, let y):
             session.sendPointer(x: UInt32(clamping: x), y: UInt32(clamping: y), buttons: currentButtonMask())
         case .mouseButton(let button, let isPressed, let x, let y):
@@ -1583,7 +1839,6 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         case .quality(let level):
             stateLock.lock()
             let changed = adaptiveQualityState.setDesiredQuality(level)
-            currentMaxFps = adaptiveQualityState.effectiveMaxFPS
             let effectiveQuality = adaptiveQualityState.effectiveQuality
             stateLock.unlock()
             if changed {
@@ -1591,9 +1846,115 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
             }
         case .close:
             session.close()
-        case .fileDrop:
-            // Not supported by the embedded IronRDP client.
-            break
+        case let .fileDrop(paths, _, _):
+            pasteFiles(paths, isCurrent: { [weak self] in self?.isClipboardSynchronizationEnabled == true })
+        }
+    }
+
+    func updateRedirection(
+        _ tool: RDPDesktopTool, options: RDPSessionFormResult,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        stateLock.lock()
+        let generation = connectionGeneration
+        let client = isStopped ? nil : rdpSession
+        stateLock.unlock()
+        guard let client else { completion(.failure(RdpRedirectError.Disconnected)); return }
+        redirectionQueue.async { [weak self] in
+            let result: Result<Void, Error> = Result {
+                guard self?.isActiveConnection(generation) == true else { throw RdpRedirectError.Disconnected }
+                switch tool {
+                case .folder:
+                    let drive = try Self.validateDrive(options.drive, matching: options.selectedDrive)
+                    try client.setSharedDrive(name: drive?.name, path: drive?.localPath)
+                case .usb:
+                    try client.setUsbDevices(devices: options.usbDevices)
+                case .display: preconditionFailure("Display changes require a separate negotiation")
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard self?.isActiveConnection(generation) == true else {
+                    completion(.failure(RdpRedirectError.Disconnected))
+                    return
+                }
+                completion(result)
+            }
+        }
+    }
+
+    var hasInitialRedirection: Bool { options.drive != nil || !options.usbDevices.isEmpty }
+
+    func initialRedirectionIssues() -> [RdpRedirectError] {
+        var issues = [RdpRedirectError]()
+        stateLock.lock()
+        let missingSelection = initialDriveInvalid
+        stateLock.unlock()
+        if options.drive != nil {
+            do { if try currentDrive() == nil { issues.append(missingSelection ? .LocalAccess : .DriveUnavailable) } }
+            catch { issues.append(error as? RdpRedirectError ?? .DriveUnavailable) }
+        }
+        if !options.usbDevices.isEmpty {
+            do {
+                let active = try currentUSBDevices(among: options.usbDevices)
+                if active.count != options.usbDevices.count { issues.append(.UsbClosed) }
+            } catch { issues.append(error as? RdpRedirectError ?? .UsbUnavailable) }
+        }
+        return issues
+    }
+
+    func currentDrive() throws -> String? {
+        stateLock.lock()
+        let client = isStopped ? nil : rdpSession
+        stateLock.unlock()
+        guard let client else { throw RdpRedirectError.Disconnected }
+        return try client.sharedDrive()
+    }
+
+    func currentUSBDevices(among selections: [RdpUsbSelection]) throws -> [RdpUsbSelection] {
+        stateLock.lock()
+        let client = isStopped ? nil : rdpSession
+        stateLock.unlock()
+        guard let client else { throw RdpRedirectError.Disconnected }
+        let active = Set(try client.redirectedUsbIds())
+        return selections.filter { device in
+            let prefix = String(format: "USB\\VID_%04X&PID_%04X\\", device.vendorId, device.productId)
+            let serial = String(decoding: device.serial.utf8.map { (97...122).contains($0) ? $0 - 32 : $0 }, as: UTF8.self)
+            return active.contains(prefix + serial)
+        }
+    }
+
+    func pasteFiles(
+        _ paths: [String],
+        isCurrent: @escaping () -> Bool,
+        onError: @escaping (String) -> Void = { _ in }
+    ) {
+        stateLock.lock()
+        let generation = connectionGeneration
+        let client = isStopped ? nil : rdpSession
+        stateLock.unlock()
+        guard let client, !paths.isEmpty else { return }
+        filePasteQueue.async { [weak self] in
+            guard self?.isActiveConnection(generation) == true, DispatchQueue.main.sync(execute: isCurrent) else { return }
+            let result = Result { try client.prepareFilePaste(paths: paths) }
+            DispatchQueue.main.async { [weak self] in
+                let active = self?.isActiveConnection(generation) == true && isCurrent()
+                switch result {
+                case let .success(offer):
+                    let sent = client.finishFilePaste(offer: offer, paste: active)
+                    if active && !sent { onError("远程剪贴板已更改，请重新粘贴。") }
+                case let .failure(error) where active:
+                    switch error as? RdpFilePasteError {
+                    case .Unsupported: onError("远程桌面未启用文件剪贴板，可改用「共享目录」。")
+                    case .Unreadable: onError("无法读取所选文件，请检查访问权限并移除符号链接。")
+                    case .TooManyItems: onError("一次最多粘贴 128 项（含子目录），较多文件可使用「共享目录」。")
+                    case .TooLarge: onError("远程桌面不支持此大小的文件，可使用「共享目录」。")
+                    case .InvalidName: onError("文件名重复、过长或含有 Windows 不支持的字符。")
+                    case .Superseded: onError("剪贴板已更改，请重新粘贴。")
+                    default: onError("远程桌面未接受文件，请检查剪贴板重定向设置。")
+                    }
+                default: break
+                }
+            }
         }
     }
 
@@ -1672,6 +2033,8 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
               let patchLayout = Self.frameLayout(width: width, height: height),
               bgra.count == patchLayout.byteCount else { return }
 
+        frameDeliveryLock.lock()
+        defer { frameDeliveryLock.unlock() }
         let now = frameClock()
         stateLock.lock()
         guard isStopped == false,
@@ -1680,44 +2043,61 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
             return
         }
 
-        if frameCanvasWidth != desktopWidth || frameCanvasHeight != desktopHeight {
-            frameCanvas = Data(repeating: 0, count: desktopLayout.byteCount)
-            frameCanvasWidth = desktopWidth
-            frameCanvasHeight = desktopHeight
-        }
-        frameCanvas.withUnsafeMutableBytes { canvasBytes in
-            bgra.withUnsafeBytes { patchBytes in
-                guard let canvasBase = canvasBytes.baseAddress,
-                      let patchBase = patchBytes.baseAddress else { return }
-                for row in 0..<height {
-                    let destinationOffset = (y + row) * desktopLayout.bytesPerRow + x * 4
-                    let sourceOffset = row * patchLayout.bytesPerRow
-                    canvasBase.advanced(by: destinationOffset).copyMemory(
-                        from: patchBase.advanced(by: sourceOffset),
-                        byteCount: patchLayout.bytesPerRow
-                    )
+        let resized = frameCanvasWidth != desktopWidth || frameCanvasHeight != desktopHeight
+        // A complete patch already owns the exact packed BGRA data. Data's
+        // copy-on-write keeps earlier snapshots immutable on a partial update.
+        if width == desktopWidth && height == desktopHeight {
+            frameCanvas = bgra
+        } else {
+            if resized { frameCanvas = Data(repeating: 0, count: desktopLayout.byteCount) }
+            frameCanvas.withUnsafeMutableBytes { canvasBytes in
+                bgra.withUnsafeBytes { patchBytes in
+                    guard let canvasBase = canvasBytes.baseAddress,
+                          let patchBase = patchBytes.baseAddress else { return }
+                    for row in 0..<height {
+                        let destinationOffset = (y + row) * desktopLayout.bytesPerRow + x * 4
+                        let sourceOffset = row * patchLayout.bytesPerRow
+                        canvasBase.advanced(by: destinationOffset).copyMemory(
+                            from: patchBase.advanced(by: sourceOffset),
+                            byteCount: patchLayout.bytesPerRow
+                        )
+                    }
                 }
             }
+        }
+        frameCanvasWidth = desktopWidth
+        frameCanvasHeight = desktopHeight
+
+        // A visible full-quality desktop has its own display link. Wake it once
+        // and keep composing patches until that tick, even if the input stops.
+        if !resized, adaptiveQualityState.effectiveMaxFPS > 15, displayDamage.handler != nil {
+            if scheduledFrame != nil { cancelScheduledFrameLocked() }
+            let wake = displayDamage.add(CGRect(x: x, y: y, width: width, height: height))
+            stateLock.unlock()
+            wake?()
+            return
         }
 
         // 帧率限制必须以最后实际提交的帧为基准。若用最后收到的帧，稳定 60fps
         // 输入在 30fps 上限下会不断刷新时间戳，从而永久丢弃后续帧。
-        let minInterval = 1.0 / Double(currentMaxFps)
-        if let lastDeliveredFrameTime,
-           now - lastDeliveredFrameTime < minInterval
+        let minInterval = 1.0 / Double(adaptiveQualityState.effectiveMaxFPS)
+        if !resized, let lastDeliveredFrameTime,
+           now - lastDeliveredFrameTime < minInterval - 0.000_001
         {
+            if scheduledFrame == nil {
+                scheduledFrameID &+= 1
+                let id = scheduledFrameID
+                let work = DispatchWorkItem { [weak self] in self?.flushScheduledFrame(id: id) }
+                scheduledFrame = work
+                let delay = minInterval - (now - lastDeliveredFrameTime)
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay, execute: work)
+            }
             stateLock.unlock()
             return
         }
-        lastDeliveredFrameTime = now
-
-        let frame = GraphicsFrame(
-            width: desktopWidth,
-            height: desktopHeight,
-            bytesPerRow: desktopLayout.bytesPerRow,
-            pixelFormat: .bgra8Unorm,
-            pixels: Self.snapshot(frameCanvas)
-        )
+        cancelScheduledFrameLocked()
+        let frame = snapshotFrameLocked(at: now)
+        let generation = connectionGeneration
 
         let sizeChanged = (desktopWidth != lastWidth || desktopHeight != lastHeight)
         let firstFrame = !hasConnected
@@ -1735,10 +2115,9 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
                 name: "RDP Desktop"
             )
         }
-        latestFrameValue = frame
         stateLock.unlock()
 
-        guard isActiveConnection(expectedGeneration) else { return }
+        guard isActiveConnection(generation) else { return }
 
         // 首帧即连接成功信号；后续尺寸变化（Display Control 协商结果）只更新
         // 状态，不重复触发 onConnected（避免面板误判为重连）。
@@ -1751,6 +2130,56 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
             onConnected?(desktopWidth, desktopHeight, "RDP Desktop")
         }
 
+        onFrame?(frame)
+    }
+
+    func setDisplayUpdateHandler(_ handler: @escaping () -> Void) {
+        stateLock.lock()
+        displayDamage.handler = handler
+        displayDamage.reset()
+        stateLock.unlock()
+    }
+
+    func takeDisplayFrame() -> DesktopFrameUpdate? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !isStopped else { return nil }
+        let update = displayDamage.take(canvasSnapshotLocked())
+        if update != nil { lastDeliveredFrameTime = frameClock() }
+        return update
+    }
+
+    private func cancelScheduledFrameLocked() {
+        displayDamage.reset()
+        scheduledFrame?.cancel()
+        scheduledFrame = nil
+    }
+
+    private func snapshotFrameLocked(at time: TimeInterval) -> GraphicsFrame {
+        lastDeliveredFrameTime = time
+        return canvasSnapshotLocked()
+    }
+
+    private func canvasSnapshotLocked() -> GraphicsFrame {
+        GraphicsFrame(
+            width: frameCanvasWidth, height: frameCanvasHeight, bytesPerRow: frameCanvasWidth * 4,
+            pixelFormat: .bgra8Unorm, pixels: frameCanvas
+        )
+    }
+
+    private func flushScheduledFrame(id: UInt64) {
+        frameDeliveryLock.lock()
+        defer { frameDeliveryLock.unlock() }
+        stateLock.lock()
+        guard !isStopped, scheduledFrame != nil, scheduledFrameID == id else {
+            stateLock.unlock()
+            return
+        }
+        scheduledFrame = nil
+        let generation = connectionGeneration
+        let frame = snapshotFrameLocked(at: frameClock())
+        stateLock.unlock()
+        guard isActiveConnection(generation) else { return }
         onFrame?(frame)
     }
 
@@ -1866,7 +2295,6 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         }
         networkMode = mode
         let qualityChanged = adaptiveQualityState.applyNetworkMode(mode)
-        currentMaxFps = adaptiveQualityState.effectiveMaxFPS
         let effectiveQuality = adaptiveQualityState.effectiveQuality
         let session = qualityChanged ? rdpSession : nil
         stateLock.unlock()
@@ -1878,9 +2306,11 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
     }
 
     fileprivate func handleDisconnected(
-        _ reason: String,
+        _ rawReason: String,
+        certificate: RDPCertificateChallenge? = nil,
         connectionGeneration expectedGeneration: UInt64? = nil
     ) {
+        let reason = options.password.isEmpty ? rawReason : rawReason.replacingOccurrences(of: options.password, with: "<redacted>")
         stateLock.lock()
         guard isStopped == false,
               expectedGeneration.map({ $0 == connectionGeneration }) ?? true else {
@@ -1889,6 +2319,8 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         }
         isStopped = true
         clipboardSynchronizationEnabledValue = false
+        cancelScheduledFrameLocked()
+        certificateChallengeValue = certificate
         lifecycleStateValue = .disconnected(reason: reason)
         stateLock.unlock()
         stopPasteboardMonitor()
@@ -1896,11 +2328,20 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         onDisconnected?(reason)
     }
 
+    fileprivate func handleCertificateRequired(issue: RdpCertificateIssue, sha256: Data, generation: UInt64) {
+        guard sha256.count == 32, !options.ignoreCert else {
+            handleDisconnected("无法验证 RDP 服务器证书。", connectionGeneration: generation)
+            return
+        }
+        let challenge = RDPCertificateChallenge(issue: issue, sha256: sha256, host: options.host, port: options.port)
+        handleDisconnected(challenge.reason, certificate: challenge, connectionGeneration: generation)
+    }
+
     // MARK: - 剪贴板同步（Mac → Windows）
 
     private func startPasteboardMonitor() {
         stopPasteboardMonitor()
-        let initialChangeCount = generalPasteboardSnapshot().changeCount
+        let initialChangeCount = pasteboardReader.changeCount
         let timer = DispatchSource.makeTimerSource(queue: pasteboardQueue)
         timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
         timer.setEventHandler { [weak self] in
@@ -1928,14 +2369,14 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
 
     private func checkPasteboard() {
         guard sessionIsActive, isClipboardSynchronizationEnabled else { return }
-        let snapshot = generalPasteboardSnapshot()
-        pasteboardLock.lock()
-        let didChange = snapshot.changeCount != lastPasteboardChangeCount
-        if didChange {
+        let previous = pasteboardLock.withLock { lastPasteboardChangeCount }
+        guard let snapshot = pasteboardReader.snapshot(ifChangedSince: previous) else { return }
+        let accepted = pasteboardLock.withLock {
+            guard lastPasteboardChangeCount == previous, pasteboardTimer != nil else { return false }
             lastPasteboardChangeCount = snapshot.changeCount
+            return true
         }
-        pasteboardLock.unlock()
-        guard didChange,
+        guard accepted,
               let text = snapshot.text,
               !text.isEmpty,
               text.utf16.count <= Self.maximumClipboardUTF16CodeUnits else { return }
@@ -1954,17 +2395,6 @@ public final class EmbeddedRDPGraphicsSession: EmbeddedGraphicsSessionLifecycle 
         stateLock.unlock()
         session?.sendClipboardText(text: text)
         lifecycleLock.unlock()
-    }
-
-    // MARK: - 弱网自适应（RDP）
-
-    private static func snapshot(_ data: Data) -> Data {
-        data.withUnsafeBytes { bytes in
-            guard let baseAddress = bytes.baseAddress, bytes.isEmpty == false else {
-                return Data()
-            }
-            return Data(bytes: baseAddress, count: bytes.count)
-        }
     }
 
     private var sessionIsActive: Bool {
@@ -2057,6 +2487,10 @@ private final class RDPDelegateBridge: RdpSessionDelegate, @unchecked Sendable {
 
     func onDisconnected(reason: String) {
         owner?.handleDisconnected(reason, connectionGeneration: generation)
+    }
+
+    func onCertificateRequired(issue: RdpCertificateIssue, sha256: Data) {
+        owner?.handleCertificateRequired(issue: issue, sha256: sha256, generation: generation)
     }
 }
 

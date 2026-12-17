@@ -68,7 +68,7 @@ final class AgentCoreTests: XCTestCase {
  compatibilityProtocol: .chatCompletions, maxRetryCount: 0, requestTimeoutSeconds: 30,
  userAgent: "Stacio", isEnabled: true, lastVerifiedAt: nil, lastModelSyncAt: nil)
  try settings.saveAIProviderSettings(.init(aiProviders: [provider], defaultAIProviderID: id))
- XCTAssertEqual(AgentProviderResolver(settingsStore: settings).modelChoices().map { $0.modelID }, ["chat-model", "deepseek-chat"])
+ XCTAssertEqual(AgentProviderResolver(settingsStore: settings).modelChoices().models.map { $0.modelID }, ["chat-model", "deepseek-chat"])
  let configuration = URLSessionConfiguration.ephemeral
  configuration.protocolClasses = [PromptEnhancementURLProtocol.self]
  let client = URLSession(configuration: configuration)
@@ -120,18 +120,472 @@ final class AgentCoreTests: XCTestCase {
  XCTAssertTrue(AgentPermissionMode.dangerFullAccess.isDangerous)
  }
 
- func testGlobalApprovalConstraintsStillApplyToConversationPermissions() {
+ func testDiagnosticSequenceUsesEveryStageAndTargetPolicy() {
+     func decide(_ command: String, _ policy: SessionAutomationPolicy = .default) -> AgentPermissionPolicy.Decision {
+         AgentPermissionPolicy.decide(invocation: .init(id: "test", name: AgentToolCatalog.terminalCommand, title: "", argumentsJSON: "{}", command: command),
+                                      mode: .dangerFullAccess, automation: policy)
+     }
+     for cmd in ["df -h && free -m", "ip -br addr | head -n 20", "nvidia-smi -L", "docker logs --tail 100 api", "podman logs api --tail=80", "docker stats --no-stream"] {
+         guard case .allow = decide(cmd), case .allow = decide(cmd, .init(environment: "production")),
+               case .deny = decide(cmd, .init(aiExecutionPolicy: "disabled")) else { return XCTFail(cmd) }
+     }
+     for cmd in ["df -h && other-command", "nvidia-smi -L > result", "docker logs --tail 10 api > file"] {
+         guard case .ask = decide(cmd) else { return XCTFail(cmd) }
+     }
+     for cmd in ["ip -br addr | ", "docker logs -f --tail 10 api", "docker logs --tail all api", "docker logs api"] {
+         guard case .deny = decide(cmd) else { return XCTFail(cmd) }
+     }
+ }
+
+ func testAttachedTerminalKeepsConversationAndRequiresOriginalGeneration() throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let lister = SwitchableTerminalLister(currentID: "a")
+     let session = AgentSession(store: AgentStore(rootDirectory: root, saveDebounce: 0), terminalLister: lister, executorResolver: PerTerminalInertResolver())
+     session.syncActiveTerminal()
+     let chat = session.active.id
+     session.attachTerminal(runtimeID: "b")
+     XCTAssertEqual(session.active.id, chat)
+     XCTAssertEqual(session.active.draftChips.map(\.runtimeID), ["b"])
+     session.updateDraft("比较两个终端")
+     session.send()
+     XCTAssertNil(session.targetForTurn(requestedID: nil))
+     XCTAssertEqual(session.targetForTurn(requestedID: "a")?.runtimeID, "a")
+     XCTAssertEqual(session.targetForTurn(requestedID: "b")?.connectionGeneration, 1)
+     XCTAssertNil(session.targetForTurn(requestedID: "c"))
+     session.stop()
+     lister.otherGeneration = 2
+     var reported: String?
+     session.onAttachmentError = { reported = $0 }
+     session.updateDraft("再比较一次")
+     session.send()
+     XCTAssertTrue(reported?.contains("重连") == true)
+     XCTAssertFalse(session.isRunning)
+     XCTAssertEqual(session.active.draftText, "再比较一次")
+     session.removeContextChip(try XCTUnwrap(session.active.draftChips.first?.id))
+     session.send()
+     XCTAssertNil(session.targetForTurn(requestedID: "b"))
+     session.stop()
+ }
+
+ func testToolBatchReadsBothPanesAndOnlyExecutesOnAttachedDestination() async throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let a = ShellEventTerminal(), b = ShellEventTerminal(), c = ShellEventTerminal()
+     a.runtimeID = "a"; b.runtimeID = "b"; c.runtimeID = "c"
+     a.sent = "from-a"; b.sent = "from-b"
+     let session = AgentSession(store: AgentStore(rootDirectory: root), terminalLister: SwitchableTerminalLister(currentID: "a"),
+                                executorResolver: ScopedTestResolver(panes: ["a": a, "b": b, "c": c]))
+     session.syncActiveTerminal()
+     session.attachTerminal(runtimeID: "b")
+     session.setPermissionMode(.dangerFullAccess)
+     XCTAssertTrue(session.captureTurnTargets(session.active.draftChips))
+     let read = AgentToolCatalog.getTerminalOutput, run = AgentToolCatalog.terminalCommand
+     _ = try await session.applyToolCalls([
+         .init(id: "default", name: read, arguments: "{}"),
+         .init(id: "primary", name: read, arguments: #"{"terminal_id":"a"}"#),
+         .init(id: "attached", name: read, arguments: #"{"terminal_id":"b"}"#),
+         .init(id: "unattached", name: run, arguments: #"{"terminal_id":"c","command":"pwd"}"#),
+         .init(id: "invalid", name: run, arguments: #"{"terminal_id":27,"command":"pwd"}"#),
+         .init(id: "explicit", name: run, arguments: #"{"terminal_id":"b","command":"pwd"}"#)
+     ], conversationID: session.active.id)
+     let cards = session.active.items.compactMap(\.tool)
+     XCTAssertEqual(cards.map(\.status), [.failure, .success, .success, .failure, .failure, .success])
+     XCTAssertEqual(cards[1].output, "from-a")
+     XCTAssertEqual(cards[2].output, "from-b")
+     XCTAssertEqual(cards.last?.runtimeID, "b")
+     XCTAssertTrue(a.inputs.isEmpty)
+     XCTAssertEqual(b.inputs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }, ["pwd"])
+     XCTAssertTrue(c.inputs.isEmpty)
+ }
+
+ func testSavedSessionMatchRequiresUniqueDestination() {
+     let a = AgentSavedDestination(id: "one", name: "NAS", host: "nas.lab", port: 22, kind: "ssh", tags: ["storage"])
+     let b = AgentSavedDestination(id: "two", name: "NAS", host: "nas.lab", port: 2222, kind: "ssh", tags: ["storage"])
+     XCTAssertEqual(AgentSavedDestination.matches(in: "连接 NAS", among: [a,b]), [a,b])
+     XCTAssertEqual(AgentSavedDestination.matches(in: "连接 nas.lab:2222", among: [a,b]), [b])
+     XCTAssertEqual(AgentSavedDestination.matches(in: "连接 NAS，ID one", among: [a,b]), [a])
+     XCTAssertTrue(AgentSavedDestination.matches(in: "连接 nas.lab.example", among: [a,b]).isEmpty)
+     let prod = AgentSavedDestination(id: "prod", name: "生产", host: "prod.lab", port: 22, kind: "ssh", tags: [])
+     let pre = AgentSavedDestination(id: "pre", name: "预生产", host: "pre.lab", port: 22, kind: "ssh", tags: [])
+     XCTAssertEqual(AgentSavedDestination.matches(in: "检查预生产的磁盘", among: [prod, pre]), [pre])
+     XCTAssertTrue(AgentSavedDestination.matches(in: "检查预生产的磁盘", among: [prod]).isEmpty)
+     XCTAssertTrue(AgentSavedDestination.matches(in: "检查生产环境的磁盘", among: [prod]).isEmpty)
+     XCTAssertEqual(AgentSavedDestination.matches(in: "检查「生产」的磁盘", among: [prod]), [prod])
+     let comparison = "比较 生产 和 nas.lab:2222 的日志"
+     XCTAssertEqual(AgentSavedDestination.matches(in: comparison, among: [prod,a,b]), [prod,b])
+     XCTAssertEqual(AgentSavedDestination.matches(in: comparison, among: [prod,a,b], selector: "nas.lab:2222"), [b])
+     XCTAssertEqual(AgentSavedDestination.matches(in: comparison, among: [prod,a,b], selector: "生产"), [prod])
+     XCTAssertTrue(AgentSavedDestination.matches(in: "检查预生产的磁盘", among: [prod], selector: "生产").isEmpty)
+     XCTAssertTrue(AgentSavedDestination.matches(in: "连接 NAS（missing.lab:2222）", among: [a,b], selector: "NAS").isEmpty)
+ }
+
+ func testSavedConnectionSeparatesTargetsFromExclusionsAndDiagnosticArguments() {
+     let qa = AgentSavedDestination(id: "s1", name: "QA", host: "qa.lab", port: 22, kind: "ssh", tags: [])
+     let nas = AgentSavedDestination(id: "s2", name: "NAS", host: "nas.lab", port: 2222, kind: "ssh", tags: [])
+     let local = AgentSavedDestination(id: "s3", name: "service", host: "localhost", port: 8080, kind: "ssh", tags: [])
+     func matches(_ text: String, _ selector: String? = nil) -> [AgentSavedDestination] {
+         AgentSavedDestination.matches(in: text, among: [qa, nas, local], selector: selector)
+     }
+     for text in ["连接 QA，不要连接 NAS", "不要连接NAS，连接QA", "connect to QA but do not connect to NAS"] {
+         XCTAssertEqual(matches(text), [qa], text)
+         XCTAssertEqual(matches(text, "QA"), [qa], text)
+         XCTAssertTrue(matches(text, "NAS").isEmpty, text)
+     }
+     XCTAssertTrue(matches("连接 QA，但不要连接 QA").isEmpty)
+     XCTAssertEqual(matches("分别连接QA和NAS"), [qa, nas])
+     for text in ["连接 QA，检查12:30以来的日志", "连接 QA，检查localhost:8080是否在监听"] {
+         XCTAssertEqual(matches(text), [qa])
+         XCTAssertEqual(matches(text, "QA"), [qa])
+         XCTAssertTrue(matches(text, "localhost:8080").isEmpty)
+     }
+     for selector in [nil, "QA", "qa.lab", "qa.lab:22"] as [String?] {
+         XCTAssertTrue(matches("连接 QA（qa.lab：2222）", selector).isEmpty)
+     }
+     XCTAssertEqual(matches("比较QA和nas.lab：2222的磁盘"), [qa, nas])
+     XCTAssertEqual(matches("比较QA和nas.lab：2222的磁盘", "nas.lab:2222"), [nas])
+     XCTAssertEqual(matches("比较QA和nas.lab：2222的磁盘", "QA"), [qa])
+     XCTAssertTrue(matches("比较QA和nas.lab：2223的磁盘").isEmpty)
+ }
+
+ func testQualifiedSavedAddressKeepsAccountAndPortTogether() {
+     let a = AgentSavedDestination(id: "one", name: "QA", host: "qa.lab", port: 22, kind: "ssh", tags: [], username: "Tester")
+     let b = AgentSavedDestination(id: "two", name: "QA", host: "qa.lab", port: 22, kind: "ssh", tags: [], username: "tester")
+     let alias = AgentSavedDestination(id: "three", name: "Tester@qa.lab", host: "other.lab", port: 22, kind: "ssh", tags: [])
+     let ipv6 = AgentSavedDestination(id: "four", name: "QA6", host: "2001:db8::1", port: 22, kind: "ssh", tags: [], username: "Tester")
+     let records = [a,b,alias,ipv6]
+     func match(_ text: String, _ selector: String? = nil) -> [AgentSavedDestination] {
+         AgentSavedDestination.matches(in: text, among: records, selector: selector)
+     }
+     XCTAssertEqual(match("连接 Tester@QA.LAB"), [a])
+     XCTAssertEqual(match("连接 tester@QA.LAB：22", "tester@qa.lab:22"), [b])
+     XCTAssertEqual(match("连接 Tester@[2001:db8::1]"), [ipv6])
+     XCTAssertEqual(match("连接 Tester@[2001:db8::1]:22"), [ipv6])
+     XCTAssertTrue(match("连接 Tester@QA.LAB", "tester@qa.lab").isEmpty)
+     for request in ["连接 QA（unknown@qa.lab）", "连接 QA（Tester@qa.lab:2222）", "连接 QA（a@@qa.lab）"] {
+         XCTAssertTrue(match(request).isEmpty, request)
+     }
+ }
+
+ func testUnavailableSavedSessionListEndsToolBatchWithoutExecuting() async throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let terminal = ShellEventTerminal()
+     let session = AgentSession(store: AgentStore(rootDirectory: root), executorResolver: ShellEventResolver(target: terminal))
+     let chat = AgentConversation(items: [.init(kind: .user, text: "连接 QA")])
+     session.select(chat)
+     session.savedSessionConnection = .init(destinations: { throw CocoaError(.fileReadUnknown) }, open: { _ in
+         XCTFail("unreadable directory should never initiate login"); throw CancellationError()
+     })
+     let summary = try await session.applyToolCalls([
+         .init(id: "open", name: AgentToolCatalog.connectSaved, arguments: "{}"),
+         .init(id: "cmd", name: AgentToolCatalog.terminalCommand, arguments: #"{"command":"pwd"}"#)
+     ], conversationID: chat.id)
+     XCTAssertTrue(summary)
+     XCTAssertEqual(session.active.items.compactMap(\.tool).map(\.status), [.failure])
+     XCTAssertTrue(terminal.inputs.isEmpty)
+ }
+
+ func testFailedConnectionSuppressesOldPaneAndBothRetryFormsRespectTheSameDestination() async throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let qa = AgentSavedDestination(id: "s-qa", name: "QA", host: "qa.lab", port: 2222, kind: "ssh", tags: [])
+     let old = AgentSavedDestination(id: "s-old", name: "旧主机", host: "old.lab", port: 22, kind: "ssh", tags: [])
+     let failure = AgentToolInvocation(id: "fail", name: AgentToolCatalog.connectSaved, title: "连接", argumentsJSON: "{}", status: .failure)
+     for follow in ["再试一次", "继续检查磁盘", "继续"] {
+         for args in ["{}", #"{"destination":"QA"}"#] {
+             let store = AgentStore(rootDirectory: root.appendingPathComponent(UUID().uuidString), saveDebounce: 0)
+             let oldPane = ShellEventTerminal()
+             oldPane.runtimeID = "a"; oldPane.sent = "output from old pane"
+             var chat = AgentConversation(items: [.init(kind: .user, text: "连接 QA（qa.lab：2222）"),
+                 .init(kind: .tool, tool: failure), .init(kind: .user, text: follow)], boundRuntimeID: "a", boundConnectionGeneration: 1)
+             chat.savedSessionID = old.id
+             store.save(chat, immediately: true)
+             let session = AgentSession(store: store, terminalLister: SwitchableTerminalLister(currentID: "a"),
+                                        executorResolver: ScopedTestResolver(panes: ["a": oldPane]))
+             session.select(chat)
+             var opened: [String] = []
+             session.savedSessionConnection = .init(destinations: { [old, qa] }, open: { record in
+                 opened.append(record.id)
+                 return .init(runtimeID: "b", connectionGeneration: 1, title: record.name, kind: "ssh", environment: "",
+                              isCurrent: true, savedSessionID: record.id)
+             })
+             session.updateDraft(follow)
+             XCTAssertTrue(session.captureTurnTargets([]))
+             _ = try await session.applyToolCalls([
+                 .init(id: "read", name: AgentToolCatalog.getTerminalOutput, arguments: "{}"),
+                 .init(id: "wrong", name: AgentToolCatalog.connectSaved, arguments: #"{"destination":"旧主机"}"#)
+             ], conversationID: chat.id)
+             XCTAssertEqual(session.active.items.suffix(2).map { $0.tool?.status }, [.failure, .failure])
+             XCTAssertNil(session.targetForTurn(requestedID: "a"))
+             XCTAssertTrue(opened.isEmpty)
+             _ = try await session.applyToolCalls([.init(id: "retry", name: AgentToolCatalog.connectSaved, arguments: args)], conversationID: chat.id)
+             XCTAssertEqual(opened, [qa.id])
+             XCTAssertEqual(session.targetForTurn(requestedID: nil)?.runtimeID, "b")
+         }
+     }
+ }
+
+ func testUnmatchedExplicitEndpointNeverReopensPreviousSavedHost() async throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let qa = AgentSavedDestination(id: "qa", name: "QA", host: "qa.lab", port: 22, kind: "ssh", tags: [])
+     let old = AgentSavedDestination(id: "old", name: "旧主机", host: "old.lab", port: 22, kind: "ssh", tags: [])
+     let store = AgentStore(rootDirectory: root)
+     var chat = AgentConversation(items: [.init(kind: .user, text: "连接旧主机"), .init(kind: .user, text: "连接 QA（qa.lab:2222）")])
+     chat.savedSessionID = old.id
+     store.save(chat, immediately: true)
+     let session = AgentSession(store: store, executorResolver: PerTerminalInertResolver())
+     session.select(chat)
+     session.savedSessionConnection = .init(destinations: { [qa, old] }, open: { _ in
+         XCTFail("不能连接旧目标"); throw CancellationError()
+     })
+     _ = try await session.applyToolCalls([.init(id: "lookup", name: AgentToolCatalog.connectSaved, arguments: "{}")], conversationID: chat.id)
+     XCTAssertEqual(session.active.items.compactMap(\.tool).last?.status, .failure)
+     _ = try await session.applyToolCalls([.init(id: "by-name", name: AgentToolCatalog.connectSaved, arguments: #"{"destination":"QA"}"#)], conversationID: chat.id)
+     XCTAssertEqual(session.active.items.compactMap(\.tool).last?.status, .failure)
+     var retry = session.active
+     retry.boundRuntimeID = "a"
+     retry.items.append(.init(kind: .user, text: "继续"))
+     store.save(retry, immediately: true)
+     let oldTerminal = ShellEventTerminal()
+     oldTerminal.runtimeID = "a"
+     let lister = SwitchableTerminalLister(currentID: "a")
+     let reopened = AgentSession(store: store, terminalLister: lister, executorResolver: ScopedTestResolver(panes: ["a": oldTerminal]))
+     reopened.select(retry)
+     reopened.savedSessionConnection = session.savedSessionConnection
+     reopened.updateDraft("继续")
+     guard case .unavailable = reopened.permissionScope else { return XCTFail("连接失败后不能沿用旧终端的权限说明") }
+     XCTAssertTrue(reopened.captureTurnTargets([]))
+     XCTAssertNil(reopened.targetForTurn(requestedID: nil))
+     XCTAssertNil(reopened.targetForTurn(requestedID: "a"))
+     // Returning to the still-live old pane requires a deliberate action.
+     XCTAssertTrue(reopened.canAttachTerminal(runtimeID: "a"))
+     reopened.attachTerminal(runtimeID: "a")
+     XCTAssertTrue(reopened.captureTurnTargets(reopened.active.draftChips))
+     XCTAssertNil(reopened.targetForTurn(requestedID: nil))
+     XCTAssertEqual(reopened.targetForTurn(requestedID: "a")?.runtimeID, "a")
+     reopened.removeContextChip(try XCTUnwrap(reopened.active.draftChips.first?.id))
+     XCTAssertTrue(reopened.captureTurnTargets([]))
+     XCTAssertNil(reopened.targetForTurn(requestedID: "a"))
+     _ = try await reopened.applyToolCalls([.init(id: "retry", name: AgentToolCatalog.connectSaved, arguments: "{}")], conversationID: retry.id)
+     XCTAssertEqual(reopened.active.items.compactMap(\.tool).last?.status, .failure)
+     let corrected = AgentSavedDestination(id: "qa-alt", name: "QA", host: "qa.lab", port: 2222, kind: "ssh", tags: [])
+     reopened.savedSessionConnection = .init(destinations: { [old, qa, corrected] }, open: { record in
+         XCTAssertEqual(record.id, corrected.id)
+         return .init(runtimeID: "target", connectionGeneration: 1, title: record.name, kind: "ssh", environment: "",
+                      isCurrent: true, savedSessionID: record.id)
+     })
+     _ = try await reopened.applyToolCalls([.init(id: "after-repair", name: AgentToolCatalog.connectSaved, arguments: "{}")], conversationID: retry.id)
+     XCTAssertEqual(reopened.active.items.compactMap(\.tool).last?.status, .success)
+     XCTAssertEqual(reopened.active.savedSessionID, corrected.id)
+     XCTAssertTrue(AgentSavedDestination.refersOnlyToPreviousTarget("继续查看刚才那台的日志"))
+     XCTAssertFalse(AgentSavedDestination.refersOnlyToPreviousTarget("继续检查新机房"))
+ }
+
+ func testSavedSessionResumesTheSameTurnOnlyAfterNativeLogin() async throws {
+     let fixture = AgentSavedDestination(id: "demo", name: "测试主机", host: "host.example", port: 22, kind: "ssh", tags: [])
+     for cancel in [true, false] {
+         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+         defer { try? FileManager.default.removeItem(at: root) }
+         let store = AgentStore(rootDirectory: root, saveDebounce: 0)
+         let chat = AgentConversation(items: [.init(kind: .user, text: "连接测试主机并检查工作目录")], permissionMode: .dangerFullAccess)
+         store.save(chat, immediately: true)
+         let terminal = ShellEventTerminal()
+         let session = AgentSession(store: store, executorResolver: ShellEventResolver(target: terminal))
+         session.select(chat)
+         var resume: CheckedContinuation<Void, Never>?
+         let waiting = expectation(description: "native login started")
+         session.savedSessionConnection = .init(destinations: { [fixture] }, open: { destination in
+             XCTAssertEqual(destination, fixture)
+             await withCheckedContinuation { resume = $0; waiting.fulfill() }
+             if cancel { throw CancellationError() }
+             return .init(runtimeID: terminal.runtimeID, connectionGeneration: 1, title: fixture.name, kind: "ssh", environment: "", isCurrent: true, savedSessionID: fixture.id)
+         })
+         XCTAssertTrue(session.captureTurnTargets([]))
+         let task = Task { try await session.applyToolCalls([
+             .init(id: "open", name: AgentToolCatalog.connectSaved, arguments: "{}"),
+             .init(id: "check", name: AgentToolCatalog.terminalCommand, arguments: #"{"command":"pwd"}"#)
+         ], conversationID: chat.id) }
+         await fulfillment(of: [waiting], timeout: 2)
+         XCTAssertEqual(session.active.phase, .waitingUserInput)
+         XCTAssertTrue(terminal.inputs.isEmpty)
+         let saved = try XCTUnwrap(store.load(id: chat.id))
+         XCTAssertEqual(saved.items.compactMap(\.tool).last?.status, .running)
+         let recovered = AgentSession(store: store, executorResolver: PerTerminalInertResolver())
+         let interrupted = try XCTUnwrap(recovered.conversations.first(where: { $0.id == chat.id })?.items.compactMap(\.tool).last)
+         XCTAssertEqual(interrupted.status, .failure)
+         XCTAssertTrue(interrupted.errorMessage?.contains("连接") == true)
+         resume?.resume()
+         do { _ = try await task.value; XCTAssertFalse(cancel) } catch { XCTAssertTrue(cancel) }
+         XCTAssertEqual(session.active.id, chat.id)
+         XCTAssertEqual(session.active.savedSessionID, cancel ? nil : fixture.id)
+         let connections = session.active.items.compactMap(\.tool).filter { $0.name == AgentToolCatalog.connectSaved }
+         XCTAssertEqual(connections.map(\.status), [cancel ? .failure : .success])
+         XCTAssertEqual(connections.first?.runtimeID, cancel ? nil : terminal.runtimeID)
+         XCTAssertEqual(terminal.inputs, cancel ? [] : ["pwd\r"])
+     }
+ }
+
+ func testConnectingTwoExplicitSavedTargetsRetainsBothWithoutAnImplicitCommandTarget() async throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let store = AgentStore(rootDirectory: root, saveDebounce: 0)
+     let chat = AgentConversation(items: [.init(kind: .user, text: "比较 QA 和 NAS 的输出")], permissionMode: .dangerFullAccess)
+     store.save(chat, immediately: true)
+     let a = ShellEventTerminal(), b = ShellEventTerminal()
+     a.runtimeID = "a"; b.runtimeID = "b"; a.sent = "QA output"; b.sent = "NAS output"
+     let session = AgentSession(store: store, executorResolver: ScopedTestResolver(panes: ["a": a, "b": b]))
+     session.select(chat)
+     let records = ["QA", "NAS", "private"].enumerated().map { i, name in
+         AgentSavedDestination(id: ["a","b","c"][i], name: name, host: name.lowercased() + ".invalid", port: 22, kind: "ssh", tags: [])
+     }
+     var opened: [String] = []
+     session.savedSessionConnection = .init(destinations: { records }, open: { record in
+         opened.append(record.name)
+         return .init(runtimeID: record.id, connectionGeneration: 1, title: record.name, kind: "ssh", environment: "", isCurrent: true, savedSessionID: record.id)
+     })
+     XCTAssertTrue(session.captureTurnTargets([]))
+     _ = try await session.applyToolCalls([
+         .init(id: "qa", name: AgentToolCatalog.connectSaved, arguments: #"{"destination":"QA"}"#),
+         .init(id: "nas", name: AgentToolCatalog.connectSaved, arguments: #"{"destination":"NAS"}"#),
+         .init(id: "readA", name: AgentToolCatalog.getTerminalOutput, arguments: #"{"terminal_id":"a"}"#),
+         .init(id: "readB", name: AgentToolCatalog.getTerminalOutput, arguments: #"{"terminal_id":"b"}"#),
+         .init(id: "noTarget", name: AgentToolCatalog.terminalCommand, arguments: #"{"command":"pwd"}"#),
+         .init(id: "other", name: AgentToolCatalog.connectSaved, arguments: #"{"destination":"private"}"#)
+     ], conversationID: chat.id)
+     XCTAssertEqual(opened, ["QA", "NAS"])
+     XCTAssertEqual(session.active.id, chat.id)
+     XCTAssertEqual(session.active.boundRuntimeID, "a")
+     XCTAssertEqual(session.active.draftChips.compactMap(\.runtimeID), ["b"])
+     let cards = session.active.items.compactMap(\.tool)
+     XCTAssertEqual(cards.map(\.status), [.success,.success,.success,.success,.failure,.failure])
+     XCTAssertEqual(cards[2].output, "QA output")
+     XCTAssertEqual(cards[3].output, "NAS output")
+     XCTAssertTrue(a.inputs.isEmpty && b.inputs.isEmpty)
+ }
+
+ func testConversationRecoveryPreservesReferencesAndRecordedResultsOnly() throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let store = AgentStore(rootDirectory: root, saveDebounce: 0)
+     var user = AgentItem(kind: .user, text: "比较两个终端")
+     user.contextChips = [.init(kind: .terminal, label: "B", uri: "terminal://b", runtimeID: "b", connectionGeneration: 1)]
+     var tool = AgentToolInvocation(id: "read", name: AgentToolCatalog.getTerminalOutput, title: "读取终端", argumentsJSON: "{}", runtimeID: "b", status: .success, output: "sample=42")
+     tool.recordingScope = "bounded"
+     var hidden = tool
+     hidden.id = "private"
+     hidden.recordingScope = "none"
+     hidden.output = "DO-NOT-RESTORE"
+     let unknown = AgentToolInvocation(id: "unknown", name: AgentToolCatalog.terminalCommand, title: "终端",
+         argumentsJSON: "{}", status: .success, output: "DO-NOT-RESTORE", completionState: .unknown)
+     let unconfirmed = AgentToolInvocation(id: "unconfirmed", name: AgentToolCatalog.terminalCommand, title: "终端",
+         argumentsJSON: "{}", status: .failure, output: "DO-NOT-RESTORE", completionState: .unconfirmed)
+     let items = [user] + [tool, hidden, unknown, unconfirmed].map { AgentItem(kind: .tool, tool: $0) }
+     store.save(.init(items: items), immediately: true)
+     let session = AgentSession(store: store, executorResolver: PerTerminalInertResolver())
+     let rows = try session.buildWireRequest().messages
+     let text = rows.compactMap { $0["content"] as? String }.joined()
+     XCTAssertTrue(text.contains("terminal://b"))
+     XCTAssertTrue(text.contains("sample=42"))
+     XCTAssertFalse(text.contains("DO-NOT-RESTORE"))
+     XCTAssertNil(session.targetForTurn(requestedID: "b"))
+     let tools = rows.filter { $0["role"] as? String == "tool" }
+     XCTAssertEqual(tools.count, 4)
+     let recent = tools.suffix(2).compactMap { $0["content"] as? String }
+     XCTAssertTrue(recent.first?.contains("未报告退出码") == true)
+     XCTAssertTrue(recent.last?.contains("未确认") == true)
+     XCTAssertFalse(recent.contains { $0.contains("成功") })
+     for tool in tools {
+         let id = try XCTUnwrap(tool["tool_call_id"] as? String)
+         XCTAssertTrue(rows.contains { ($0["tool_calls"] as? [[String: Any]])?.first?["id"] as? String == id })
+     }
+ }
+
+ func testMissingCallIdentifiersRemainDistinctAcrossBatches() async throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let store = AgentStore(rootDirectory: root, saveDebounce: 0)
+     let chat = AgentConversation(items: [.init(kind: .user, text: "List available sessions.")])
+     store.save(chat, immediately: true)
+     let session = AgentSession(store: store, executorResolver: PerTerminalInertResolver())
+     session.select(chat)
+     let call = AgentModelClient.ToolCallAccumulator(name: AgentToolCatalog.listTerminals, arguments: "{}")
+     for _ in 0..<2 { _ = try await session.applyToolCalls([call], conversationID: chat.id) }
+     let messages = try session.buildWireRequest().messages
+     let results = messages.compactMap { $0["tool_call_id"] as? String }
+     let ids = messages.flatMap { ($0["tool_calls"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String } }
+     XCTAssertEqual(results, ids)
+     XCTAssertEqual(results, session.active.items.compactMap { $0.tool?.id })
+     XCTAssertEqual(Set(ids).count, 2)
+ }
+
+ func testShortMessagesNotDroppedAtFortyAndTrimKeepsCurrentTurn() {
+     var history = (0..<25).flatMap { i in [["role": "user", "content": "q\(i)"], ["role": "assistant", "content": "a\(i)"]] }
+     XCTAssertEqual(AgentSession.recentHistory(history, budget: 12000).count, 50)
+     history += [["role": "user", "content": "latest"], ["role": "assistant", "content": "tool call"], ["role": "tool", "content": "result"]]
+     let clipped = AgentSession.recentHistory(history, budget: 186)
+     XCTAssertTrue(clipped.compactMap { $0["content"] as? String }.contains { $0.contains("a24") })
+     XCTAssertEqual(clipped.suffix(3).compactMap { $0["content"] as? String }, ["latest", "tool call", "result"])
+ }
+
+ func testCombinedToolResultsFitBudgetAndRetainEachCall() {
+     var input: [[String: Any]] = [["role": "user", "content": "compare"]]
+     for i in 0..<3 {
+         let id = "id-\(i)"
+         input.append(["role": "assistant", "tool_calls": [["id": id, "function": ["name": "read", "arguments": "{}"]]]])
+         input.append(["role": "tool", "tool_call_id": id, "content": "host-\(i):" + String(repeating: "x", count: 900) + "end"])
+     }
+     let kept = AgentSession.recentHistory(input, budget: 1024)
+     XCTAssertEqual(kept.count, 7)
+     XCTAssertLessThanOrEqual(kept.reduce(0) { $0 + AgentSession.historyCost($1) }, 1024)
+     for i in 0..<3 {
+         let row = kept[2 + i * 2]
+         XCTAssertEqual(row["tool_call_id"] as? String, "id-\(i)")
+         XCTAssertTrue((row["content"] as? String)?.hasPrefix("host-\(i):") == true)
+         XCTAssertTrue((row["content"] as? String)?.hasSuffix("end") == true)
+     }
+     XCTAssertTrue(AgentSession.recentHistory(input, budget: 40).isEmpty)
+ }
+
+ func testVerboseToolOutputLeavesRoomForPreviousConclusion() {
+     let history: [[String: Any]] = [
+         ["role": "user", "content": "Which host?"],
+         ["role": "assistant", "content": "Use host A"],
+         ["role": "user", "content": "Compare to the previous result"],
+         ["role": "assistant", "tool_calls": [["id": "read", "function": ["name": "read", "arguments": "{}"]]]],
+         ["role": "tool", "tool_call_id": "read", "content": "start" + String(repeating: "x", count: 7000) + "end"]
+     ]
+     let kept = AgentSession.recentHistory(history, budget: 1024)
+     XCTAssertEqual(kept.compactMap { $0["role"] as? String }, ["user", "assistant", "user", "assistant", "tool"])
+     XCTAssertTrue(kept.contains { ($0["content"] as? String)?.contains("Use host A") == true })
+     XCTAssertEqual(kept.last?["tool_call_id"] as? String, "read")
+     XCTAssertTrue((kept.last?["content"] as? String)?.hasSuffix("end") == true)
+     XCTAssertLessThanOrEqual(kept.reduce(0) { $0 + AgentSession.historyCost($1) }, 1024)
+ }
+
+ func testConfigurationToolsAreOfferedOnlyWhenTheWholeWorkflowIsAvailable() {
+     func names(_ mode: AgentPermissionMode) -> [String] {
+         AgentToolCatalog.toolSchemas(for: mode).compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
+     }
+     for tool in [AgentToolCatalog.configurationPrepare, AgentToolCatalog.configurationWrite] {
+         XCTAssertFalse(names(.dangerFullAccess).contains(tool))
+         XCTAssertTrue(names(.supervised).contains(tool))
+     }
+ }
+
+ func testFullAccessOverridesConfirmationDefaultsButNotExplicitDenials() {
      let invocation = AgentToolInvocation(id: "constraints", name: AgentToolCatalog.terminalCommand,
          title: "执行命令", argumentsJSON: "{}", command: "touch ./result.txt")
      for policy in [AgentConfirmationPolicyPreference.requireEveryCommand, .allowReadOnlyWithoutPrompt] {
          let preferences = AppSettings(agentConfirmationPolicy: policy)
-         guard case .ask = AgentPermissionPolicy.decide(invocation: invocation, mode: .dangerFullAccess, preferences: preferences) else {
-             return XCTFail("全局限制不能被完全权限绕过")
+         guard case .allow = AgentPermissionPolicy.decide(invocation: invocation, mode: .dangerFullAccess, preferences: preferences) else {
+             return XCTFail("完全权限不应重复询问")
          }
      }
      let disabled = AppSettings(agentConfirmationPolicy: .allowAllWithoutPrompt, aiAutoRunProposedCommands: false)
-     guard case .ask = AgentPermissionPolicy.decide(invocation: invocation, mode: .dangerFullAccess, preferences: disabled) else {
-         return XCTFail("关闭自动执行必须继续询问")
+     guard case .allow = AgentPermissionPolicy.decide(invocation: invocation, mode: .dangerFullAccess, preferences: disabled) else {
+         return XCTFail("完全权限应覆盖默认审批策略")
      }
      let unrestricted = AppSettings(agentConfirmationPolicy: .allowAllWithoutPrompt)
      guard case .ask = AgentPermissionPolicy.decide(invocation: invocation, mode: .smartApproval, preferences: unrestricted),
@@ -142,6 +596,163 @@ final class AgentCoreTests: XCTestCase {
      guard case .deny = AgentPermissionPolicy.decide(invocation: invocation, mode: .dangerFullAccess, preferences: denied) else {
          return XCTFail("禁止模式必须继续优先生效")
      }
+ }
+
+ private func modelMenuTitles(_ menu: NSMenu) -> [String] {
+     menu.items.map { item in
+         if item.isSeparatorItem { return "-" }
+         // AppKit includes the icon attachment in the plain title on some systems.
+         return item.title.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespaces)
+     }
+ }
+
+ func testModelMenuGroupsByProviderNameAndPreservesModelBindings() throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let session = AgentSession(store: AgentStore(rootDirectory: root, saveDebounce: 0), executorResolver: PerTerminalInertResolver())
+     let panel = AgentPanelViewController(session: session)
+     let gateway = AgentModelSelection(providerID: "gateway", providerName: "tokenmetro", modelID: "deepseek-flash", modelDisplayName: "deepseek-flash")
+     var direct = AgentModelSelection(providerID: "direct", providerName: "DeepSeek", modelID: "deepseek-flash", modelDisplayName: "deepseek-flash")
+     direct.supportsImages = true
+     direct.supportedEfforts = ["low", "high"]
+     var current = direct
+     current.reasoningEffort = "high"
+     let other = AgentModelSelection(providerID: "gateway-2", providerName: " tokenmetro ", modelID: "glm-5.3", modelDisplayName: "glm-5.3")
+     let models = [gateway, direct, other]
+     let menu = panel.makeModelMenu(models: models, current: current)
+     menu.update()
+     let headers = menu.items.filter(\.isSectionHeader)
+     XCTAssertEqual(headers.map(\.title), ["tokenmetro", "DeepSeek"])
+     XCTAssertTrue(headers.allSatisfy { $0.action == nil && $0.representedObject == nil && !$0.isEnabled })
+     XCTAssertEqual(modelMenuTitles(menu), [
+         "tokenmetro", "deepseek-flash", "glm-5.3", "-", "DeepSeek", "deepseek-flash", "-",
+         "支持图片输入", "思考强度", "-", "添加模型"
+     ])
+     let choices = menu.items.filter { $0.representedObject is AgentModelSelection }
+     XCTAssertEqual(choices.compactMap { $0.representedObject as? AgentModelSelection }, [gateway, other, direct])
+     XCTAssertEqual(choices.map(\.state), [.off, .off, .on])
+     XCTAssertEqual(choices.map { $0.accessibilityLabel() }, ["tokenmetro，deepseek-flash", "tokenmetro，glm-5.3", "DeepSeek，deepseek-flash"])
+     XCTAssertTrue(choices.allSatisfy { $0.isEnabled && $0.submenu == nil && $0.attributedTitle?.containsAttachments == true })
+     let efforts = try XCTUnwrap(menu.item(withTitle: "思考强度")?.submenu)
+     XCTAssertEqual(efforts.items.filter { $0.state == .on }.map(\.title), ["高"])
+     let low = try XCTUnwrap(efforts.item(withTitle: "低"))
+     XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(low.action), to: low.target, from: low))
+     XCTAssertEqual(session.active.modelSelection?.providerID, direct.providerID)
+     XCTAssertEqual(session.active.modelSelection?.reasoningEffort, "low")
+     let first = try XCTUnwrap(choices.first)
+     XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(first.action), to: first.target, from: first))
+     XCTAssertEqual(session.active.modelSelection, gateway)
+     let updated = panel.makeModelMenu(models: models, current: session.active.modelSelection)
+     XCTAssertEqual(updated.items.filter { $0.state == .on }.compactMap { $0.representedObject as? AgentModelSelection }, [gateway])
+     XCTAssertNotNil(updated.item(withTitle: "图片能力未确认"))
+ }
+
+ func testModelMenuDistinguishesSameNameProvidersWithoutChangingSelections() throws {
+     let suite = "StacioModelMenu.\(UUID())"
+     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+     defer { defaults.removePersistentDomain(forName: suite) }
+     let settings = AppSettingsStore(defaults: defaults)
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     func provider(_ url: String, _ ids: [String]) -> AIProviderConfiguration {
+         let models = ids.map { id in
+             var model = AIProviderModelConfiguration(id: id, isEnabled: true, isManual: true, wasReturnedByLatestCatalog: false)
+             model.capabilities.supportsImages = true
+             model.capabilities.supportedReasoningEfforts = [.low, .high]
+             return model
+         }
+         return AIProviderConfiguration(id: UUID(), profile: .openAICompatible, displayName: "My Gateway",
+             baseURL: url, models: models, defaultModelID: ids.first, compatibilityProtocol: .chatCompletions,
+             maxRetryCount: 0, requestTimeoutSeconds: 30, userAgent: "Stacio", isEnabled: true,
+             lastVerifiedAt: nil, lastModelSyncAt: nil)
+     }
+     let first = provider("https://EXAMPLE.test:443/private/v1?key=hidden#fragment", ["deepseek-flash", "glm-5.3"])
+     var second = provider("https://other.example.test:8443/v1", ["deepseek-flash"])
+     second.displayName = " My Gateway "
+     func save() throws {
+         try settings.saveAIProviderSettings(.init(aiProviders: [first, second], defaultAIProviderID: first.id))
+     }
+     try save()
+     let session = AgentSession(store: AgentStore(rootDirectory: root, saveDebounce: 0),
+         providerResolver: AgentProviderResolver(settingsStore: settings, keyStore: PromptEnhancementKeyStore()),
+         executorResolver: PerTerminalInertResolver())
+     let panel = AgentPanelViewController(session: session)
+     func menu() -> NSMenu {
+         session.refreshModels()
+         return panel.makeModelMenu(models: session.availableModels, current: session.active.modelSelection)
+     }
+     let initial = menu()
+     XCTAssertEqual(Array(modelMenuTitles(initial).prefix(4)), [
+         "My Gateway", "deepseek-flash · example.test", "glm-5.3", "deepseek-flash · other.example.test:8443"
+     ])
+     let rows = initial.items.filter { ($0.representedObject as? AgentModelSelection)?.modelID == "deepseek-flash" }
+     XCTAssertEqual(rows.map { $0.accessibilityLabel() }, [
+         "My Gateway，deepseek-flash · example.test", "My Gateway，deepseek-flash · other.example.test:8443"
+     ])
+     XCTAssertEqual(rows.map(\.state), [.on, .off])
+     let target = try XCTUnwrap(rows.last)
+     XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(target.action), to: target.target, from: target))
+     XCTAssertEqual(session.active.modelSelection?.providerID, second.id.uuidString)
+     XCTAssertEqual(session.active.modelSelection?.menuLabel, "deepseek-flash")
+
+     second.baseURL = "https://example.test/different/path"
+     try save()
+     let sameHost = menu()
+     XCTAssertEqual(Array(modelMenuTitles(sameHost).prefix(4)), [
+         "My Gateway", "deepseek-flash · 配置 1", "glm-5.3", "deepseek-flash · 配置 2"
+     ])
+     XCTAssertEqual(sameHost.items.filter { $0.state == .on }.map { $0.accessibilityLabel() }, ["My Gateway，deepseek-flash · 配置 2"])
+     second.baseURL = "http://[::1]:8080/v1"
+     try save()
+     XCTAssertTrue(modelMenuTitles(menu()).contains("deepseek-flash · [::1]:8080"))
+     for unusableURL in ["https://user:password@other.test/v1", "https://other.test%2Fprivate/v1", ""] {
+         second.baseURL = unusableURL
+         try save()
+         let fallback = menu()
+         XCTAssertEqual(Array(modelMenuTitles(fallback).prefix(4)), Array(modelMenuTitles(sameHost).prefix(4)))
+         XCTAssertEqual(fallback.items.filter { $0.state == .on }.map { $0.accessibilityLabel() }, ["My Gateway，deepseek-flash · 配置 2"])
+     }
+     second.baseURL = "https://other.example.test/v1"
+     second.displayName = "Other"
+     try save()
+     XCTAssertEqual(Array(modelMenuTitles(menu()).prefix(6)), ["My Gateway", "deepseek-flash", "glm-5.3", "-", "Other", "deepseek-flash"])
+ }
+
+ func testModelMenuNumbersConfigurationsConsistentlyAcrossOverlappingModels() throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let session = AgentSession(store: AgentStore(rootDirectory: root, saveDebounce: 0), executorResolver: PerTerminalInertResolver())
+     let panel = AgentPanelViewController(session: session)
+     func model(_ provider: String, _ id: String) -> AgentModelSelection {
+         AgentModelSelection(providerID: provider, providerName: "Gateway", modelID: id, modelDisplayName: id)
+     }
+     let models = [model("a", "first"), model("b", "first"), model("b", "second"), model("c", "second")]
+     let menu = panel.makeModelMenu(models: models, current: nil)
+     XCTAssertEqual(modelMenuTitles(menu), [
+         "Gateway", "first · 配置 1", "first · 配置 2", "second · 配置 2", "second · 配置 3", "-", "添加模型"
+     ])
+     XCTAssertEqual(menu.items.compactMap { $0.representedObject as? AgentModelSelection }, models)
+ }
+
+ func testModelMenuKeepsEmptyStateAndSingleProviderAccessible() throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let session = AgentSession(store: AgentStore(rootDirectory: root, saveDebounce: 0), executorResolver: PerTerminalInertResolver())
+     let panel = AgentPanelViewController(session: session)
+     let empty = panel.makeModelMenu(models: [], current: nil)
+     XCTAssertEqual(modelMenuTitles(empty), ["尚未配置模型", "-", "添加模型"])
+     XCTAssertEqual(empty.items.first?.isEnabled, false)
+     var opened = false
+     panel.onRequestSettings = { opened = true }
+     let add = try XCTUnwrap(empty.items.last)
+     XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(add.action), to: add.target, from: add))
+     XCTAssertTrue(opened)
+
+     let single = AgentModelSelection(providerID: "a", providerName: "  ", modelID: "model", modelDisplayName: "Model")
+     let menu = panel.makeModelMenu(models: [single], current: nil)
+     XCTAssertEqual(menu.items.filter(\.isSectionHeader).map(\.title), ["未命名供应商"])
+     XCTAssertEqual(modelMenuTitles(menu), ["未命名供应商", "Model", "-", "添加模型"])
+     XCTAssertFalse(menu.items.contains { $0.state == .on })
  }
 
  func testPermissionMenuExplainsGlobalScopeAndOpensItsSettings() throws {
@@ -158,7 +769,7 @@ final class AgentCoreTests: XCTestCase {
      XCTAssertEqual(choices.first(where: { $0.state == .on })?.title, "完全权限")
      XCTAssertEqual(menu.items.first?.title, "当前对话权限")
      XCTAssertNotNil(menu.items.first(where: { $0.title == "全局审批策略：请求批准" }))
-     XCTAssertNotNil(menu.items.first(where: { $0.title.contains("包括完全权限对话") }))
+     XCTAssertEqual(choices.first(where: { $0.state == .on })?.toolTip, L10n.Settings.fullAccessHelp)
      let entry = try XCTUnwrap(menu.items.last)
      XCTAssertEqual(entry.title, L10n.Settings.openAIExecutionPermissions)
      XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(entry.action), to: entry.target, from: entry))
@@ -166,21 +777,246 @@ final class AgentCoreTests: XCTestCase {
      XCTAssertEqual(session.active.permissionMode, .dangerFullAccess)
  }
 
+ func testPermissionMenuShowsOneCompactExplanationForTheSelectedMode() throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let session = AgentSession(store: AgentStore(rootDirectory: root, saveDebounce: 0), executorResolver: PerTerminalInertResolver())
+     let panel = AgentPanelViewController(session: session)
+     let policies: [AgentConfirmationPolicyPreference] = [
+         .allowAllWithoutPrompt, .allowLowRiskWithoutPrompt, .allowReadOnlyWithoutPrompt, .requireEveryCommand
+     ]
+     for mode in AgentPermissionMode.allCases {
+         session.setPermissionMode(mode)
+         for policy in policies {
+             for autoRun in [true, false] {
+                 let preferences = AppSettings(agentConfirmationPolicy: policy, aiAutoRunProposedCommands: autoRun)
+                 let menu = panel.makePermissionMenu(preferences: preferences)
+                 menu.update()
+                 let choices = menu.items.filter { $0.representedObject is String }
+                 XCTAssertEqual(choices.filter { $0.state == .on }.map(\.title), [mode.label])
+                 XCTAssertTrue(choices.allSatisfy { $0.isEnabled && $0.toolTip != nil && $0.accessibilityHelp() == $0.toolTip })
+                 XCTAssertEqual(menu.items.filter(\.isSectionHeader).map(\.title), ["当前对话权限", "全局审批策略：\(policy.displayName)"])
+                 XCTAssertLessThan(menu.size.width, 320, "\(mode) / \(policy) / autoRun=\(autoRun)")
+                 let summary: String
+                 if #available(macOS 14.4, *) {
+                     let checked = try XCTUnwrap(choices.first { $0.state == .on })
+                     summary = try XCTUnwrap(checked.subtitle)
+                     XCTAssertEqual(menu.items.compactMap(\.subtitle), [summary])
+                 } else {
+                     let description = try XCTUnwrap(menu.item(at: 1))
+                     XCTAssertFalse(description.isEnabled)
+                     summary = description.title
+                 }
+                 switch mode {
+                 case .supervised: XCTAssertEqual(summary, "每条终端命令都由你确认")
+                 case .smartApproval where !autoRun: XCTAssertTrue(summary.contains("自动执行已关闭"))
+                 case .smartApproval where policy == .requireEveryCommand: XCTAssertTrue(summary.contains("逐条确认"))
+                 case .smartApproval where policy == .allowReadOnlyWithoutPrompt: XCTAssertTrue(summary.contains("只读"))
+                 case .smartApproval: XCTAssertTrue(summary.contains("低风险"))
+                 case .dangerFullAccess:
+                     XCTAssertTrue(summary.contains("常规运维"))
+                     XCTAssertTrue(summary.contains("需确认"))
+                 }
+                 XCTAssertEqual(session.active.permissionMode, mode)
+             }
+         }
+     }
+ }
+
+ private func permissionButton(in view: NSView) -> NSButton? {
+     if view.accessibilityIdentifier() == "Stacio.Agent.permission" { return view as? NSButton }
+     return view.subviews.lazy.compactMap { self.permissionButton(in: $0) }.first
+ }
+
+ private func selectedPermissionSummary(in menu: NSMenu) throws -> String {
+     if #available(macOS 14.4, *) { return try XCTUnwrap(menu.items.first { $0.state == .on }?.subtitle) }
+     return try XCTUnwrap(menu.item(at: 1)?.title)
+ }
+
+ func testPermissionMenuRespectsTerminalRestrictionsWithoutChangingModes() throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let pane = ShellEventTerminal()
+     let session = AgentSession(store: AgentStore(rootDirectory: root, saveDebounce: 0),
+                                terminalLister: FixedTerminalLister(), executorResolver: ShellEventResolver(target: pane))
+     session.syncActiveTerminal()
+     let panel = AgentPanelViewController(session: session)
+     let button = try XCTUnwrap(permissionButton(in: panel.view))
+     let preferences = AppSettings(agentConfirmationPolicy: .allowAllWithoutPrompt, aiAutoRunProposedCommands: true)
+     for policy in ["disabled", "commandCard"] {
+         pane.agentAutomationPolicy = .init(aiExecutionPolicy: policy)
+         let restriction = try XCTUnwrap(AgentPermissionPolicy.terminalRestriction(pane.agentAutomationPolicy))
+         for mode in AgentPermissionMode.allCases {
+             session.setPermissionMode(mode)
+             let menu = panel.makePermissionMenu(preferences: preferences)
+             XCTAssertEqual(try selectedPermissionSummary(in: menu), restriction)
+             XCTAssertTrue(menu.items.filter { $0.representedObject != nil }.allSatisfy { $0.toolTip == restriction && $0.accessibilityHelp() == restriction })
+             XCTAssertTrue(button.toolTip?.contains(restriction) == true)
+             XCTAssertEqual(button.accessibilityHelp(), button.toolTip)
+             XCTAssertEqual(session.active.permissionMode, mode)
+         }
+     }
+     let cases: [(SessionAutomationPolicy, String)] = [
+         (.init(environment: "production"), "生产环境"),
+         (.init(aiExecutionPolicy: "requireEveryCommand"), "逐条确认"),
+         (.init(aiExecutionPolicy: "readOnlyAuto"), "只读")
+     ]
+     for (automation, reason) in cases {
+         pane.agentAutomationPolicy = automation
+         session.setPermissionMode(.smartApproval)
+         XCTAssertTrue(try selectedPermissionSummary(in: panel.makePermissionMenu(preferences: preferences)).contains(reason))
+         session.setPermissionMode(.dangerFullAccess)
+         XCTAssertTrue(try selectedPermissionSummary(in: panel.makePermissionMenu(preferences: preferences)).contains("常规运维"))
+     }
+     XCTAssertTrue(pane.inputs.isEmpty)
+ }
+
+ func testPermissionMenuTracksAttachedTerminalsAndConnectionChanges() throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let a = ShellEventTerminal(), b = ShellEventTerminal()
+     a.runtimeID = "a"
+     b.runtimeID = "b"
+     a.agentAutomationPolicy = .init(aiExecutionPolicy: "disabled")
+     b.agentAutomationPolicy = .init(aiExecutionPolicy: "commandCard")
+     let lister = SwitchableTerminalLister(currentID: "a")
+     let session = AgentSession(store: AgentStore(rootDirectory: root), terminalLister: lister,
+                                executorResolver: ScopedTestResolver(panes: ["a": a, "b": b]))
+     session.syncActiveTerminal()
+     let panel = AgentPanelViewController(session: session)
+     let button = try XCTUnwrap(permissionButton(in: panel.view))
+     func summary() throws -> String {
+         try selectedPermissionSummary(in: panel.makePermissionMenu(preferences: session.permissionPreferences))
+     }
+     XCTAssertTrue(try summary().contains("已禁用"))
+     session.attachTerminal(runtimeID: "b")
+     XCTAssertTrue(try summary().contains("确认"))
+     session.setPermissionMode(.dangerFullAccess)
+     XCTAssertTrue(try summary().contains("各终端"))
+     XCTAssertTrue(button.toolTip?.contains("各终端") == true)
+     lister.otherGeneration = 2
+     session.refreshTerminals(keepActiveConversation: session.active.id)
+     XCTAssertTrue(try summary().contains("重新添加"))
+     lister.otherGeneration = 1
+     session.refreshTerminals(keepActiveConversation: session.active.id)
+     session.removeContextChip(try XCTUnwrap(session.active.draftChips.first?.id))
+     XCTAssertTrue(try summary().contains("已禁用"))
+     session.select(AgentConversation(boundRuntimeID: "a", boundConnectionGeneration: 0))
+     XCTAssertTrue(session.captureTurnTargets([]))
+     XCTAssertEqual(session.targetForTurn(requestedID: nil)?.connectionGeneration, 1)
+     XCTAssertTrue(try summary().contains("已禁用"))
+     lister.currentID = "b"
+     session.refreshTerminals()
+     XCTAssertTrue(try summary().contains("命令卡片"))
+     XCTAssertFalse(button.toolTip?.contains("已禁用") == true)
+     lister.otherGeneration = 2
+     panel.refreshForCurrentContext()
+     XCTAssertTrue(try summary().contains("连接"))
+     XCTAssertFalse(button.toolTip?.contains("命令卡片") == true)
+     XCTAssertTrue(a.inputs.isEmpty && b.inputs.isEmpty)
+ }
+
+ func testPermissionMenuKeepsRunningTargetUntilTheTurnStops() throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let a = ShellEventTerminal(), b = ShellEventTerminal()
+     a.runtimeID = "a"
+     a.agentAutomationPolicy = .init(aiExecutionPolicy: "disabled")
+     b.runtimeID = "b"
+     b.agentAutomationPolicy = .init(aiExecutionPolicy: "commandCard")
+     let lister = SwitchableTerminalLister(currentID: "a")
+     let session = AgentSession(store: AgentStore(rootDirectory: root), terminalLister: lister,
+                                executorResolver: ScopedTestResolver(panes: ["a": a, "b": b]))
+     session.syncActiveTerminal()
+     let panel = AgentPanelViewController(session: session)
+     let button = try XCTUnwrap(permissionButton(in: panel.view))
+     let menu = panel.makePermissionMenu(preferences: session.permissionPreferences)
+     session.updateDraft("检查当前终端")
+     session.send()
+     defer { if session.isRunning { session.stop() } }
+     XCTAssertTrue(session.isRunning)
+     lister.currentID = "b"
+     panel.refreshForCurrentContext()
+     XCTAssertFalse(button.isEnabled)
+     XCTAssertTrue(button.toolTip?.contains("已禁用") == true)
+     XCTAssertTrue(button.accessibilityHelp()?.contains("当前任务结束后可更改权限") == true)
+     let item = try XCTUnwrap(menu.item(withTitle: AgentPermissionMode.smartApproval.label))
+     XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
+     XCTAssertEqual(session.active.permissionMode, .supervised)
+     session.stop()
+     panel.refreshForCurrentContext()
+     XCTAssertTrue(button.isEnabled)
+     XCTAssertTrue(button.toolTip?.contains("命令卡片") == true)
+     XCTAssertFalse(button.accessibilityHelp()?.contains("当前任务结束后可更改权限") == true)
+     XCTAssertTrue(a.inputs.isEmpty && b.inputs.isEmpty)
+ }
+
+ func testPermissionMenuDoesNotResolveTheTerminalOnEveryKeystroke() throws {
+     final class CountingResolver: AgentTerminalResolving {
+         let pane = ShellEventTerminal()
+         var count = 0
+         func resolveTerminalTarget(_ target: AgentTarget) throws -> AgentTerminalTarget {
+             count += 1
+             return pane
+         }
+     }
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let resolver = CountingResolver()
+     let session = AgentSession(store: AgentStore(rootDirectory: root), terminalLister: FixedTerminalLister(), executorResolver: resolver)
+     session.syncActiveTerminal()
+     let panel = AgentPanelViewController(session: session)
+     _ = panel.view
+     let count = resolver.count
+     for i in 1...20 { session.updateDraft(String(repeating: "字", count: i)) }
+     XCTAssertEqual(resolver.count, count)
+     resolver.pane.agentAutomationPolicy = .init(aiExecutionPolicy: "disabled")
+     XCTAssertTrue(try selectedPermissionSummary(in: panel.makePermissionMenu(preferences: AppSettings())).contains("已禁用"))
+ }
+
+ func testPermissionMenuIgnoresActionsFromAnotherConversationOrOutdatedMode() throws {
+     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+     defer { try? FileManager.default.removeItem(at: root) }
+     let session = AgentSession(store: AgentStore(rootDirectory: root, saveDebounce: 0), executorResolver: PerTerminalInertResolver())
+     let panel = AgentPanelViewController(session: session)
+     func selectSmart(_ menu: NSMenu) throws {
+         let item = try XCTUnwrap(menu.item(withTitle: AgentPermissionMode.smartApproval.label))
+         XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
+     }
+     session.setPermissionMode(.supervised)
+     let old = panel.makePermissionMenu(preferences: AppSettings())
+     let previousID = session.active.id
+     session.startNewConversation()
+     XCTAssertNotEqual(previousID, session.active.id)
+     try selectSmart(old)
+     XCTAssertEqual(session.active.permissionMode, .supervised)
+     let stale = panel.makePermissionMenu(preferences: AppSettings())
+     session.setPermissionMode(.dangerFullAccess)
+     try selectSmart(stale)
+     XCTAssertEqual(session.active.permissionMode, .dangerFullAccess)
+     try selectSmart(panel.makePermissionMenu(preferences: AppSettings()))
+     XCTAssertEqual(session.active.permissionMode, .smartApproval)
+ }
+
  func testPermissionTooltipKeepsGlobalConstraintAfterRunningStateRefresh() throws {
      let composer = AgentComposerView(frame: .zero)
+     let button = try XCTUnwrap(permissionButton(in: composer))
+     composer.apply(model: nil, permission: .supervised, preferences: AppSettings(agentConfirmationPolicy: .allowAllWithoutPrompt))
+     XCTAssertTrue(button.toolTip?.contains("每条终端命令都由你确认") == true)
+     XCTAssertTrue(button.toolTip?.contains("全局审批策略：完全权限") == true)
+     XCTAssertFalse(button.toolTip?.contains(L10n.Settings.fullAccessHelp) == true)
      composer.apply(model: nil, permission: .dangerFullAccess, preferences: AppSettings(agentConfirmationPolicy: .requireEveryCommand))
-     func findButton(_ view: NSView) -> NSButton? {
-         if view.accessibilityIdentifier() == "Stacio.Agent.permission" { return view as? NSButton }
-         return view.subviews.lazy.compactMap { findButton($0) }.first
-     }
-     let button = try XCTUnwrap(findButton(composer))
      composer.applyRunning(true)
      XCTAssertFalse(button.isEnabled)
-     XCTAssertTrue(button.toolTip?.contains("包括完全权限对话") == true)
+     XCTAssertEqual(button.accessibilityHelp(), button.toolTip)
+     XCTAssertTrue(button.accessibilityHelp()?.contains("当前任务结束后可更改权限") == true)
+     XCTAssertTrue(button.toolTip?.contains("完全权限自动执行常规运维命令，风险较高或无法判断的操作会请求批准") == true)
      composer.applyRunning(false)
      XCTAssertTrue(button.isEnabled)
+     XCTAssertEqual(button.accessibilityHelp(), button.toolTip)
+     XCTAssertFalse(button.accessibilityHelp()?.contains("当前任务结束后可更改权限") == true)
      XCTAssertTrue(button.toolTip?.contains("当前对话权限：完全权限") == true)
-     XCTAssertTrue(button.toolTip?.contains("包括完全权限对话") == true)
+     XCTAssertTrue(button.toolTip?.contains("完全权限自动执行常规运维命令，风险较高或无法判断的操作会请求批准") == true)
  }
 
  func testBackgroundSettingsNotificationRefreshesPermissionControlsOnMainThread() async throws {
@@ -189,11 +1025,7 @@ final class AgentCoreTests: XCTestCase {
      let session = AgentSession(store: AgentStore(rootDirectory: root, saveDebounce: 0), executorResolver: PerTerminalInertResolver())
      session.setPermissionMode(.dangerFullAccess)
      let panel = AgentPanelViewController(session: session)
-     func findButton(_ view: NSView) -> NSButton? {
-         if view.accessibilityIdentifier() == "Stacio.Agent.permission" { return view as? NSButton }
-         return view.subviews.lazy.compactMap { findButton($0) }.first
-     }
-     let button = try XCTUnwrap(findButton(panel.view))
+     let button = try XCTUnwrap(permissionButton(in: panel.view))
      button.title = "等待设置刷新"
      let refreshed = expectation(description: "permission control refreshed on main thread")
      let posted = expectation(description: "background settings notification returned")
@@ -209,7 +1041,7 @@ final class AgentCoreTests: XCTestCase {
      }
      await fulfillment(of: [posted, refreshed], timeout: 5)
      XCTAssertEqual(button.title, "完全权限")
-     XCTAssertTrue(button.toolTip?.contains(AgentPermissionPolicy.globalConstraintDescription(preferences: session.permissionPreferences)) == true)
+     XCTAssertTrue(button.toolTip?.contains("全局审批策略：\(session.permissionPreferences.agentConfirmationPolicy.displayName)") == true)
      XCTAssertTrue(button.isEnabled)
      withExtendedLifetime(panel) {}
  }
@@ -277,6 +1109,19 @@ final class AgentCoreTests: XCTestCase {
  }
  }
 
+ func testFullAccessDoesNotLeaveFollowRunningInTheTerminal() {
+     for command in ["tail -f sample.log", "tail -F sample.log", "tail --follow=name sample.log", "tail --fo sample.log",
+                     "tail -qf sample.log | head -n 2", "tail +1f sample.log", "journalctl -f", "top"] {
+         let call = AgentToolInvocation(id: "follow", name: AgentToolCatalog.terminalCommand, title: "日志", argumentsJSON: "{}", command: command)
+         guard case .deny = AgentPermissionPolicy.decide(invocation: call, mode: .dangerFullAccess) else {
+             XCTFail("unbounded command: " + command); continue
+         }
+     }
+     for command in ["tail -n 20 sample.log", "tail -10 sample.log", "tail --lines=+2 sample.log", "tail -- -f"] {
+         XCTAssertTrue(AgentPermissionPolicy.isReadOnly(command: command), command)
+     }
+ }
+
  func testHardRuleAlwaysAsksEvenInDangerMode() {
  let invocation =  AgentToolInvocation(
  id: "c3",
@@ -290,6 +1135,16 @@ final class AgentCoreTests: XCTestCase {
  return
  }
  XCTAssertTrue(request.isDangerous)
+ }
+
+ func testDiskErasureRequiresDangerousApprovalButReadingADiskDoesNot() {
+     for (command, expected) in [("diskutil eraseDisk APFS Test /dev/disk9", true), ("mkfs.ext4 /dev/vda", true), ("dd of=/dev/nvme0n1", true),
+                                 ("wipefs --all /dev/sdb", true), ("wipefs /dev/sdb", false), ("dd if=/dev/disk9 of=/tmp/test", false)] {
+         let invocation = AgentToolInvocation(id: "disk", name: AgentToolCatalog.terminalCommand, title: "disk", argumentsJSON: "{}", command: command)
+         if case .ask(let approval) = AgentPermissionPolicy.decide(invocation: invocation, mode: .dangerFullAccess) {
+             XCTAssertEqual(approval.isDangerous, expected, command)
+         } else { XCTAssertFalse(expected, command) }
+     }
  }
 
  func testPermissionModesUseRiskAndTerminalPolicy() {
@@ -306,22 +1161,27 @@ final class AgentCoreTests: XCTestCase {
  case .allow = decision("systemctl reload nginx.service", .dangerFullAccess),
  case .ask = decision("systemctl reload nginx.service", .smartApproval),
  case .allow = decision("systemctl reload nginx.service", .dangerFullAccess, .init(environment: "staging")),
- case .ask = decision("touch ./result.txt", .dangerFullAccess, .init(environment: "production")),
- case .ask = decision("pwd", .dangerFullAccess, .init(aiExecutionPolicy: "requireEveryCommand")),
+ case .allow = decision("touch ./result.txt", .dangerFullAccess, .init(environment: "production")),
+ case .allow = decision("pwd", .dangerFullAccess, .init(aiExecutionPolicy: "requireEveryCommand")),
  case .deny = decision("pwd", .dangerFullAccess, .init(aiExecutionPolicy: "disabled")) else {
  return XCTFail("审批档位及目标终端策略必须共同决定是否放行")
  }
- for command in ["docker version", "docker ps -a", "journalctl --unit=nginx --no-pager -n 50", "journalctl --no-pager -n 50 -u nginx", "journalctl -u nginx --lines=1000 --no-pager", "ss -tunlp", "sw_vers", "git status", "sudo apt-get update", "apt install -y docker.io", "sudo apt-get --assume-yes install curl", "systemctl restart docker"] {
+ for command in ["docker version", "docker ps -a", "journalctl --unit=nginx --no-pager -n 50", "journalctl --no-pager -n 50 -u nginx", "journalctl -u nginx --lines=1000 --no-pager", "ss -tunlp", "sw_vers", "git status", "git diff --stat", "git diff --cached --stat", "git rev-parse HEAD", "sudo apt-get update", "apt install -y docker.io", "sudo apt-get --assume-yes install curl", "systemctl restart docker"] {
  guard case .allow = decision(command, .dangerFullAccess),
        case .ask = decision(command, .smartApproval),
-       case .ask = decision(command, .dangerFullAccess, .init(environment: "production")) else {
+       case .allow = decision(command, .dangerFullAccess, .init(environment: "production")) else {
  return XCTFail("完全权限专项规则或会话限制未生效：\(command)")
  }
  }
- for command in ["systemctl start reboot.target", "sudo systemctl start systemd-poweroff.service", "systemctl restart nginx.service poweroff.target", "apt install docker.io", "apt install -y docker.io-", "journalctl -u nginx", "journalctl -u nginx --no-pager", "journalctl --unit= --no-pager -n 10", "journalctl -u nginx --unit=app --no-pager -n 10", "journalctl -u nginx --no-pager -f", "journalctl --no-pager -u nginx -n 1001", "journalctl -u nginx --no-pager -n all", "apt install -y ./local.deb", "systemctl restart --all", "docker rm api", "unknown-program"] {
+ for command in ["systemctl start reboot.target", "sudo systemctl start systemd-poweroff.service", "systemctl restart nginx.service poweroff.target", "apt install -y docker.io-", "apt install -y ./local.deb", "systemctl restart --all", "docker rm api", "unknown-program"] {
  guard case .ask = decision(command, .dangerFullAccess) else { return XCTFail("需要审批：\(command)") }
  }
- for command in ["sort -ro /tmp/output /tmp/input", "find . -delete", "echo ok; touch /tmp/file", "pwd\nwhoami", "echo $(whoami)"] {
+ for command in ["apt install docker.io", "journalctl -u nginx", "journalctl -u nginx --no-pager", "journalctl --unit= --no-pager -n 10", "journalctl -u nginx --unit=app --no-pager -n 10", "journalctl -u nginx --no-pager -f", "journalctl --no-pager -u nginx -n 1001", "journalctl -u nginx --no-pager -n all"] {
+ guard case .deny = decision(command, .dangerFullAccess) else { return XCTFail("需要审批：\(command)") }
+ }
+ guard case .allow = decision("echo ok; touch /tmp/file", .dangerFullAccess),
+       case .ask = decision("echo ok; touch /tmp/file", .smartApproval) else { return XCTFail("常规操作需按对话权限区分") }
+ for command in ["sort -ro /tmp/output /tmp/input", "find . -delete", "pwd\nwhoami", "echo $(whoami)"] {
  guard case .ask = decision(command, .smartApproval), case .ask = decision(command, .dangerFullAccess) else {
  XCTFail("不能自动放行有副作用或不透明的命令：\(command)")
  continue
@@ -339,8 +1199,8 @@ final class AgentCoreTests: XCTestCase {
  case .allow = decision(command, .smartApproval),
  case .allow = decision(command, .dangerFullAccess, .init(aiExecutionPolicy: "readOnlyAuto")),
  case .ask = decision(command, .supervised),
- case .ask = decision(command, .dangerFullAccess, .init(environment: "production")),
- case .ask = decision(command, .dangerFullAccess, .init(aiExecutionPolicy: "requireEveryCommand")),
+ case .allow = decision(command, .dangerFullAccess, .init(environment: "production")),
+ case .allow = decision(command, .dangerFullAccess, .init(aiExecutionPolicy: "requireEveryCommand")),
  case .deny = decision(command, .dangerFullAccess, .init(aiExecutionPolicy: "disabled")) else {
  return XCTFail("有限批次的 CPU 采样必须按终端及会话策略审批")
  }
@@ -352,9 +1212,12 @@ final class AgentCoreTests: XCTestCase {
  continue
  }
  }
- for sample in ["uptime && touch /tmp/stacio-test", "top", "top -b -n20 -d1", "top -b -n2", command + " > /tmp/cpu-report", command + " /tmp/input", #"top -bn1 | sed -n 's/load/LOAD/p'"#, "top -bn1 | head -n15 /tmp/input", "top -bn1 | head -n15 | wc -l"] {
- guard case .ask = decision(sample, .dangerFullAccess) else {
- XCTFail("应要求审批：\(sample)")
+ for sample in [command + " > /tmp/cpu-report", command + " /tmp/input", #"top -bn1 | sed -n 's/load/LOAD/p'"#] {
+ guard case .ask = decision(sample, .dangerFullAccess) else { XCTFail(sample); continue }
+ }
+ for sample in ["top", "top -b -n20 -d1", "top -b -n2"] {
+ guard case .deny = decision(sample, .dangerFullAccess) else {
+ XCTFail("不应自动执行：\(sample)")
  continue
  }
  }
@@ -576,6 +1439,7 @@ final class AgentCoreTests: XCTestCase {
  XCTAssertNil(result.exitCode)
  XCTAssertEqual(result.completion, .unknown)
  XCTAssertTrue(result.output.contains("definitely-not-here-exec"))
+ XCTAssertEqual(AgentCommandResult(command: "ls /definitely-not-here-exec", result: result).status, .failure, result.output.debugDescription)
  }
 
  @MainActor
@@ -590,7 +1454,7 @@ final class AgentCoreTests: XCTestCase {
  XCTAssertNotNil(result.errorMessage, "应给出错误说明，实际：\(result)")
  }
 
-private final class LiveShell {
+final class LiveShell {
  private let process = Process()
  private let stdout = Pipe()
  private let stdinPipe = Pipe()
@@ -598,11 +1462,12 @@ private final class LiveShell {
  private var buffer = ""
 
  let prompt: String
- init(prompt: String = "test@localhost:~$ ") throws {
+ init(prompt: String = "test@localhost:~$ ", zsh: Bool = false) throws {
  self.prompt = prompt
- process.executableURL = URL(fileURLWithPath: "/bin/bash")
- process.arguments = ["--noprofile", "--norc", "-i"]
- process.environment = ["PS1": prompt, "TERM": "dumb", "PATH": "/usr/bin:/bin"]
+ process.executableURL = URL(fileURLWithPath: zsh ? "/bin/zsh" : "/bin/bash")
+ process.arguments = zsh ? ["-dfi"] : ["--noprofile", "--norc", "-i"]
+ process.environment = ["PS1": prompt, "TERM": "dumb", "PATH": "/usr/bin:/bin", "HISTFILE": "/dev/null", "HOME": "/"]
+ process.currentDirectoryURL = URL(fileURLWithPath: "/")
  process.standardOutput = stdout
  process.standardError = stdout
  process.standardInput = stdinPipe
@@ -621,12 +1486,13 @@ private final class LiveShell {
  return buffer
  }
 
- func waitForPrompt() async throws {
-     for _ in 0..<100 {
-         if transcript.hasSuffix(prompt) { return }
+ func waitForPrompt(after marker: String = "") async throws {
+     for _ in 0..<200 {
+         let text = transcript
+         if text.hasSuffix(prompt), marker.isEmpty || text.contains(marker) { return }
          try await Task.sleep(for: .milliseconds(10))
      }
-     XCTFail("本地 Bash 未返回测试提示符")
+     XCTFail("本地 Shell 未返回测试提示符")
      throw CocoaError(.executableLoad)
  }
 
@@ -1281,7 +2147,7 @@ private final class LiveShell {
         let session = AgentSession(store: AgentStore(rootDirectory: support, saveDebounce: 0),
                                    terminalLister: FixedTerminalLister(), executorResolver: ShellEventResolver(target: terminal))
         let turn = Task {
-            await session.runToolForTesting(name: AgentToolCatalog.terminalCommand, arguments: #"{"command":"mpstat11","terminal_id":"t1"}"#, permission: .dangerFullAccess, repeating: true, followUpArguments: #"{"command":"uptime","terminal_id":"t1"}"#)
+            await session.runToolForTesting(name: AgentToolCatalog.terminalCommand, arguments: #"{"command":"mpstat11","terminal_id":"t1"}"#, permission: .smartApproval, repeating: true, followUpArguments: #"{"command":"uptime","terminal_id":"t1"}"#)
         }
         let approval = expectation(description: "initial unclassified command requires approval")
         session.onChange = { change in
@@ -1356,6 +2222,14 @@ private final class LiveShell {
 }
 
 
+private struct ScopedTestResolver: AgentTerminalResolving {
+    let panes: [String: ShellEventTerminal]
+    func resolveTerminalTarget(_ target: AgentTarget) throws -> AgentTerminalTarget {
+        guard case let .runtimeID(id) = target, let pane = panes[id] else { throw AgentExecutionError.terminalNotFound }
+        return pane
+    }
+}
+
 private struct PerTerminalInertResolver: AgentTerminalResolving {
 	func resolveTerminalTarget(_ target: AgentTarget) throws -> AgentTerminalTarget {
 		throw AgentExecutionError.terminalNotFound
@@ -1388,13 +2262,14 @@ private struct PerTerminalInertResolver: AgentTerminalResolving {
 }
 
 private final class SwitchableTerminalLister: AgentTerminalSessionListing {
-	var currentID: String
+	var otherGeneration: UInt64 = 1
+ var currentID: String
 	init(currentID: String) { self.currentID = currentID }
 	func listAgentTerminalSessions() -> [AgentTerminalSessionSummary] {
 		["a", "b"].map { id in
 			AgentTerminalSessionSummary(
 				runtimeID: id,
-				connectionGeneration:1,
+				connectionGeneration: id == "b" ? otherGeneration : 1,
 				title: id.uppercased(),
 				kind: "ssh",
 				environment: "test",
@@ -1478,15 +2353,16 @@ struct EchoingTerminalResolver: AgentTerminalResolving {
 /// Supplies live output and independently reports shell completion.
 @MainActor
 final class ShellEventTerminal: AgentTerminalTarget {
-	var runtimeID: String { "t1" }
+	var runtimeID = "t1"
+    var agentAutomationPolicy = SessionAutomationPolicy.default
 	var agentLiveSessionContext: TunnelLiveSessionContext? { nil }
 	var agentRuntimeGeneration: UInt64 {1 }
 	var isAgentRuntimeConnected: Bool { true }
 	var agentTitle: String { "test" }
 	var agentCommandCompletionGeneration: UInt64 = 1
 	var supportsAgentCompletionMarker: Bool { true }
-	var isAwaitingSensitiveInput: Bool { false }
-	var isSensitiveInputProtectionActive: Bool { false }
+    var isAwaitingSensitiveInput = false
+    var isSensitiveInputProtectionActive = false
 	var sent = ""
 	var completesImmediately = true
     var immediateOutput = "done\n"

@@ -48,7 +48,7 @@ public extension LiveTunnelCoreBridging {
         proxyJump: SshProxyJumpRuntimeConfig,
         profile: TunnelProfile
     ) throws -> TunnelRuntimeStatus {
-        throw SshRuntimeError.Transport(message: "ProxyJump tunnel runtime is not supported by this bridge")
+        throw SSHProxyJumpConfigError.unsupportedRoute
     }
 }
 
@@ -102,20 +102,48 @@ public struct CoreLiveTunnelBridge: LiveTunnelCoreBridging {
 
 public protocol TunnelRuntimeBridging {
     func captureLiveSessionContext() -> TunnelLiveSessionContext?
+    func resolveLiveSessionContext(for record: TunnelProfileRecord) throws -> TunnelLiveSessionContext?
+    func resolveDesktopContext(for record: TunnelProfileRecord, expectedGateway: String?) throws -> TunnelLiveSessionContext?
+    func checkLocalPortAvailable(_ profile: TunnelProfile) throws
     func start(profile: TunnelProfile) throws -> TunnelRuntimeStatus
     func start(
         profile: TunnelProfile,
         liveSessionContext: TunnelLiveSessionContext?
     ) throws -> TunnelRuntimeStatus
     func start(record: TunnelProfileRecord) throws -> TunnelRuntimeStatus
+    func start(
+        record: TunnelProfileRecord,
+        liveSessionContext: TunnelLiveSessionContext?
+    ) throws -> TunnelRuntimeStatus
+    func start(record: TunnelProfileRecord, liveSessionContext: TunnelLiveSessionContext?, cancellation: Progress?) throws -> TunnelRuntimeStatus
+    func desktopGatewayFingerprint(for record: TunnelProfileRecord) throws -> String?
     func poll(profileID: String) throws -> TunnelRuntimeStatus
     func stop(profile: TunnelProfile, state: TunnelState) throws -> TunnelRuntimeStatus
+    func desktopPort(profileID: String) -> UInt16?
+    func desktopForwardID(profileID: String) -> String?
 }
 
 public extension TunnelRuntimeBridging {
+    func desktopPort(profileID: String) -> UInt16? { nil }
+    func desktopForwardID(profileID: String) -> String? { nil }
+    func desktopGatewayFingerprint(for record: TunnelProfileRecord) throws -> String? { nil }
+    func resolveDesktopContext(for record: TunnelProfileRecord, expectedGateway: String?) throws -> TunnelLiveSessionContext? {
+        guard try desktopGatewayFingerprint(for: record) == expectedGateway else { throw DesktopRouteError.routeChanged }
+        return try resolveLiveSessionContext(for: record)
+    }
+    func start(record: TunnelProfileRecord, liveSessionContext: TunnelLiveSessionContext?, cancellation: Progress?) throws -> TunnelRuntimeStatus {
+        guard cancellation?.isCancelled != true else { throw CancellationError() }
+        return try start(record: record, liveSessionContext: liveSessionContext)
+    }
     func captureLiveSessionContext() -> TunnelLiveSessionContext? {
         nil
     }
+
+    func resolveLiveSessionContext(for record: TunnelProfileRecord) throws -> TunnelLiveSessionContext? {
+        captureLiveSessionContext()
+    }
+
+    func checkLocalPortAvailable(_ profile: TunnelProfile) throws {}
 
     func start(
         profile: TunnelProfile,
@@ -127,13 +155,22 @@ public extension TunnelRuntimeBridging {
     func start(record: TunnelProfileRecord) throws -> TunnelRuntimeStatus {
         try start(profile: record.profile)
     }
+
+    func start(
+        record: TunnelProfileRecord,
+        liveSessionContext: TunnelLiveSessionContext?
+    ) throws -> TunnelRuntimeStatus {
+        try start(profile: record.profile, liveSessionContext: liveSessionContext)
+    }
 }
 
 public struct CoreBridgeTunnelRuntimeBridge: TunnelRuntimeBridging {
+    private let desktopForwards = DesktopForwardRegistry()
     private let liveSessionContextProvider: () -> TunnelLiveSessionContext?
     private let liveBridge: LiveTunnelCoreBridging
     private let endpointSessionResolver: TunnelEndpointSessionResolving?
     private let endpointContextBuilder: TunnelLiveSessionContextBuilding?
+    private let licenseAccess: LicenseFeatureAccessProviding
     private let databasePathProvider: () throws -> String
 
     public init(
@@ -141,11 +178,13 @@ public struct CoreBridgeTunnelRuntimeBridge: TunnelRuntimeBridging {
         liveBridge: LiveTunnelCoreBridging = CoreLiveTunnelBridge(),
         endpointSessionResolver: TunnelEndpointSessionResolving? = nil,
         endpointContextBuilder: TunnelLiveSessionContextBuilding? = nil,
+        licenseAccess: LicenseFeatureAccessProviding = UnrestrictedLicenseFeatureAccessProvider(),
         databasePathProvider: @escaping () throws -> String = { try StacioPaths().databaseURL.path }
     ) {
         self.liveSessionContextProvider = liveSessionContextProvider
         self.liveBridge = liveBridge
         self.endpointSessionResolver = endpointSessionResolver
+        self.licenseAccess = licenseAccess
         self.endpointContextBuilder = endpointContextBuilder
         self.databasePathProvider = databasePathProvider
     }
@@ -158,6 +197,82 @@ public struct CoreBridgeTunnelRuntimeBridge: TunnelRuntimeBridging {
         liveSessionContextProvider()
     }
 
+    public func resolveLiveSessionContext(for record: TunnelProfileRecord) throws -> TunnelLiveSessionContext? {
+        if DesktopSessionRoute.manages(record.profile) {
+            return try resolveDesktopContext(for: record, expectedGateway: desktopGatewayFingerprint(for: record))
+        }
+        let endpointSessionID = record.endpointSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let endpointSessionID, !endpointSessionID.isEmpty else {
+            return liveSessionContextProvider()
+        }
+        guard let endpointSessionResolver else { throw TunnelEndpointSessionResolutionError.missingSession }
+        return try contextForSavedEndpoint(id: endpointSessionID, resolver: endpointSessionResolver, path: databasePathProvider())
+    }
+
+    private func desktopSnapshot() throws -> (String, TunnelEndpointSessionResolving) {
+        guard let resolver = endpointSessionResolver else { throw DesktopRouteError.missingGateway }
+        let path = try databasePathProvider()
+        let snapshot = try (resolver as? StoredTunnelEndpointSessionResolver)?.desktopSnapshot(databasePath: path) ?? resolver
+        return (path, snapshot)
+    }
+
+    public func resolveDesktopContext(for record: TunnelProfileRecord, expectedGateway: String?) throws -> TunnelLiveSessionContext? {
+        let (path, snapshot) = try desktopSnapshot()
+        guard let gatewayID = record.endpointSessionId,
+              try Self.desktopFingerprint(record: record, path: path, resolver: snapshot) == expectedGateway else {
+            throw DesktopRouteError.routeChanged
+        }
+        return try contextForSavedEndpoint(id: gatewayID, resolver: snapshot, path: path)
+    }
+
+    public func desktopGatewayFingerprint(for record: TunnelProfileRecord) throws -> String? {
+        let (path, snapshot) = try desktopSnapshot()
+        return try Self.desktopFingerprint(record: record, path: path, resolver: snapshot)
+    }
+
+    static func desktopFingerprint(record: TunnelProfileRecord, path: String, resolver: TunnelEndpointSessionResolving) throws -> String {
+        guard let owner = record.sessionId, let gatewayID = record.endpointSessionId else { throw DesktopRouteError.invalidRoute }
+        let desktop: SessionRecord
+        do { desktop = try resolver.resolveEndpointSession(id: owner) }
+        catch TunnelEndpointSessionResolutionError.missingSession { throw DesktopRouteError.routeChanged }
+        let desktopJSON = try resolver.configJSON(id: owner, databasePath: path)
+        guard try DesktopSessionRoute.record(session: desktop, configJSON: desktopJSON, databasePath: path) == record else {
+            throw DesktopRouteError.routeChanged
+        }
+        func endpoint(_ id: String) throws -> SessionRecord {
+            let session = try resolveDesktopGateway(id, resolver: resolver)
+            guard TunnelEndpointSession(session: session) != nil else { throw DesktopRouteError.missingGateway }
+            return session
+        }
+        let gateway = try endpoint(gatewayID)
+        let json = try resolver.configJSON(id: gatewayID, databasePath: path)
+        let selection = try SSHProxyJumpConfigCodec.validatedSelection(from: json)
+        func fields(for session: SessionRecord) -> [String?] {
+            [session.id, session.protocol.lowercased(), session.host.trimmingCharacters(in: .whitespacesAndNewlines),
+             String(session.port), session.username, session.privateKeyPath, session.credentialId]
+        }
+        var identity = [desktop.protocol.lowercased()] + fields(for: gateway)
+        switch selection {
+        case .disabled:
+            identity.append("direct")
+        case let .session(id):
+            identity.append("saved-jump")
+            identity += fields(for: try endpoint(id))
+        case let .manual(jump):
+            identity += ["manual-jump", jump.host, String(jump.port), jump.username, jump.credentialID, jump.privateKeyPath]
+        }
+        return CoreBridge.fingerprintHostKey(Array(try JSONEncoder().encode(identity)))
+    }
+
+    private static func resolveDesktopGateway(_ id: String, resolver: TunnelEndpointSessionResolving) throws -> SessionRecord {
+        do { return try resolver.resolveEndpointSession(id: id) }
+        catch TunnelEndpointSessionResolutionError.missingSession { throw DesktopRouteError.missingGateway }
+    }
+
+    public func checkLocalPortAvailable(_ profile: TunnelProfile) throws {
+        try liveBridge.checkLocalPortAvailable(profile)
+    }
+
     public func start(
         profile: TunnelProfile,
         liveSessionContext: TunnelLiveSessionContext?
@@ -166,20 +281,35 @@ public struct CoreBridgeTunnelRuntimeBridge: TunnelRuntimeBridging {
     }
 
     public func start(record: TunnelProfileRecord) throws -> TunnelRuntimeStatus {
-        let endpointSessionID = record.endpointSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let context: TunnelLiveSessionContext?
-        if let endpointSessionID, !endpointSessionID.isEmpty {
-            guard endpointSessionResolver != nil, endpointContextBuilder != nil else {
-                throw TunnelEndpointSessionResolutionError.missingSession
+        let context = try resolveLiveSessionContext(for: record)
+        return try start(record: record, liveSessionContext: context)
+    }
+
+    public func start(
+        record: TunnelProfileRecord,
+        liveSessionContext: TunnelLiveSessionContext?
+    ) throws -> TunnelRuntimeStatus {
+        try start(record: record, liveSessionContext: liveSessionContext, cancellation: nil)
+    }
+
+    public func start(record: TunnelProfileRecord, liveSessionContext: TunnelLiveSessionContext?, cancellation: Progress?) throws -> TunnelRuntimeStatus {
+        let profile = record.profile
+        if DesktopSessionRoute.manages(profile) {
+            try LicenseFeatureAuthorizer(accessProvider: licenseAccess).authorize(.sshTunnel)
+            guard let context = liveSessionContext else { throw DesktopRouteError.missingGateway }
+            let forward = try desktopForwards.reserve(profile: profile, cancellation: cancellation)
+            do {
+                let status = try StacioCoreBindings.connectDesktopForward(runtimeId: forward.runtimeId, config: context.config,
+                    secret: context.secret, expectedFingerprintSha256: context.expectedFingerprintSHA256, proxyJump: context.proxyJump)
+                return desktopStatus(status, id: profile.id)
+            } catch {
+                // Synchronous callers don't own the reservation or schedule reconnects.
+                if cancellation == nil { _ = try? stop(profile: profile, state: .starting) }
+                throw error
             }
-            guard let endpointContext = try makeLiveSessionContext(fromEndpointSessionID: endpointSessionID) else {
-                throw TunnelEndpointSessionResolutionError.missingSession
-            }
-            context = endpointContext
-        } else {
-            context = liveSessionContextProvider()
         }
-        return try start(profile: record.profile, context: context)
+        guard cancellation?.isCancelled != true else { throw CancellationError() }
+        return try start(profile: record.profile, context: liveSessionContext)
     }
 
     private func start(profile: TunnelProfile, context: TunnelLiveSessionContext?) throws -> TunnelRuntimeStatus {
@@ -213,26 +343,26 @@ public struct CoreBridgeTunnelRuntimeBridge: TunnelRuntimeBridging {
         )
     }
 
-    private func makeLiveSessionContext(fromEndpointSessionID endpointSessionID: String?) throws -> TunnelLiveSessionContext? {
-        guard let endpointSessionID = endpointSessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !endpointSessionID.isEmpty
-        else {
-            return nil
-        }
-        guard let endpointSessionResolver, let endpointContextBuilder else {
-            return nil
+    private func contextForSavedEndpoint(id endpointSessionID: String, resolver endpointSessionResolver: TunnelEndpointSessionResolving,
+                                         path databasePath: String) throws -> TunnelLiveSessionContext {
+        guard let endpointContextBuilder else {
+            throw TunnelEndpointSessionResolutionError.missingSession
         }
 
         let session = try endpointSessionResolver.resolveEndpointSession(id: endpointSessionID)
-        let databasePath = try databasePathProvider()
-        let configJSON = try? CoreBridge.getSessionConfigJSON(databasePath: databasePath, id: session.id)
+        let configJSON = try endpointSessionResolver.configJSON(id: session.id, databasePath: databasePath)
         let config = try Self.sshConfig(
             for: session,
             connectTimeoutMs: SSHConnectionDefaults.connectTimeoutMs(fromConfigJSON: configJSON)
         )
+        let selection = try SSHProxyJumpConfigCodec.validatedSelection(from: configJSON)
+        if selection != .disabled && !licenseAccess.isEnabled(.proxyJump) {
+            throw LicensedFeatureAccessError.licenseRequired(.proxyJump)
+        }
         return try endpointContextBuilder.makeTunnelLiveSessionContext(
-            config: config,
-            databasePath: databasePath
+            config: config, databasePath: databasePath,
+            proxyJumpSelection: selection,
+            proxyJumpSessionResolver: { try endpointSessionResolver.resolveEndpointSession(id: $0) }
         )
     }
 
@@ -275,20 +405,68 @@ public struct CoreBridgeTunnelRuntimeBridge: TunnelRuntimeBridging {
     }
 
     public func poll(profileID: String) throws -> TunnelRuntimeStatus {
-        try liveBridge.pollLiveTunnelRuntime(profileID: profileID)
+        if let forward = desktopForwards.forward(for: profileID) {
+            return desktopStatus(try liveBridge.pollLiveTunnelRuntime(profileID: forward.runtimeId), id: profileID)
+        }
+        return try liveBridge.pollLiveTunnelRuntime(profileID: profileID)
     }
 
     public func stop(profile: TunnelProfile, state: TunnelState) throws -> TunnelRuntimeStatus {
+        if DesktopSessionRoute.manages(profile) {
+            guard let forward = desktopForwards.forward(for: profile.id) else {
+                return TunnelRuntimeStatus(profileId: profile.id, state: .stopped, message: "stopped")
+            }
+            let status = try liveBridge.closeLiveTunnelRuntime(profileID: forward.runtimeId)
+            if status.state == .stopped { desktopForwards.remove(profile.id, matching: forward) }
+            return desktopStatus(status, id: profile.id)
+        }
         if state == .running || state == .starting {
             return try liveBridge.closeLiveTunnelRuntime(profileID: profile.id)
         }
         let stopped = try liveBridge.stopTunnelRuntime(state: state)
         return TunnelRuntimeStatus(profileId: profile.id, state: stopped, message: TunnelRow.label(for: stopped))
     }
+
+    public func desktopPort(profileID: String) -> UInt16? { desktopForwards.forward(for: profileID)?.port }
+    public func desktopForwardID(profileID: String) -> String? { desktopForwards.forward(for: profileID)?.runtimeId }
+
+    private func desktopStatus(_ status: TunnelRuntimeStatus, id: String) -> TunnelRuntimeStatus {
+        TunnelRuntimeStatus(profileId: id, state: status.state, message: status.message)
+    }
 }
 
 @MainActor
-public final class TunnelsViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
+public protocol TunnelLocalPortConflictPresenting {
+    func shouldSaveWithoutStarting(_ profile: TunnelProfile, parentWindow: NSWindow?) -> Bool
+    func showStartBlocked(_ profile: TunnelProfile, parentWindow: NSWindow?)
+}
+
+@MainActor
+public struct AppKitTunnelLocalPortConflictPresenter: TunnelLocalPortConflictPresenting {
+    public init() {}
+
+    public func shouldSaveWithoutStarting(_ profile: TunnelProfile, parentWindow: NSWindow?) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "本地端口已被占用"
+        alert.informativeText = "\(profile.localHost):\(profile.localPort) 当前无法监听。该端口可能由其他程序使用，继续启动可能访问到错误的服务。可以先保存配置，释放端口后再启动隧道。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "保存但不启动")
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    public func showStartBlocked(_ profile: TunnelProfile, parentWindow: NSWindow?) {
+        let alert = NSAlert()
+        alert.messageText = "本地端口已被占用"
+        alert.informativeText = "\(profile.localHost):\(profile.localPort) 当前无法监听，隧道未启动。请释放该端口后重试，避免连接到其他程序提供的内容。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+    }
+}
+
+@MainActor
+public final class TunnelsViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, TunnelRuntimeObserving {
     public let tableView = StacioDeleteKeyTableView()
 
     private let titleLabel = NSTextField(labelWithString: L10n.Tunnels.title)
@@ -298,7 +476,7 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
     private var diagnosticHeightConstraint: NSLayoutConstraint?
     private var columnLayoutSignature: [CGFloat] = []
     private let managementStrip = NSStackView()
-    private let tunnelContextMenu = NSMenu(title: "SSH 隧道")
+    private let tunnelContextMenu = NSMenu(title: L10n.Tunnels.title)
     private var rows: [TunnelRow] = []
     private let runtimeBridge: TunnelRuntimeBridging
     private let profileStore: TunnelProfileStoring?
@@ -306,6 +484,9 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
     private let deletionConfirmation: TunnelProfileDeletionConfirming
     private let endpointSessionStore: TunnelEndpointSessionStoring?
     private let maxAutomaticReconnectAttempts: Int
+    private let originSessionIDProvider: () -> String?
+    private let runtimeCoordinator: TunnelRuntimeCoordinator?
+    private let portConflictPresenter: TunnelLocalPortConflictPresenting
     private var activeTunnelIDs = Set<String>()
     private var manuallyStoppedTunnelIDs = Set<String>()
     private var automaticReconnectAttemptsByTunnelID: [String: Int] = [:]
@@ -319,7 +500,10 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         profileEditor: TunnelProfileEditing? = nil,
         deletionConfirmation: TunnelProfileDeletionConfirming? = nil,
         endpointSessionStore: TunnelEndpointSessionStoring? = nil,
-        maxAutomaticReconnectAttempts: Int = 10
+        maxAutomaticReconnectAttempts: Int = 10,
+        originSessionIDProvider: @escaping () -> String? = { nil },
+        runtimeCoordinator: TunnelRuntimeCoordinator? = nil,
+        portConflictPresenter: TunnelLocalPortConflictPresenting? = nil
     ) {
         self.runtimeBridge = runtimeBridge
         self.profileStore = profileStore
@@ -327,6 +511,9 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         self.deletionConfirmation = deletionConfirmation ?? AppKitTunnelProfileDeletionConfirmation()
         self.endpointSessionStore = endpointSessionStore ?? Self.makeDefaultEndpointSessionStore()
         self.maxAutomaticReconnectAttempts = max(0, maxAutomaticReconnectAttempts)
+        self.originSessionIDProvider = originSessionIDProvider
+        self.runtimeCoordinator = runtimeCoordinator
+        self.portConflictPresenter = portConflictPresenter ?? AppKitTunnelLocalPortConflictPresenter()
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -390,10 +577,12 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
     }
 
     public func performTunnelActionForTesting(at index: Int) {
-        guard let button = tunnelActionButtonForTesting(at: index) else {
+        guard rows.indices.contains(index),
+              let toggle = tunnelActionSwitchForTesting(at: index)
+        else {
             return
         }
-        button.performClick(nil)
+        toggle.performClick(nil)
     }
 
     /// Invokes the same start/stop path as the rendered action button without
@@ -411,9 +600,7 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         }
     }
 
-    /// Returns the action button from the table cell that AppKit would render.
-    /// Keeping this path on the table view catches regressions in cell reuse,
-    /// target/action wiring, and narrow-column layout.
+    /// Returns the row's more-actions button from the rendered table cell.
     public func tunnelActionButtonForTesting(at index: Int) -> NSButton? {
         guard rows.indices.contains(index),
               let column = tableView.tableColumns.firstIndex(where: {
@@ -427,7 +614,27 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         else {
             return nil
         }
-        return cell.actionButtonForTesting
+        return cell.moreButtonForTesting
+    }
+
+    public func tunnelActionSwitchForTesting(at index: Int) -> NSSwitch? {
+        guard rows.indices.contains(index),
+              let column = tableView.tableColumns.firstIndex(where: {
+                  $0.identifier.rawValue == "action"
+              }),
+              let cell = tableView.view(
+                  atColumn: column,
+                  row: index,
+                  makeIfNecessary: true
+              ) as? TunnelActionCellView
+        else {
+            return nil
+        }
+        return cell.actionSwitchForTesting
+    }
+
+    public func tunnelMoreActionsMenuTitlesForTesting(row: Int) -> [String] {
+        makeTunnelMoreActionsMenu(forRow: row)?.items.map(\.title) ?? []
     }
 
     public func performTunnelManagementActionForTesting(_ label: String) {
@@ -498,21 +705,24 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         managementStrip.spacing = 4
         managementStrip.translatesAutoresizingMaskIntoConstraints = false
 
-        // Keep the complete row within the narrow inspector; horizontal scrolling is disabled.
-        tableView.addTableColumn(makeColumn(identifier: "kind", title: "类型", width: 42))
-        tableView.addTableColumn(makeColumn(identifier: "local", title: "本地", width: 58))
-        tableView.addTableColumn(makeColumn(identifier: "remote", title: "远端", width: 62))
-        tableView.addTableColumn(makeColumn(identifier: "status", title: "状态", width: 42))
-        tableView.addTableColumn(makeColumn(identifier: "detail", title: "详情", width: 70))
-        tableView.addTableColumn(makeColumn(identifier: "action", title: "操作", width: 38))
+        // Keep the mapping table compact enough for the inspector while using
+        // the familiar name, endpoint, status and action columns.
+        tableView.addTableColumn(makeColumn(identifier: "kind", title: "名称", width: 96))
+        tableView.addTableColumn(makeColumn(identifier: "local", title: "监听端点", width: 86))
+        tableView.addTableColumn(makeColumn(identifier: "remote", title: "目标端点", width: 100))
+        tableView.addTableColumn(makeColumn(identifier: "status", title: "状态", width: 66))
+        tableView.addTableColumn(makeColumn(identifier: "detail", title: "连接详情", width: 84))
+        tableView.addTableColumn(makeColumn(identifier: "action", title: "操作", width: 70))
+        tableView.tableColumns.last?.minWidth = 70
         tableView.usesAlternatingRowBackgroundColors = false
         tableView.allowsColumnResizing = true
         tableView.allowsMultipleSelection = true
         // Widths are recalculated from the viewport in viewDidLayout. Letting
         // AppKit apply a second uniform autoresize pass can shrink endpoint
         // columns after our calculation and hide otherwise available text.
+        tableView.style = .plain
         tableView.columnAutoresizingStyle = .noColumnAutoresizing
-        tableView.rowHeight = 42
+        tableView.rowHeight = 48
         tableView.intercellSpacing = NSSize(width: 0, height: 1)
         tableView.dataSource = self
         tableView.delegate = self
@@ -582,6 +792,7 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
 
         updateManagementStrip()
         updateEmptyState()
+        runtimeCoordinator?.observe(self)
         restoreProfilesFromStore()
         view = container
     }
@@ -600,7 +811,6 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         guard availableWidth > 0, tableView.tableColumns.count == 6 else {
             return
         }
-
         // The table is the scroll view's document view. Without explicitly
         // sizing it to the viewport, AppKit keeps its initial 312pt document
         // width and every column remains at its tiny setup width.
@@ -617,15 +827,20 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
                 ceil(($0.value(for: identifier) as NSString).size(withAttributes: [.font: font]).width) + padding
             }.max() ?? minimum)
         }
-        // Allocate room for complete addresses before giving the remainder to
-        // diagnostics. Fractions alone truncate short IPv4 addresses while
-        // wasting space in the type, status and action columns.
+        // Preserve enough width for the native switch and menu button, then
+        // give remaining space to the session name and endpoints.
         let preferred = [
-            width("kind", padding: 27, minimum: 52),
-            min(260, width("local", padding: 16, minimum: 88)),
-            min(260, width("remote", padding: 16, minimum: 88)),
-            width("status", padding: 16, minimum: 52),
-            CGFloat(84), CGFloat(40)
+            min(160, max(
+                width("kind", padding: 12, minimum: 48),
+                width("source", padding: 12, minimum: 48)
+            )),
+            min(220, width("local", padding: 14, minimum: 44)),
+            min(240, max(
+                width("remote", padding: 14, minimum: 48),
+                width("endpoint", padding: 12, minimum: 48)
+            )),
+            width("status", padding: 14, minimum: 42),
+            CGFloat(78), CGFloat(70)
         ]
         let signature = [availableWidth] + preferred
         guard signature != columnLayoutSignature else { return }
@@ -635,7 +850,7 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         if preferredTotal <= availableWidth {
             columnWidths[4] += availableWidth - preferredTotal
         } else {
-            let minimums: [CGFloat] = [40, 40, 40, 40, 40, 38]
+            let minimums: [CGFloat] = [44, 40, 42, 40, 40, 70]
             let flexible = preferredTotal - minimums.reduce(0, +)
             let fraction = max(0, (availableWidth - minimums.reduce(0, +)) / flexible)
             columnWidths = zip(preferred, minimums).map { desired, minimum in
@@ -659,7 +874,7 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         let route: String
         switch row.profile.kind {
         case .remote:
-            route = "远端监听 \(row.value(for: "remote")) → 本机目标 \(row.value(for: "local"))"
+            route = "远端监听 \(row.value(for: "local")) → 本机目标 \(row.value(for: "remote"))"
         case .local:
             route = "本机监听 \(row.value(for: "local")) → 远端目标 \(row.value(for: "remote"))"
         case .dynamic:
@@ -711,13 +926,14 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
             record in
             result[record.profile.id] = record
         }
+        let coordinatorManagedIDs = Set(existingRowsByID.keys.filter { runtimeCoordinator?.status(profileID: $0) != nil })
         // A persisted edit can arrive while the old runtime is still alive.
         // Tear down any runtime whose complete record changed (including its
         // SSH endpoint binding) before replacing the rows, otherwise the old
         // listener can keep a port occupied while the UI shows "已停止".
-        let staleRuntimeRows = activeTunnelIDs.compactMap { profileID -> TunnelRow? in
+        let staleRuntimeRows = activeTunnelIDs.union(coordinatorManagedIDs).compactMap { profileID -> TunnelRow? in
             guard let row = existingRowsByID[profileID],
-                  incomingRecordsByID[profileID] != row.record
+                  incomingRecordsByID[profileID] != (runtimeCoordinator?.record(profileID: profileID) ?? row.record)
             else {
                 return nil
             }
@@ -729,7 +945,12 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
             cancelAutomaticReconnect(for: profileID)
             automaticReconnectAttemptsByTunnelID.removeValue(forKey: profileID)
             do {
-                let status = try runtimeBridge.stop(profile: row.profile, state: row.state)
+                let status: TunnelRuntimeStatus
+                if let runtimeCoordinator {
+                    status = try runtimeCoordinator.stop(record: row.record, state: row.state, bridge: runtimeBridge)
+                } else {
+                    status = try runtimeBridge.stop(profile: row.profile, state: row.state)
+                }
                 if status.profileId != profileID {
                     StacioLogStore.shared.append(
                         level: .error,
@@ -769,17 +990,17 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
             }
             return record.profile.id
         })
-        let endpointSessionIDs = Set(displayRecords.compactMap(\.endpointSessionId))
-        let endpointTitlesByID: [String: String]
-        if endpointSessionIDs.isEmpty {
-            endpointTitlesByID = [:]
-        } else {
-            endpointTitlesByID = availableEndpointSessions().reduce(into: [:]) { result, endpoint in
-                // Session IDs should be unique, but preserving the first title
-                // keeps a malformed/legacy database from crashing the table view.
-                if endpointSessionIDs.contains(endpoint.id), result[endpoint.id] == nil {
-                    result[endpoint.id] = endpoint.title
-                }
+        let endpointSessionIDs = Set(displayRecords.flatMap { [$0.endpointSessionId, $0.sessionId].compactMap { $0 } })
+        var endpointTitlesByID: [String: String] = [:]
+        var originTitlesByID: [String: String] = [:]
+        if !endpointSessionIDs.isEmpty {
+            for (session, folder) in savedSessionsWithFolders() where endpointSessionIDs.contains(session.id) {
+                let endpoint = TunnelEndpointSession(session: session, folderName: folder)
+                endpointTitlesByID[session.id] = endpoint?.title
+                let name = session.name.isEmpty ? session.host : session.name
+                let title = folder.map { "\($0) / \(name)" } ?? name
+                let kind = session.protocol.uppercased()
+                originTitlesByID[session.id] = endpoint?.title ?? (["VNC", "RDP"].contains(kind) ? "\(kind) · \(title)" : title)
             }
         }
         rows = displayRecords.map { record in
@@ -787,19 +1008,32 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
                 return failedRow
             }
             let endpointTitle = record.endpointSessionId.flatMap { endpointTitlesByID[$0] }
-            guard survivingActiveTunnelIDs.contains(record.profile.id),
+            let originTitle = record.sessionId.flatMap { originTitlesByID[$0] }
+            let runtimeEndpointTitle = runtimeCoordinator?.endpointIdentity(profileID: record.profile.id)
+            guard runtimeCoordinator == nil, survivingActiveTunnelIDs.contains(record.profile.id),
                   let existingRow = existingRowsByID[record.profile.id]
             else {
-                return TunnelRow(record: record, endpointTitle: endpointTitle)
+                let status = runtimeCoordinator?.status(profileID: record.profile.id)
+                return TunnelRow(
+                    record: record,
+                    state: status?.state ?? .stopped,
+                    detailText: status?.message ?? L10n.Tunnels.ready,
+                    endpointTitle: endpointTitle,
+                    originTitle: originTitle,
+                    runtimeEndpointTitle: runtimeEndpointTitle,
+                    desktopPort: runtimeCoordinator?.reservedDesktopPort(profileID: record.profile.id)
+                )
             }
             return TunnelRow(
                 record: record,
                 state: existingRow.state,
                 detailText: existingRow.rawDetailText,
-                endpointTitle: endpointTitle ?? existingRow.endpointTitle
+                endpointTitle: endpointTitle ?? existingRow.endpointTitle,
+                originTitle: originTitle ?? existingRow.originTitle,
+                runtimeEndpointTitle: runtimeEndpointTitle ?? existingRow.runtimeEndpointTitle
             )
         }
-        activeTunnelIDs = survivingActiveTunnelIDs
+        activeTunnelIDs = Set(rows.filter(\.isRunning).map { $0.profile.id })
         manuallyStoppedTunnelIDs.formIntersection(displayRecordIDs)
         automaticReconnectAttemptsByTunnelID = automaticReconnectAttemptsByTunnelID.filter { displayRecordIDs.contains($0.key) }
         for tunnelID in Array(automaticReconnectWorkItemsByTunnelID.keys)
@@ -855,6 +1089,13 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
             cell.configure(row: rows[row])
             return cell
         }
+        if columnIdentifier == "status" {
+            let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? TunnelStatusCellView
+                ?? TunnelStatusCellView()
+            cell.identifier = identifier
+            cell.configure(row: rows[row])
+            return cell
+        }
         if columnIdentifier == "remote" {
             let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? TunnelRemoteEndpointCellView
                 ?? TunnelRemoteEndpointCellView()
@@ -866,7 +1107,10 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
             let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? TunnelActionCellView
                 ?? TunnelActionCellView()
             cell.identifier = identifier
-            cell.configure(button: makeActionButton(row: rows[row]))
+            cell.configure(
+                toggle: makeActionSwitch(row: rows[row]),
+                moreButton: makeMoreActionsButton(row: rows[row])
+            )
             return cell
         }
 
@@ -944,43 +1188,64 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func updateManagementActionState() {
-        let selectedCount = selectedTunnelIndexes.count
+        let selectedRows = selectedTunnelIndexes.map { rows[$0] }
+        let editableRows = selectedRows.filter { !$0.isDesktopRoute }
         for button in managementStrip.arrangedSubviews.compactMap({ $0 as? NSButton }) {
             switch button.accessibilityLabel() {
             case TunnelManagementAction.add.label:
                 button.isEnabled = true
             case TunnelManagementAction.edit.label:
-                button.isEnabled = selectedCount == 1
+                button.isEnabled = selectedRows.count == 1 && editableRows.count == 1
             case TunnelManagementAction.delete.label:
-                button.isEnabled = selectedCount > 0
+                button.isEnabled = !selectedRows.isEmpty && editableRows.count == selectedRows.count
             default:
                 button.isEnabled = false
             }
         }
     }
 
-    private func makeActionButton(row: TunnelRow) -> NSButton {
+    private func makeActionSwitch(row: TunnelRow) -> NSSwitch {
         let label = row.actionLabel
+        let toggle = NSSwitch()
+        toggle.controlSize = .mini
+        toggle.state = row.isRunning ? .on : .off
+        let endpoint = row.endpointTitle
+            ?? (row.record.endpointSessionId == nil ? runtimeBridge.captureLiveSessionContext().map {
+                "当前 SSH 会话 · \($0.config.host):\($0.config.port)"
+            } : nil)
+            ?? row.endpointDisplayTitle
+        toggle.target = self
+        toggle.action = #selector(performTunnelToggle(_:))
+        toggle.toolTip = "\(label) · \(endpoint)"
+        toggle.setAccessibilityHelp("\(label) 当前隧道：\(endpoint)")
+        toggle.setAccessibilityLabel(label)
+        toggle.identifier = NSUserInterfaceItemIdentifier(row.profile.id)
+        toggle.setAccessibilityIdentifier("Stacio.Tunnels.toggle.\(row.profile.id)")
+        NSLayoutConstraint.activate([
+            toggle.widthAnchor.constraint(equalToConstant: 38),
+            toggle.heightAnchor.constraint(equalToConstant: 20)
+        ])
+        return toggle
+    }
+
+    private func makeMoreActionsButton(row: TunnelRow) -> NSButton {
+        let menuImage = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "更多操作")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 16, weight: .semibold))
         let button = NSButton(
-            image: actionImage(named: label),
+            image: menuImage ?? NSImage(),
             target: self,
-            action: #selector(performTunnelAction(_:))
+            action: #selector(showTunnelMoreActions(_:))
         )
         button.bezelStyle = .texturedRounded
         button.imagePosition = .imageOnly
-        let endpoint = row.endpointTitle
-            ?? runtimeBridge.captureLiveSessionContext().map {
-                "当前 SSH 会话 · \($0.config.host):\($0.config.port)"
-            }
-            ?? "未绑定 SSH 会话"
-        button.toolTip = "\(label) · \(endpoint)"
-        button.setAccessibilityHelp("\(label) 当前隧道：\(endpoint)")
-        button.setAccessibilityLabel(label)
+        button.controlSize = .small
+        button.toolTip = "更多操作"
+        button.setAccessibilityLabel("更多操作")
         button.identifier = NSUserInterfaceItemIdentifier(row.profile.id)
         button.translatesAutoresizingMaskIntoConstraints = false
         StacioDesignSystem.styleIconButton(button)
         NSLayoutConstraint.activate([
-            button.widthAnchor.constraint(equalToConstant: 28),
+            button.widthAnchor.constraint(equalToConstant: 24),
             button.heightAnchor.constraint(equalToConstant: 24)
         ])
         return button
@@ -1004,18 +1269,32 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         }
     }
 
-    @objc private func performTunnelAction(_ sender: NSButton) {
+    @objc private func performTunnelToggle(_ sender: NSSwitch) {
         guard let tunnelID = sender.identifier?.rawValue,
               let index = rows.firstIndex(where: { $0.profile.id == tunnelID })
         else {
             return
         }
 
-        if rows[index].isRunning {
-            stopTunnel(at: index)
-        } else {
+        if sender.state == .on {
             startTunnel(at: index)
+        } else {
+            stopTunnel(at: index)
         }
+    }
+
+    @objc private func showTunnelMoreActions(_ sender: NSButton) {
+        guard let tunnelID = sender.identifier?.rawValue,
+              let row = rows.firstIndex(where: { $0.profile.id == tunnelID }),
+              let menu = makeTunnelMoreActionsMenu(forRow: row)
+        else {
+            return
+        }
+        menu.popUp(
+            positioning: nil,
+            at: NSPoint(x: sender.bounds.maxX, y: sender.bounds.minY),
+            in: sender
+        )
     }
 
     private func startTunnel(at index: Int) {
@@ -1023,7 +1302,26 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         cancelAutomaticReconnect(for: rows[index].profile.id)
         automaticReconnectAttemptsByTunnelID.removeValue(forKey: rows[index].profile.id)
         do {
-            let status = try runtimeBridge.start(record: rows[index].record)
+            let profile = rows[index].profile
+            if !DesktopSessionRoute.manages(profile) && (profile.kind == .local || profile.kind == .dynamic) {
+                do {
+                    try runtimeBridge.checkLocalPortAvailable(profile)
+                } catch {
+                    guard isLocalPortConflict(error) else { throw error }
+                    portConflictPresenter.showStartBlocked(profile, parentWindow: view.window)
+                    rows[index] = rows[index].updated(state: .stopped, detail: "本地端口已被占用，隧道未启动")
+                    activeTunnelIDs.remove(profile.id)
+                    refreshTunnelPolling()
+                    reloadRowsAfterAction()
+                    return
+                }
+            }
+            let status: TunnelRuntimeStatus
+            if let runtimeCoordinator {
+                status = try runtimeCoordinator.start(record: rows[index].record, bridge: runtimeBridge)
+            } else {
+                status = try runtimeBridge.start(record: rows[index].record)
+            }
             StacioLogStore.shared.append(
                 level: status.state == .failed ? .error : .info,
                 category: "Tunnel",
@@ -1031,6 +1329,14 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
             )
             applyRuntimeStatus(status, toRowAt: index)
         } catch {
+            if isLocalPortConflict(error) {
+                portConflictPresenter.showStartBlocked(rows[index].profile, parentWindow: view.window)
+                rows[index] = rows[index].updated(state: .stopped, detail: "本地端口已被占用，隧道未启动")
+                activeTunnelIDs.remove(rows[index].profile.id)
+                refreshTunnelPolling()
+                reloadRowsAfterAction()
+                return
+            }
             let code: String
             if case let SshRuntimeError.Transport(message) = error,
                message.hasPrefix("SSH_REMOTE_FORWARD_FAILED:"), message.contains("Session(-32)") {
@@ -1058,7 +1364,12 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         cancelAutomaticReconnect(for: rows[index].profile.id)
         automaticReconnectAttemptsByTunnelID.removeValue(forKey: rows[index].profile.id)
         do {
-            let status = try runtimeBridge.stop(profile: rows[index].profile, state: rows[index].state)
+            let status: TunnelRuntimeStatus
+            if let runtimeCoordinator {
+                status = try runtimeCoordinator.stop(record: rows[index].record, state: rows[index].state, bridge: runtimeBridge)
+            } else {
+                status = try runtimeBridge.stop(profile: rows[index].profile, state: rows[index].state)
+            }
             applyRuntimeStatus(status, toRowAt: index)
             activeTunnelIDs.remove(rows[index].profile.id)
             refreshTunnelPolling()
@@ -1087,6 +1398,10 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         }
 
         rows[index] = rows[index].updated(state: status.state, detail: status.message)
+        if runtimeCoordinator != nil {
+            updatePollingRegistration(for: status)
+            return
+        }
         if status.state == .running {
             manuallyStoppedTunnelIDs.remove(status.profileId)
             automaticReconnectAttemptsByTunnelID.removeValue(forKey: status.profileId)
@@ -1113,7 +1428,31 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         updatePollingRegistration(for: status)
     }
 
+    func tunnelProfilesDidChange(database: String) {
+        guard profileStore?.databaseIdentity == database else { return }
+        restoreProfilesFromStore()
+    }
+
+    private func reloadAfterStoreMutation() throws {
+        if let database = profileStore?.databaseIdentity {
+            runtimeCoordinator?.profilesChanged(database: database, sender: self)
+        }
+        try reloadTunnelProfilesFromStore()
+    }
+
+    func tunnelRuntimeDidChange(_ status: TunnelRuntimeStatus) {
+        guard let index = rows.firstIndex(where: { $0.profile.id == status.profileId }) else { return }
+        let row = rows[index]
+        rows[index] = TunnelRow(record: row.record, state: status.state, detailText: status.message,
+                                endpointTitle: row.endpointTitle, originTitle: row.originTitle,
+                                runtimeEndpointTitle: runtimeCoordinator?.endpointIdentity(profileID: status.profileId),
+                                desktopPort: runtimeCoordinator?.reservedDesktopPort(profileID: status.profileId))
+        updatePollingRegistration(for: status)
+        reloadRowsAfterAction()
+    }
+
     func pollActiveTunnels() {
+        guard runtimeCoordinator == nil else { return }
         guard !activeTunnelIDs.isEmpty else {
             refreshTunnelPolling()
             return
@@ -1242,6 +1581,7 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func refreshTunnelPolling() {
+        guard runtimeCoordinator == nil else { return }
         if activeTunnelIDs.isEmpty {
             pollTimer?.invalidate()
             pollTimer = nil
@@ -1251,7 +1591,7 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         guard pollTimer == nil else {
             return
         }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.pollActiveTunnels()
             }
@@ -1260,13 +1600,20 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
 
     private func showQuickAddTunnelPopover(anchor: NSView) {
         quickAddPopover?.close()
-        let controller = TunnelQuickAddViewController(existingProfiles: rows.map(\.profile))
+        let originID = originSessionIDProvider()
+        let desktop = originID.flatMap { id in savedSessionsWithFolders().first { $0.0.id == id }?.0 }
+            .flatMap { ["vnc", "rdp"].contains($0.protocol.lowercased()) ? $0 : nil }
+        let gatewayID = desktop.flatMap { desktop in
+            rows.first { $0.isDesktopRoute && $0.record.sessionId == desktop.id }?.record.endpointSessionId
+        }
+        let controller = TunnelQuickAddViewController(existingProfiles: rows.map(\.profile), desktop: desktop,
+            gateways: desktop == nil ? [] : availableEndpointSessions(), preferredGatewayID: gatewayID)
         let popover = NSPopover()
         popover.behavior = .transient
         popover.contentViewController = controller
         controller.onCreate = { [weak self, weak popover] result in
             popover?.close()
-            self?.saveProfileAndRefresh(result, startAfterSave: true)
+            self?.saveProfileAndRefresh(result, startAfterSave: true, capturedOriginSessionID: desktop?.id)
         }
         quickAddPopover = popover
         if anchor.window != nil {
@@ -1284,18 +1631,20 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func editTunnel(at index: Int) {
-        guard rows.indices.contains(index),
-              let result = profileEditor.makeTunnelProfile(
-                existingRecord: rows[index].record,
+        guard rows.indices.contains(index), !rows[index].isDesktopRoute else { return }
+        let original = rows[index].record
+        guard let result = profileEditor.makeTunnelProfile(
+                existingRecord: original,
                 existingProfiles: rows.map(\.profile),
                 endpointSessions: availableEndpointSessions(),
                 parentWindow: view.window
               )
         else { return }
-        saveProfileAndRefresh(result)
+        saveProfileAndRefresh(result, editing: original)
     }
 
     private func deleteSelectedTunnelProfiles() {
+        guard selectedTunnelIndexes.allSatisfy({ !rows[$0].isDesktopRoute }) else { return }
         let profiles = selectedTunnelIndexes.compactMap { index in
             rows.indices.contains(index) ? rows[index].profile : nil
         }
@@ -1303,7 +1652,7 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func deleteTunnel(at index: Int) {
-        guard rows.indices.contains(index) else { return }
+        guard rows.indices.contains(index), !rows[index].isDesktopRoute else { return }
         deleteTunnelProfiles([rows[index].profile])
     }
 
@@ -1320,7 +1669,7 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
                 for profile in profiles {
                     try profileStore.deleteProfile(id: profile.id)
                 }
-                try reloadTunnelProfilesFromStore()
+                try reloadAfterStoreMutation()
             } else {
                 let ids = Set(profiles.map(\.id))
                 setTunnelProfileRecords(rows.map(\.record).filter { !ids.contains($0.profile.id) })
@@ -1335,7 +1684,12 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         for index in rows.indices where profileIDs.contains(rows[index].profile.id) && rows[index].isRunning {
             do {
                 let profileID = rows[index].profile.id
-                let status = try runtimeBridge.stop(profile: rows[index].profile, state: rows[index].state)
+                let status: TunnelRuntimeStatus
+                if let runtimeCoordinator {
+                    status = try runtimeCoordinator.stop(record: rows[index].record, state: rows[index].state, bridge: runtimeBridge)
+                } else {
+                    status = try runtimeBridge.stop(profile: rows[index].profile, state: rows[index].state)
+                }
                 guard status.profileId == profileID else {
                     rows[index] = rows[index].updated(
                         state: .failed,
@@ -1365,33 +1719,105 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
 
     private func saveProfileAndRefresh(
         _ result: TunnelProfileEditResult,
-        startAfterSave: Bool = false
+        editing existingRecord: TunnelProfileRecord? = nil,
+        startAfterSave: Bool = false,
+        capturedOriginSessionID: String? = nil
     ) {
-        let record = TunnelProfileRecord(
+        var localPortConflict = false
+        if result.profile.kind == .local || result.profile.kind == .dynamic {
+            let currentRow = rows.first(where: { $0.profile.id == result.profile.id })
+            let sameActiveListener = existingRecord.map {
+                $0.profile.kind == result.profile.kind
+                    && $0.profile.localHost == result.profile.localHost
+                    && $0.profile.localPort == result.profile.localPort
+                    && currentRow?.isRunning == true
+            } ?? false
+            if !sameActiveListener {
+                do {
+                    try runtimeBridge.checkLocalPortAvailable(result.profile)
+                } catch {
+                    guard isLocalPortConflict(error) else {
+                        showProfileStoreError(error)
+                        return
+                    }
+                    guard portConflictPresenter.shouldSaveWithoutStarting(result.profile, parentWindow: view.window) else {
+                        return
+                    }
+                    localPortConflict = true
+                }
+            }
+        }
+        let currentSessionID = capturedOriginSessionID ?? originSessionIDProvider()
+        // Editing an unbound legacy profile must keep its live-session behavior.
+        // On creation only a saved SSH-capable source can become the default route.
+        let endpointID = result.endpointSessionID ?? (existingRecord == nil ? currentSessionID.flatMap { id in
+            availableEndpointSessions().contains { $0.id == id } ? id : nil
+        } : nil)
+        var record = TunnelProfileRecord(
             profile: result.profile,
-            sessionId: rows.first(where: { $0.profile.id == result.profile.id })?.record.sessionId,
-            endpointSessionId: result.endpointSessionID
+            sessionId: existingRecord == nil ? currentSessionID : existingRecord?.sessionId,
+            endpointSessionId: endpointID
         )
         do {
-            if let profileStore {
-                try profileStore.saveProfileRecord(record)
-                try reloadTunnelProfilesFromStore()
+            if let existingRecord {
+                let latest = try profileStore?.listProfileRecords() ?? rows.map(\.record)
+                guard record.profile.id == existingRecord.profile.id,
+                      latest.first(where: { $0.profile.id == existingRecord.profile.id }) == existingRecord else {
+                    setTunnelProfileRecords(latest)
+                    engineLabel.stringValue = "隧道已变更，请重新打开编辑窗口。"
+                    return
+                }
+                try profileStore?.saveProfileRecord(record)
+            } else {
+                let base = record.profile.id
+                var suffix = 2
+                while true {
+                    if let profileStore {
+                        if try profileStore.insertProfileRecordIfAbsent(record) { break }
+                    } else if !rows.contains(where: { $0.profile.id == record.profile.id }) { break }
+                    record.profile.id = "\(base)_\(suffix)"
+                    suffix += 1
+                }
+            }
+            if profileStore != nil {
+                try reloadAfterStoreMutation()
             } else {
                 var records = rows.map(\.record)
-                if let index = records.firstIndex(where: { $0.profile.id == result.profile.id }) {
+                if let index = records.firstIndex(where: { $0.profile.id == record.profile.id }) {
                     records[index] = record
                 } else {
                     records.append(record)
                 }
                 setTunnelProfileRecords(records)
             }
-            if startAfterSave,
-               let index = rows.firstIndex(where: { $0.profile.id == result.profile.id }) {
+            if localPortConflict,
+               let index = rows.firstIndex(where: { $0.profile.id == record.profile.id }) {
+                rows[index] = rows[index].updated(
+                    state: .stopped,
+                    detail: "本地端口已被占用，配置已保存但未启动"
+                )
+                activeTunnelIDs.remove(record.profile.id)
+                refreshTunnelPolling()
+                reloadRowsAfterAction()
+            } else if startAfterSave,
+               let index = rows.firstIndex(where: { $0.profile.id == record.profile.id }) {
                 startTunnel(at: index)
             }
         } catch {
             showProfileStoreError(error)
         }
+    }
+
+    private func isLocalPortConflict(_ error: Error) -> Bool {
+        if let tunnelError = error as? TunnelError, tunnelError == .LocalPortInUse {
+            return true
+        }
+        if case let SshRuntimeError.Transport(message) = error {
+            return message.contains("TUNNEL_LOCAL_PORT_IN_USE")
+                || message.localizedCaseInsensitiveContains("local port is in use")
+        }
+        let description = String(describing: error)
+        return description.contains("LocalPortInUse") || description.contains("TUNNEL_LOCAL_PORT_IN_USE")
     }
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
@@ -1400,7 +1826,7 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         }
         menu.removeAllItems()
         let row = tableView.clickedRow >= 0 ? tableView.clickedRow : selectedTunnelIndexes.first ?? -1
-        populateTunnelContextMenu(menu, row: row)
+        populateTunnelContextMenu(menu, row: row, includesToggleAction: true)
     }
 
     private func makeTunnelContextMenu(forRow row: Int) -> NSMenu? {
@@ -1408,18 +1834,38 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
             return nil
         }
         let menu = NSMenu(title: "SSH 隧道")
-        populateTunnelContextMenu(menu, row: row)
+        populateTunnelContextMenu(menu, row: row, includesToggleAction: true)
         return menu
     }
 
-    private func populateTunnelContextMenu(_ menu: NSMenu, row: Int) {
+    private func makeTunnelMoreActionsMenu(forRow row: Int) -> NSMenu? {
+        guard rows.indices.contains(row) else {
+            return nil
+        }
+        let menu = NSMenu(title: "隧道操作")
+        populateTunnelContextMenu(menu, row: row, includesToggleAction: false)
+        return menu
+    }
+
+    private func populateTunnelContextMenu(_ menu: NSMenu, row: Int, includesToggleAction: Bool) {
         guard rows.indices.contains(row) else {
             return
         }
-        let tunnel = rows[row]
-        let startStopAction: TunnelContextAction = tunnel.isRunning ? .stop : .start
-        addTunnelContextItem(startStopAction.title, action: startStopAction, row: row, to: menu)
+        if includesToggleAction || rows[row].isDesktopRoute {
+            let tunnel = rows[row]
+            let startStopAction: TunnelContextAction = tunnel.isRunning ? .stop : .start
+            addTunnelContextItem(startStopAction.title, action: startStopAction, row: row, to: menu)
+            if !rows[row].isDesktopRoute { menu.addItem(.separator()) }
+        }
+        if rows[row].isDesktopRoute {
+            if rows[row].state == .running, rows[row].desktopPort != nil {
+                menu.addItem(.separator())
+                addTunnelContextItem("复制本地连接地址", action: .copyCommand, row: row, to: menu)
+            }
+            return
+        }
         addTunnelContextItem("编辑隧道", action: .edit, row: row, to: menu)
+        addTunnelContextItem("创建副本", action: .duplicate, row: row, to: menu)
         menu.addItem(.separator())
         addTunnelContextItem("复制 SSH 隧道命令", action: .copyCommand, row: row, to: menu)
         menu.addItem(.separator())
@@ -1440,6 +1886,16 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         item.target = self
         item.tag = action.rawValue
         item.representedObject = rows[row].profile.id
+        let symbolName: String
+        switch action {
+        case .start: symbolName = "play.fill"
+        case .stop: symbolName = "stop.fill"
+        case .edit: symbolName = "pencil"
+        case .duplicate: symbolName = "plus.square.on.square"
+        case .copyCommand: symbolName = "doc.on.doc"
+        case .delete: symbolName = "trash"
+        }
+        item.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: title)
         menu.addItem(item)
     }
 
@@ -1458,6 +1914,8 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
             stopTunnel(at: row)
         case .edit:
             editTunnel(at: row)
+        case .duplicate:
+            duplicateTunnel(at: row)
         case .copyCommand:
             copyTunnelCommand(for: row)
         case .delete:
@@ -1465,8 +1923,40 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
         }
     }
 
+    private func duplicateTunnel(at index: Int) {
+        guard rows.indices.contains(index), !rows[index].isDesktopRoute else { return }
+        let original = rows[index].record
+        let baseID = original.profile.id + "_copy"
+        do {
+            var used = Set(rows.map { $0.profile.id })
+            var suffix = 1
+            while true {
+                let id = suffix == 1 ? baseID : "\(baseID)_\(suffix)"
+                suffix += 1
+                guard used.insert(id).inserted else { continue }
+                var copy = original
+                copy.profile.id = id
+                if let profileStore {
+                    guard try profileStore.insertProfileRecordIfAbsent(copy) else { continue }
+                    try reloadAfterStoreMutation()
+                } else {
+                    setTunnelProfileRecords(rows.map(\.record) + [copy])
+                }
+                break
+            }
+        } catch {
+            showProfileStoreError(error)
+        }
+    }
+
     private func copyTunnelCommand(for row: Int) {
         guard rows.indices.contains(row) else { return }
+        if rows[row].isDesktopRoute {
+            guard rows[row].state == .running, let port = rows[row].desktopPort else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString("127.0.0.1:\(port)", forType: .string)
+            return
+        }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(sshTunnelCommand(for: rows[row].record), forType: .string)
@@ -1534,18 +2024,21 @@ public final class TunnelsViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func availableEndpointSessions() -> [TunnelEndpointSession] {
-        guard let endpointSessionStore else {
-            return []
-        }
+        savedSessionsWithFolders().compactMap { TunnelEndpointSession(session: $0.0, folderName: $0.1) }
+    }
 
+    private func savedSessionsWithFolders() -> [(SessionRecord, String?)] {
+        guard let endpointSessionStore else { return [] }
         do {
-            let folderSessions = try endpointSessionStore.listFolders().flatMap { folder in
-                try endpointSessionStore.listSessions(folderID: folder.id).compactMap {
-                    TunnelEndpointSession(session: $0, folderName: folder.name)
-                }
+            if let store = endpointSessionStore as? CoreBridgeSessionSidebarStore {
+                let snapshot = try store.loadSnapshot()
+                let names = Dictionary(uniqueKeysWithValues: snapshot.folders.map { ($0.id, $0.name) })
+                return snapshot.sessions.map { ($0, $0.folderId.flatMap { names[$0] }) }
             }
-            let rootSessions = try endpointSessionStore.listSessions(folderID: nil)
-            return TunnelEndpointSession.selectable(from: rootSessions) + folderSessions
+            let folders = try endpointSessionStore.listFolders().flatMap { folder in
+                try endpointSessionStore.listSessions(folderID: folder.id).map { ($0, Optional(folder.name)) }
+            }
+            return try endpointSessionStore.listSessions(folderID: nil).map { ($0, nil) } + folders
         } catch {
             return []
         }
@@ -1668,6 +2161,7 @@ private enum TunnelContextAction: Int {
     case start = 1
     case stop
     case edit
+    case duplicate
     case copyCommand
     case delete
 
@@ -1676,6 +2170,7 @@ private enum TunnelContextAction: Int {
         case .start: L10n.Tunnels.start
         case .stop: L10n.Tunnels.stop
         case .edit: L10n.Tunnels.edit
+        case .duplicate: "创建副本"
         case .copyCommand: "复制 SSH 隧道命令"
         case .delete: L10n.Tunnels.delete
         }
@@ -1683,8 +2178,8 @@ private enum TunnelContextAction: Int {
 }
 
 private final class TunnelKindCellView: NSTableCellView {
-    private let dotView = TunnelStatusDotView()
     private let titleField = NSTextField(labelWithString: "")
+    private let sourceField = NSTextField(labelWithString: "")
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1698,31 +2193,94 @@ private final class TunnelKindCellView: NSTableCellView {
 
     func configure(row: TunnelRow) {
         titleField.stringValue = row.value(for: "kind")
-        titleField.toolTip = titleField.stringValue
-        dotView.configure(style: row.statusIndicatorStyle)
+        titleField.toolTip = "\(titleField.stringValue)\n配置 ID：\(row.profile.id)"
+        sourceField.stringValue = row.nameSubtitle
+        sourceField.toolTip = "创建来源：\(row.originFullTitle)"
+        sourceField.setAccessibilityHelp(sourceField.toolTip)
         textField = titleField
     }
 
     private func setup() {
-        dotView.translatesAutoresizingMaskIntoConstraints = false
         titleField.lineBreakMode = .byTruncatingTail
         titleField.maximumNumberOfLines = 1
         titleField.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         titleField.textColor = StacioDesignSystem.theme.primaryTextColor
         titleField.translatesAutoresizingMaskIntoConstraints = false
+        sourceField.lineBreakMode = .byTruncatingMiddle
+        sourceField.maximumNumberOfLines = 1
+        sourceField.font = .systemFont(ofSize: NSFont.smallSystemFontSize - 2)
+        sourceField.textColor = StacioDesignSystem.theme.secondaryTextColor
+        sourceField.translatesAutoresizingMaskIntoConstraints = false
 
-        addSubview(dotView)
         addSubview(titleField)
+        addSubview(sourceField)
 
+        NSLayoutConstraint.activate([
+            titleField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            titleField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            titleField.centerYAnchor.constraint(equalTo: centerYAnchor),
+            sourceField.leadingAnchor.constraint(equalTo: titleField.leadingAnchor),
+            sourceField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            sourceField.topAnchor.constraint(equalTo: titleField.bottomAnchor, constant: 1),
+            sourceField.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -3)
+        ])
+    }
+}
+
+private final class TunnelStatusCellView: NSTableCellView {
+    private let dotView = TunnelStatusDotView()
+    private let statusField = NSTextField(labelWithString: "")
+    private var statusWithIndicatorConstraint: NSLayoutConstraint!
+    private var statusCompactConstraint: NSLayoutConstraint!
+    private var showsIndicator = true
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    func configure(row: TunnelRow) {
+        statusField.stringValue = row.value(for: "status")
+        dotView.configure(style: row.statusIndicatorStyle)
+        statusField.toolTip = statusField.stringValue
+        statusField.setAccessibilityIdentifier("Stacio.Tunnels.status.\(row.profile.id)")
+        textField = statusField
+    }
+
+    override func layout() {
+        super.layout()
+        let shouldShowIndicator = bounds.width >= 58
+        guard shouldShowIndicator != showsIndicator else { return }
+        showsIndicator = shouldShowIndicator
+        dotView.isHidden = !shouldShowIndicator
+        statusWithIndicatorConstraint.isActive = shouldShowIndicator
+        statusCompactConstraint.isActive = !shouldShowIndicator
+    }
+
+    private func setup() {
+        dotView.translatesAutoresizingMaskIntoConstraints = false
+        statusField.lineBreakMode = .byTruncatingTail
+        statusField.maximumNumberOfLines = 1
+        statusField.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        statusField.textColor = StacioDesignSystem.theme.primaryTextColor
+        statusField.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(dotView)
+        addSubview(statusField)
+        statusWithIndicatorConstraint = statusField.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 5)
+        statusCompactConstraint = statusField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6)
         NSLayoutConstraint.activate([
             dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             dotView.centerYAnchor.constraint(equalTo: centerYAnchor),
             dotView.widthAnchor.constraint(equalToConstant: 8),
             dotView.heightAnchor.constraint(equalToConstant: 8),
-
-            titleField.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 5),
-            titleField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            titleField.centerYAnchor.constraint(equalTo: centerYAnchor)
+            statusWithIndicatorConstraint,
+            statusField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            statusField.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
     }
 }
@@ -1799,6 +2357,7 @@ private final class TunnelDetailCellView: NSTableCellView {
 
 private final class TunnelRemoteEndpointCellView: NSTableCellView {
     private let targetField = NSTextField(labelWithString: "")
+    private let sshEndpointField = NSTextField(labelWithString: "")
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1812,10 +2371,11 @@ private final class TunnelRemoteEndpointCellView: NSTableCellView {
 
     func configure(row: TunnelRow) {
         targetField.stringValue = row.value(for: "remote")
-        let role = row.profile.kind == .remote ? "远端监听" : "远端目标"
-        targetField.toolTip = row.endpointTitle.map { "SSH 会话 · \($0)\n\(role) · \(targetField.stringValue)" }
-            ?? "\(role) · \(targetField.stringValue)"
+        sshEndpointField.stringValue = row.endpointDisplayTitle
+        sshEndpointField.toolTip = "SSH 连接会话：\(row.endpointFullTitle)"
+        targetField.toolTip = "目标端点：\(targetField.stringValue)\nSSH 连接会话：\(row.endpointFullTitle)"
         targetField.setAccessibilityHelp(targetField.toolTip)
+        sshEndpointField.setAccessibilityHelp(sshEndpointField.toolTip)
         textField = targetField
     }
 
@@ -1825,35 +2385,55 @@ private final class TunnelRemoteEndpointCellView: NSTableCellView {
         targetField.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         targetField.textColor = StacioDesignSystem.theme.primaryTextColor
         targetField.translatesAutoresizingMaskIntoConstraints = false
+        sshEndpointField.lineBreakMode = .byTruncatingMiddle
+        sshEndpointField.maximumNumberOfLines = 1
+        sshEndpointField.font = .systemFont(ofSize: NSFont.smallSystemFontSize - 2)
+        sshEndpointField.textColor = StacioDesignSystem.theme.secondaryTextColor
+        sshEndpointField.translatesAutoresizingMaskIntoConstraints = false
         addSubview(targetField)
+        addSubview(sshEndpointField)
         NSLayoutConstraint.activate([
             targetField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             targetField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            targetField.centerYAnchor.constraint(equalTo: centerYAnchor)
+            targetField.centerYAnchor.constraint(equalTo: centerYAnchor),
+            sshEndpointField.leadingAnchor.constraint(equalTo: targetField.leadingAnchor),
+            sshEndpointField.trailingAnchor.constraint(equalTo: targetField.trailingAnchor),
+            sshEndpointField.topAnchor.constraint(equalTo: targetField.bottomAnchor, constant: 1),
+            sshEndpointField.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -3)
         ])
     }
 }
 
 private final class TunnelActionCellView: NSTableCellView {
-    private var actionButton: NSButton?
+    private var actionSwitch: NSSwitch?
+    private var moreButton: NSButton?
     private var actionConstraints: [NSLayoutConstraint] = []
 
-    var actionButtonForTesting: NSButton? {
-        actionButton
+    var actionSwitchForTesting: NSSwitch? {
+        actionSwitch
     }
 
-    func configure(button: NSButton) {
+    var moreButtonForTesting: NSButton? {
+        moreButton
+    }
+
+    func configure(toggle: NSSwitch, moreButton: NSButton) {
         NSLayoutConstraint.deactivate(actionConstraints)
         actionConstraints.removeAll(keepingCapacity: true)
-        actionButton?.removeFromSuperview()
-        actionButton = button
-        button.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(button)
+        actionSwitch?.removeFromSuperview()
+        self.moreButton?.removeFromSuperview()
+        actionSwitch = toggle
+        self.moreButton = moreButton
+        toggle.translatesAutoresizingMaskIntoConstraints = false
+        moreButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(toggle)
+        addSubview(moreButton)
         actionConstraints = [
-            button.centerXAnchor.constraint(equalTo: centerXAnchor),
-            button.centerYAnchor.constraint(equalTo: centerYAnchor),
-            button.widthAnchor.constraint(equalToConstant: 28),
-            button.heightAnchor.constraint(equalToConstant: 24)
+            toggle.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            toggle.centerYAnchor.constraint(equalTo: centerYAnchor),
+            moreButton.leadingAnchor.constraint(equalTo: toggle.trailingAnchor, constant: 1),
+            moreButton.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -2),
+            moreButton.centerYAnchor.constraint(equalTo: centerYAnchor)
         ]
         NSLayoutConstraint.activate(actionConstraints)
     }
@@ -1973,16 +2553,25 @@ private struct TunnelRow {
     let detailText: String
     let trafficText: String
     let endpointTitle: String?
+    let originTitle: String?
+    let runtimeEndpointTitle: String?
+    let desktopPort: UInt16?
 
     init(
         record: TunnelProfileRecord,
         state: TunnelState = .stopped,
         detailText: String = L10n.Tunnels.ready,
-        endpointTitle: String? = nil
+        endpointTitle: String? = nil,
+        originTitle: String? = nil,
+        runtimeEndpointTitle: String? = nil,
+        desktopPort: UInt16? = nil
     ) {
         self.record = record
         self.state = state
         self.endpointTitle = endpointTitle
+        self.originTitle = originTitle
+        self.runtimeEndpointTitle = runtimeEndpointTitle
+        self.desktopPort = desktopPort
         rawDetailText = detailText
         self.detailText = L10n.Tunnels.detail(detailText)
         trafficText = TunnelRuntimeTraffic.parse(detailText)?.displayText ?? "—"
@@ -1992,8 +2581,10 @@ private struct TunnelRow {
         record.profile
     }
 
+    var isDesktopRoute: Bool { DesktopSessionRoute.manages(profile) }
+
     var visibleValues: [String] {
-        [kindText, localEndpoint, remoteEndpoint, statusText, detailText, trafficText]
+        [nameText, nameSubtitle, localEndpoint, remoteEndpoint, statusText, detailText, trafficText, originDisplayTitle, endpointDisplayTitle]
     }
 
     var actionLabel: String {
@@ -2006,17 +2597,67 @@ private struct TunnelRow {
 
     func value(for columnIdentifier: String) -> String {
         switch columnIdentifier {
-        case "kind": kindText
+        case "kind": nameText
         case "local": localEndpoint
         case "remote": remoteEndpoint
         case "status": statusText
         case "detail": detailText
+        case "source": originDisplayTitle
+        case "endpoint": endpointDisplayTitle
         default: ""
         }
     }
 
+    var originDisplayTitle: String {
+        "来源 · \(originShortTitle)"
+    }
+
+    var nameSubtitle: String {
+        isDesktopRoute ? "远程桌面会话" : "\(kindText) · \(originDisplayTitle)"
+    }
+
+    var originFullTitle: String {
+        guard record.sessionId != nil else { return "未记录创建会话" }
+        return originTitle ?? "会话已删除或不可用"
+    }
+
+    var endpointDisplayTitle: String {
+        let label = isDesktopRoute ? "网关" : "SSH"
+        if let endpointTitle {
+            return "\(label) · \(endpointTitle)"
+        }
+        if let runtimeEndpointTitle {
+            return "\(label) · \(runtimeEndpointTitle)"
+        }
+        return record.endpointSessionId == nil ? "\(label) · 未绑定" : "\(label) · 会话不可用"
+    }
+
+    var endpointFullTitle: String {
+        if let endpointTitle, let runtimeEndpointTitle {
+            return "\(endpointTitle)（运行连接：\(runtimeEndpointTitle)）"
+        }
+        if let endpointTitle { return endpointTitle }
+        if let runtimeEndpointTitle { return runtimeEndpointTitle }
+        return record.endpointSessionId == nil
+            ? "未绑定已保存会话；启动时使用当前 SSH 会话"
+            : "已绑定的 SSH 会话不可用"
+    }
+
+    private var originShortTitle: String {
+        guard record.sessionId != nil else { return "未关联" }
+        return originTitle ?? "会话不可用"
+    }
+
     func updated(state: TunnelState, detail: String) -> TunnelRow {
-        TunnelRow(record: record, state: state, detailText: detail, endpointTitle: endpointTitle)
+        TunnelRow(
+            record: record,
+            state: state,
+            detailText: detail,
+            endpointTitle: endpointTitle,
+            originTitle: originTitle,
+            runtimeEndpointTitle: runtimeEndpointTitle,
+            desktopPort: desktopPort
+        )
     }
 
     var statusIndicatorStyle: TunnelStatusIndicatorStyle {
@@ -2039,21 +2680,38 @@ private struct TunnelRow {
 
     private var kindText: String {
         switch profile.kind {
-        case .local: "本地"
-        case .remote: "远端"
-        case .dynamic: "动态"
+        case .local: return "本地"
+        case .remote: return "远端"
+        case .dynamic: return "动态"
         }
+    }
+
+    private var nameText: String {
+        if isDesktopRoute { return originTitle ?? "远程桌面" }
+        let rawID = profile.id.hasPrefix("tun_") ? String(profile.id.dropFirst(4)) : profile.id
+        let displayName = rawID.replacingOccurrences(of: "_", with: " ")
+        return displayName.isEmpty ? profile.id : displayName
     }
 
     private var localEndpoint: String {
-        "\(profile.localHost):\(profile.localPort)"
+        if isDesktopRoute { return desktopPort.map { "127.0.0.1:\($0)" } ?? "自动分配" }
+        switch profile.kind {
+        case .remote:
+            return "\(profile.remoteHost):\(profile.remotePort)"
+        case .local, .dynamic:
+            return "\(profile.localHost):\(profile.localPort)"
+        }
     }
 
     private var remoteEndpoint: String {
-        if profile.kind == .dynamic {
-            return "由 SOCKS 客户端指定"
+        switch profile.kind {
+        case .local:
+            "\(profile.remoteHost):\(profile.remotePort)"
+        case .remote:
+            "\(profile.localHost):\(profile.localPort)"
+        case .dynamic:
+            "由 SOCKS 客户端指定"
         }
-        return "\(profile.remoteHost):\(profile.remotePort)"
     }
 
     private var statusText: String {
@@ -2061,8 +2719,18 @@ private struct TunnelRow {
     }
 }
 
-private enum TunnelDiagnosticRedactor {
+enum TunnelDiagnosticRedactor {
     static func redact(_ error: Error) -> String {
+        if error as? SSHProxyJumpConfigError == .unsupportedRoute {
+            return "此连接方式不支持 SSH 跳板，隧道未启动。"
+        }
+        if error as? SSHProxyJumpConfigError == .invalidSavedConfiguration {
+            return "跳板配置无效，请在会话设置中检查 SSH 跳板。"
+        }
+        if error as? TunnelError == .LocalBindFailed { return "无法监听本地地址，请检查地址和监听权限。" }
+        if case SshRuntimeError.Transport("TUNNEL_LOCAL_BIND_FAILED") = error {
+            return "无法监听本地地址，请检查地址和监听权限。"
+        }
         if let resolutionError = error as? TunnelEndpointSessionResolutionError {
             switch resolutionError {
             case .missingSession:

@@ -2474,8 +2474,8 @@ final class AppSettingsWindowControllerTests: XCTestCase {
         XCTAssertTrue(bridgeSocket.stringValue.contains("agent-bridge.sock"))
         XCTAssertTrue(bridgeHint.stringValue.contains("stacio agent sessions"))
         XCTAssertTrue(bridgeHint.stringValue.contains("stacio 仍作为兼容命令保留"))
-        XCTAssertTrue(executionHelp.stringValue.contains("对话框选中的终端"))
-        XCTAssertTrue(executionHelp.stringValue.contains("每条命令都需人工确认"))
+        XCTAssertTrue(executionHelp.stringValue.contains("普通对话遵循全局审批设置"))
+        XCTAssertTrue(executionHelp.stringValue.contains("完全权限自动执行常规运维命令，风险较高或无法判断的操作会请求批准"))
         XCTAssertTrue(executionHelp.stringValue.contains("对话权限和目标终端策略"))
         XCTAssertFalse(executionHelp.stringValue.contains("独立执行 runtime"))
         XCTAssertTrue(commandPatternHelp.stringValue.contains("禁止模式优先"))
@@ -2548,7 +2548,7 @@ final class AppSettingsWindowControllerTests: XCTestCase {
         content.layoutSubtreeIfNeeded()
         let reopened = try XCTUnwrap(content.firstSubview(withIdentifier: "Stacio.Settings.agentConfirmationPolicy") as? NSSegmentedControl)
         XCTAssertEqual(reopened.selectedSegment, 0)
-        XCTAssertTrue(aiMatrix.stringValue.contains("全局策略要求逐条确认，包括完全权限对话"))
+        XCTAssertTrue(aiMatrix.stringValue.contains("完全权限自动执行常规运维命令，风险较高或无法判断的操作会请求批准"))
         let autoRun = try XCTUnwrap(content.firstSubview(withIdentifier: "Stacio.Settings.aiAutoRunProposedCommands") as? NSButton)
         autoRun.performClick(nil)
         XCTAssertFalse(store.snapshot().aiAutoRunProposedCommands)
@@ -2688,6 +2688,80 @@ final class AppSettingsWindowControllerTests: XCTestCase {
         XCTAssertNotNil(content.firstSubview(withIdentifier: "Stacio.Settings.aiProviders.refreshModels"))
         XCTAssertNil(content.firstSubview(withIdentifier: "Stacio.Settings.aiRefreshModels"))
         XCTAssertTrue(loader.snapshots.isEmpty)
+    }
+
+    func testRefreshingSavedProviderWrapsAuthenticationErrorInsideSettingsWindow() throws {
+        let suite = "StacioProviderRefreshTests-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppSettingsStore(defaults: defaults)
+        let keys = KeychainAIApiKeyStore(
+            credentialStore: KeychainCredentialStore(backend: InMemoryKeychainBackend())
+        )
+        let provider = AIProviderConfiguration(
+            id: UUID(),
+            profile: .openAICompatible,
+            displayName: "Test Gateway",
+            baseURL: "https://gateway.example/v1",
+            models: [.init(id: "demo", isEnabled: true, isManual: false, wasReturnedByLatestCatalog: true)],
+            defaultModelID: "demo",
+            compatibilityProtocol: .chatCompletions,
+            maxRetryCount: 1,
+            requestTimeoutSeconds: 45,
+            userAgent: "Stacio",
+            isEnabled: true,
+            lastVerifiedAt: Date(),
+            lastModelSyncAt: Date(),
+            confirmedCredentialOrigin: "https://gateway.example"
+        )
+        try store.saveAIProviderSettings(
+            .init(aiProviders: [provider], defaultAIProviderID: provider.id)
+        )
+        try keys.saveAPIKey("saved-test-credential", for: provider.id)
+        try keys.saveAPIKey("other-test-credential", for: UUID())
+        let controller = AppSettingsWindowController(
+            settingsStore: store,
+            aiAPIKeyStore: keys,
+            aiModelCatalogLoader: DefaultAIModelCatalogLoader(transport: CatalogAuthenticationFailureTransport()),
+            credentialCenterStore: nil,
+            conversationHistoryStore: nil,
+            assistantSettingsValueStoreProvider: { nil }
+        )
+        controller.showWindow(nil)
+        defer { controller.close() }
+        let window = try XCTUnwrap(controller.window)
+        let content = try XCTUnwrap(window.contentView)
+        let navigation = try XCTUnwrap(content.firstSubview(withIdentifier: "Stacio.Settings.nav.ai") as? NSButton)
+        navigation.performClick(nil)
+        let refresh = try XCTUnwrap(
+            content.firstSubview(withIdentifier: "Stacio.Settings.aiProviders.refreshModels") as? NSButton
+        )
+        let status = try XCTUnwrap(
+            content.firstSubview(withIdentifier: "Stacio.Settings.aiProviders.catalogStatus") as? NSTextField
+        )
+        XCTAssertTrue(waitUntil(timeout: 3) { refresh.isEnabled })
+        window.layoutIfNeeded()
+        let initialSize = window.frame.size
+        let initialHeight = status.frame.height
+        refresh.performClick(nil)
+        XCTAssertTrue(waitUntil(timeout: 3) { status.stringValue.contains("HTTP 401") })
+        window.layoutIfNeeded()
+        XCTAssertEqual(window.frame.size, initialSize)
+        XCTAssertGreaterThan(status.frame.height, initialHeight)
+        XCTAssertTrue(status.stringValue.contains("已保存的 API Key"))
+        XCTAssertTrue(status.stringValue.contains(CatalogAuthenticationFailureTransport.requestID))
+        XCTAssertFalse(status.stringValue.contains("saved-test-credential"))
+        XCTAssertEqual(try keys.readAPIKey(for: provider.id), "saved-test-credential")
+        let settings = try XCTUnwrap(window.contentViewController)
+        settings.preferredContentSize.width = window.minSize.width
+        window.layoutIfNeeded()
+        XCTAssertEqual(window.frame.width, window.minSize.width, accuracy: 1)
+        XCTAssertGreaterThan(status.frame.height, initialHeight)
+        let required = try XCTUnwrap(status.cell).cellSize(
+            forBounds: NSRect(x: 0, y: 0, width: status.bounds.width, height: 10_000)
+        )
+        XCTAssertGreaterThanOrEqual(status.frame.height, required.height)
+        XCTAssertLessThanOrEqual(status.convert(status.bounds, to: content).maxX, content.bounds.maxX)
     }
 
     func testSettingsPersistsFilesAndSecurityPreferences() throws {
@@ -3791,6 +3865,23 @@ private final class RecordingSettingsTerminalEventSink: TerminalEventSink {
     func terminalDidProduceOutput(runtimeID: String, bytes: [UInt8]) throws {}
     func terminalDidReceiveInput(runtimeID: String, bytes: [UInt8]) throws {}
     func terminalDidClose(runtimeID: String) throws {}
+}
+
+private struct CatalogAuthenticationFailureTransport: AIAssistantHTTPTransport {
+    static let requestID = "0123456789abcdef0123456789abcdef01234567"
+
+    func perform(_ request: URLRequest) throws -> (Data, HTTPURLResponse) {
+        XCTAssertEqual(request.url?.absoluteString, "https://gateway.example/v1/models")
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer saved-test-credential")
+        let data = try JSONSerialization.data(withJSONObject: [
+            "error": ["message": "无效的令牌 (request id: \(Self.requestID))"]
+        ])
+        let response = try XCTUnwrap(HTTPURLResponse(
+            url: try XCTUnwrap(request.url), statusCode: 401, httpVersion: nil, headerFields: nil
+        ))
+        return (data, response)
+    }
 }
 
 private final class RecordingAIModelCatalogLoader: AIModelCatalogLoading {

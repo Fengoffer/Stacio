@@ -432,9 +432,9 @@ if [[ -n "$SWIFT_SCRATCH_PATH" ]]; then
 fi
 CARGO_BUILD_TARGET_ARGS=()
 CORE_TARGET_DIR="$ROOT_DIR/StacioCore/target"
-CORE_LINK_LIBRARY_DIR="$CORE_TARGET_DIR/debug"
+CORE_LINK_LIBRARY_DIR="$CORE_TARGET_DIR/release"
 CORE_DYLIB_DEFAULT="$CORE_TARGET_DIR/release/libstacio_core.dylib"
-CORE_LOAD_PATH_DEFAULT="$CORE_TARGET_DIR/debug/deps/libstacio_core.dylib"
+CORE_LOAD_PATH_DEFAULT="$CORE_TARGET_DIR/release/deps/libstacio_core.dylib"
 if [[ -n "$SWIFT_BUILD_TRIPLE" ]]; then
   EXPECTED_NATIVE_ARCH="${SWIFT_BUILD_TRIPLE%%-*}"
   case "$EXPECTED_NATIVE_ARCH:$CARGO_BUILD_TARGET" in
@@ -636,7 +636,10 @@ if [[ "${STACIO_SKIP_BUILD:-0}" != "1" ]]; then
   "$SWIFTTERM_RESOURCE_PATCHER" "$SWIFTTERM_CHECKOUT_PATH"
  #重写源码路径前缀：Rust的panic位置与#[track_caller]会把开发机绝对路径
  #编进二进制（含用户名），strip无法去除，这里重映射为中性值。
- export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$ROOT_DIR=/stacio --remap-path-prefix=$HOME/.cargo=/cargo"
+ # Keep Rust's bundled dylib on the traditional dyld info format. The current
+ # Apple linker can emit a 64-bit LC_SYMTAB string pool at a misaligned offset
+ # when chained fixups are enabled, causing dyld to reject Stacio at launch.
+ export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$ROOT_DIR=/stacio --remap-path-prefix=$HOME/.cargo=/cargo -C link-arg=-Wl,-no_fixup_chains"
  #C依赖（openssl-sys等）用 -fdebug-prefix-map重写，RUSTFLAGS不覆盖C代码。
  export CFLAGS="${CFLAGS:-} -fdebug-prefix-map=$ROOT_DIR=/stacio -fdebug-prefix-map=$HOME=/build"
  export CXXFLAGS="${CXXFLAGS:-} -fdebug-prefix-map=$ROOT_DIR=/stacio -fdebug-prefix-map=$HOME=/build"
@@ -1167,6 +1170,8 @@ python3 "$SCRIPT_ROOT_DIR/scripts/verify-source-checkout.py" \
   --root "$ROOT_DIR" --expected-root "$HOME/Documents/Stacio" \
   --check-manifest "$RESOURCES_DIR/SourceProvenance.json" >/dev/null
 codesign "${CODESIGN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$FRAMEWORKS_DIR/libstacio_core.dylib"
+python3 "$SCRIPT_ROOT_DIR/scripts/verify-macos-sdk.py" verify-deployment \
+  "$FRAMEWORKS_DIR/libstacio_core.dylib"
 codesign "${SPARKLE_CODESIGN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$FRAMEWORKS_DIR/Sparkle.framework"
 codesign "${CODESIGN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$HELPERS_DIR/$CLI_HELPER_NAME"
 codesign "${CODESIGN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$ADAPTERS_DIR/vnc"

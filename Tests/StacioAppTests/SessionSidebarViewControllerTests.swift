@@ -1241,6 +1241,23 @@ final class SessionSidebarViewControllerTests: XCTestCase {
         XCTAssertEqual(operations.connectAsRequestSessionIDs, ["session_api"])
     }
 
+    func testRDPConnectAsUsesOnlyTheNewAccountWithoutChangingTheSavedSession() throws {
+        let session = SessionRecord(id: "desktop", folderId: nil, name: "Windows", protocol: "rdp",
+            host: "desktop.example.com", port: 3389, username: "original", privateKeyPath: nil,
+            credentialId: "saved", tags: [], lastOpenedAt: nil)
+        let store = RecordingSessionSidebarStore(folders: [], sessionsByFolderID: [nil: [session]])
+        var opened: [SessionRecord] = []
+        let controller = SessionSidebarViewController(sessionStore: store,
+            onOpenSession: { opened.append($0) },
+            operationsPresenter: RecordingSessionSidebarOperationsPresenter(connectAsUsername: "other"))
+        controller.loadView()
+        controller.performContextMenuActionForTesting(.connectAs, id: session.id)
+        controller.performContextMenuActionForTesting(.execute, id: session.id)
+        XCTAssertEqual(opened.map(\.username), ["other", "original"])
+        XCTAssertEqual(opened.map(\.credentialId), [nil, "saved"])
+        XCTAssertTrue(store.updatedRequests.isEmpty)
+    }
+
     func testContextMenuPingHostStartsLiveProgressBeforeFinalResult() throws {
         let session = SessionRecord(
             id: "session_api",

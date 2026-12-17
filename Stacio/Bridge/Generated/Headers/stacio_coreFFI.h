@@ -295,7 +295,14 @@ typedef void (*UniffiCallbackInterfaceRdpSessionDelegateMethod5)(uint64_t, uint3
 #endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_RDP_SESSION_DELEGATE_METHOD6
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_RDP_SESSION_DELEGATE_METHOD6
-typedef void (*UniffiCallbackInterfaceRdpSessionDelegateMethod6)(uint64_t, RustBuffer, void* _Nonnull,
+typedef void (*UniffiCallbackInterfaceRdpSessionDelegateMethod6)(uint64_t, RustBuffer, RustBuffer, void* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_RDP_SESSION_DELEGATE_METHOD7
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_RDP_SESSION_DELEGATE_METHOD7
+typedef void (*UniffiCallbackInterfaceRdpSessionDelegateMethod7)(uint64_t, RustBuffer, void* _Nonnull,
         RustCallStatus *_Nonnull uniffiCallStatus
     );
 
@@ -309,10 +316,31 @@ typedef struct UniffiVTableCallbackInterfaceRdpSessionDelegate {
     UniffiCallbackInterfaceRdpSessionDelegateMethod3 _Nonnull onPointerBitmap;
     UniffiCallbackInterfaceRdpSessionDelegateMethod4 _Nonnull onClipboard;
     UniffiCallbackInterfaceRdpSessionDelegateMethod5 _Nonnull onNetworkStatus;
-    UniffiCallbackInterfaceRdpSessionDelegateMethod6 _Nonnull onDisconnected;
+    UniffiCallbackInterfaceRdpSessionDelegateMethod6 _Nonnull onCertificateRequired;
+    UniffiCallbackInterfaceRdpSessionDelegateMethod7 _Nonnull onDisconnected;
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
 } UniffiVTableCallbackInterfaceRdpSessionDelegate;
 
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_CLONE_DESKTOPFORWARDLEASE
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_CLONE_DESKTOPFORWARDLEASE
+void*_Nonnull uniffi_stacio_core_fn_clone_desktopforwardlease(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FREE_DESKTOPFORWARDLEASE
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FREE_DESKTOPFORWARDLEASE
+void uniffi_stacio_core_fn_free_desktopforwardlease(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_DESKTOPFORWARDLEASE_IS_READY
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_DESKTOPFORWARDLEASE_IS_READY
+int8_t uniffi_stacio_core_fn_method_desktopforwardlease_is_ready(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_DESKTOPFORWARDLEASE_PORT
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_DESKTOPFORWARDLEASE_PORT
+uint16_t uniffi_stacio_core_fn_method_desktopforwardlease_port(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_CLONE_RDPSESSION
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_CLONE_RDPSESSION
@@ -330,6 +358,16 @@ void*_Nonnull uniffi_stacio_core_fn_constructor_rdpsession_new(RustCallStatus *_
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_CONSTRUCTOR_RDPSESSION_VIA_DESKTOP_FORWARD
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_CONSTRUCTOR_RDPSESSION_VIA_DESKTOP_FORWARD
+void*_Nonnull uniffi_stacio_core_fn_constructor_rdpsession_via_desktop_forward(RustBuffer runtime_id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_CONSTRUCTOR_RDPSESSION_VIA_LOCAL_FORWARD
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_CONSTRUCTOR_RDPSESSION_VIA_LOCAL_FORWARD
+void*_Nonnull uniffi_stacio_core_fn_constructor_rdpsession_via_local_forward(uint16_t port, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_CLOSE
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_CLOSE
 void uniffi_stacio_core_fn_method_rdpsession_close(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
@@ -337,12 +375,27 @@ void uniffi_stacio_core_fn_method_rdpsession_close(void*_Nonnull ptr, RustCallSt
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_CONNECT
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_CONNECT
-void uniffi_stacio_core_fn_method_rdpsession_connect(void*_Nonnull ptr, RustBuffer host, uint16_t port, RustBuffer username, RustBuffer password, RustBuffer domain, uint16_t width, uint16_t height, uint8_t quality, RustBuffer security, int8_t ignore_certificate, RustBuffer drive_name, RustBuffer drive_path, uint64_t delegate, RustCallStatus *_Nonnull out_status
+void uniffi_stacio_core_fn_method_rdpsession_connect(void*_Nonnull ptr, RustBuffer host, uint16_t port, RustBuffer username, RustBuffer password, RustBuffer domain, uint16_t width, uint16_t height, uint32_t scale_percent, uint8_t quality, RustBuffer security, int8_t ignore_certificate, RustBuffer certificate_pin, RustBuffer drive_name, RustBuffer drive_path, RustBuffer usb_devices, uint64_t delegate, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_FINISH_FILE_PASTE
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_FINISH_FILE_PASTE
+int8_t uniffi_stacio_core_fn_method_rdpsession_finish_file_paste(void*_Nonnull ptr, uint64_t offer, int8_t paste, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_PREPARE_FILE_PASTE
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_PREPARE_FILE_PASTE
+uint64_t uniffi_stacio_core_fn_method_rdpsession_prepare_file_paste(void*_Nonnull ptr, RustBuffer paths, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_REDIRECTED_USB_IDS
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_REDIRECTED_USB_IDS
+RustBuffer uniffi_stacio_core_fn_method_rdpsession_redirected_usb_ids(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_REQUEST_RESIZE
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_REQUEST_RESIZE
-void uniffi_stacio_core_fn_method_rdpsession_request_resize(void*_Nonnull ptr, uint32_t width, uint32_t height, RustCallStatus *_Nonnull out_status
+void uniffi_stacio_core_fn_method_rdpsession_request_resize(void*_Nonnull ptr, uint32_t width, uint32_t height, uint32_t scale_percent, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_SEND_CLIPBOARD_TEXT
@@ -375,9 +428,29 @@ void uniffi_stacio_core_fn_method_rdpsession_send_unicode(void*_Nonnull ptr, Rus
 void uniffi_stacio_core_fn_method_rdpsession_set_quality(void*_Nonnull ptr, uint8_t quality, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_SET_SHARED_DRIVE
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_SET_SHARED_DRIVE
+void uniffi_stacio_core_fn_method_rdpsession_set_shared_drive(void*_Nonnull ptr, RustBuffer name, RustBuffer path, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_SET_USB_DEVICES
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_SET_USB_DEVICES
+void uniffi_stacio_core_fn_method_rdpsession_set_usb_devices(void*_Nonnull ptr, RustBuffer devices, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_SHARED_DRIVE
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_METHOD_RDPSESSION_SHARED_DRIVE
+RustBuffer uniffi_stacio_core_fn_method_rdpsession_shared_drive(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_INIT_CALLBACK_VTABLE_RDPSESSIONDELEGATE
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_INIT_CALLBACK_VTABLE_RDPSESSIONDELEGATE
 void uniffi_stacio_core_fn_init_callback_vtable_rdpsessiondelegate(const UniffiVTableCallbackInterfaceRdpSessionDelegate* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_ACQUIRE_DESKTOP_FORWARD
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_ACQUIRE_DESKTOP_FORWARD
+void*_Nonnull uniffi_stacio_core_fn_func_acquire_desktop_forward(RustBuffer runtime_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_APPEND_AI_CONVERSATION_HISTORY_ITEM
@@ -523,6 +596,11 @@ void uniffi_stacio_core_fn_func_configuration_transition_state(uint64_t handle, 
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_CONFIGURATION_UPSERT
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_CONFIGURATION_UPSERT
 void uniffi_stacio_core_fn_func_configuration_upsert(uint64_t handle, RustBuffer configuration_id, RustBuffer expected_revision, RustBuffer value_digest, RustBuffer credential_reference, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_CONNECT_DESKTOP_FORWARD
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_CONNECT_DESKTOP_FORWARD
+RustBuffer uniffi_stacio_core_fn_func_connect_desktop_forward(RustBuffer runtime_id, RustBuffer config, RustBuffer secret, RustBuffer expected_fingerprint_sha256, RustBuffer proxy_jump, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_CONNECT_LIVE_SSH
@@ -831,6 +909,11 @@ RustBuffer uniffi_stacio_core_fn_func_health(RustCallStatus *_Nonnull out_status
 RustBuffer uniffi_stacio_core_fn_func_host_key_trust_decision_label(RustBuffer decision, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_INSERT_TUNNEL_PROFILE_RECORD
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_INSERT_TUNNEL_PROFILE_RECORD
+int8_t uniffi_stacio_core_fn_func_insert_tunnel_profile_record(RustBuffer database_path, RustBuffer record, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_LIST_AGENT_ACTION_EVENTS
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_LIST_AGENT_ACTION_EVENTS
 RustBuffer uniffi_stacio_core_fn_func_list_agent_action_events(RustBuffer database_path, uint32_t limit, RustCallStatus *_Nonnull out_status
@@ -864,6 +947,11 @@ RustBuffer uniffi_stacio_core_fn_func_list_broadcast_audit_records(RustBuffer da
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_LIST_CREDENTIAL_RECORDS
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_LIST_CREDENTIAL_RECORDS
 RustBuffer uniffi_stacio_core_fn_func_list_credential_records(RustBuffer database_path, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_LIST_DESKTOP_ROUTE_SESSIONS
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_LIST_DESKTOP_ROUTE_SESSIONS
+RustBuffer uniffi_stacio_core_fn_func_list_desktop_route_sessions(RustBuffer database_path, int8_t include_gateways, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_LIST_IMPORT_REPORTS
@@ -1189,6 +1277,11 @@ void uniffi_stacio_core_fn_func_request_clear_finished_scp_transfer_jobs(RustBuf
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_REQUEST_DELETE_FINISHED_SCP_TRANSFER_JOB
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_REQUEST_DELETE_FINISHED_SCP_TRANSFER_JOB
 void uniffi_stacio_core_fn_func_request_delete_finished_scp_transfer_job(RustBuffer database_path, RustBuffer job_id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_RESERVE_DESKTOP_FORWARD
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_RESERVE_DESKTOP_FORWARD
+RustBuffer uniffi_stacio_core_fn_func_reserve_desktop_forward(RustBuffer host, uint16_t port, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_FN_FUNC_RESOLVE_SCP_CONFLICT_PATH
@@ -1721,6 +1814,12 @@ void ffi_stacio_core_rust_future_free_void(uint64_t handle
 void ffi_stacio_core_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_ACQUIRE_DESKTOP_FORWARD
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_ACQUIRE_DESKTOP_FORWARD
+uint16_t uniffi_stacio_core_checksum_func_acquire_desktop_forward(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_APPEND_AI_CONVERSATION_HISTORY_ITEM
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_APPEND_AI_CONVERSATION_HISTORY_ITEM
 uint16_t uniffi_stacio_core_checksum_func_append_ai_conversation_history_item(void
@@ -1892,6 +1991,12 @@ uint16_t uniffi_stacio_core_checksum_func_configuration_transition_state(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_CONFIGURATION_UPSERT
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_CONFIGURATION_UPSERT
 uint16_t uniffi_stacio_core_checksum_func_configuration_upsert(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_CONNECT_DESKTOP_FORWARD
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_CONNECT_DESKTOP_FORWARD
+uint16_t uniffi_stacio_core_checksum_func_connect_desktop_forward(void
 
 );
 #endif
@@ -2261,6 +2366,12 @@ uint16_t uniffi_stacio_core_checksum_func_host_key_trust_decision_label(void
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_INSERT_TUNNEL_PROFILE_RECORD
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_INSERT_TUNNEL_PROFILE_RECORD
+uint16_t uniffi_stacio_core_checksum_func_insert_tunnel_profile_record(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_LIST_AGENT_ACTION_EVENTS
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_LIST_AGENT_ACTION_EVENTS
 uint16_t uniffi_stacio_core_checksum_func_list_agent_action_events(void
@@ -2300,6 +2411,12 @@ uint16_t uniffi_stacio_core_checksum_func_list_broadcast_audit_records(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_LIST_CREDENTIAL_RECORDS
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_LIST_CREDENTIAL_RECORDS
 uint16_t uniffi_stacio_core_checksum_func_list_credential_records(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_LIST_DESKTOP_ROUTE_SESSIONS
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_LIST_DESKTOP_ROUTE_SESSIONS
+uint16_t uniffi_stacio_core_checksum_func_list_desktop_route_sessions(void
 
 );
 #endif
@@ -2693,6 +2810,12 @@ uint16_t uniffi_stacio_core_checksum_func_request_delete_finished_scp_transfer_j
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_RESERVE_DESKTOP_FORWARD
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_RESERVE_DESKTOP_FORWARD
+uint16_t uniffi_stacio_core_checksum_func_reserve_desktop_forward(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_RESOLVE_SCP_CONFLICT_PATH
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_FUNC_RESOLVE_SCP_CONFLICT_PATH
 uint16_t uniffi_stacio_core_checksum_func_resolve_scp_conflict_path(void
@@ -2993,6 +3116,18 @@ uint16_t uniffi_stacio_core_checksum_func_x11_forwarding_arguments(void
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_DESKTOPFORWARDLEASE_IS_READY
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_DESKTOPFORWARDLEASE_IS_READY
+uint16_t uniffi_stacio_core_checksum_method_desktopforwardlease_is_ready(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_DESKTOPFORWARDLEASE_PORT
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_DESKTOPFORWARDLEASE_PORT
+uint16_t uniffi_stacio_core_checksum_method_desktopforwardlease_port(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_CLOSE
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_CLOSE
 uint16_t uniffi_stacio_core_checksum_method_rdpsession_close(void
@@ -3002,6 +3137,24 @@ uint16_t uniffi_stacio_core_checksum_method_rdpsession_close(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_CONNECT
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_CONNECT
 uint16_t uniffi_stacio_core_checksum_method_rdpsession_connect(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_FINISH_FILE_PASTE
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_FINISH_FILE_PASTE
+uint16_t uniffi_stacio_core_checksum_method_rdpsession_finish_file_paste(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_PREPARE_FILE_PASTE
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_PREPARE_FILE_PASTE
+uint16_t uniffi_stacio_core_checksum_method_rdpsession_prepare_file_paste(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_REDIRECTED_USB_IDS
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_REDIRECTED_USB_IDS
+uint16_t uniffi_stacio_core_checksum_method_rdpsession_redirected_usb_ids(void
 
 );
 #endif
@@ -3047,9 +3200,39 @@ uint16_t uniffi_stacio_core_checksum_method_rdpsession_set_quality(void
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_SET_SHARED_DRIVE
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_SET_SHARED_DRIVE
+uint16_t uniffi_stacio_core_checksum_method_rdpsession_set_shared_drive(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_SET_USB_DEVICES
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_SET_USB_DEVICES
+uint16_t uniffi_stacio_core_checksum_method_rdpsession_set_usb_devices(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_SHARED_DRIVE
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSION_SHARED_DRIVE
+uint16_t uniffi_stacio_core_checksum_method_rdpsession_shared_drive(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_CONSTRUCTOR_RDPSESSION_NEW
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_CONSTRUCTOR_RDPSESSION_NEW
 uint16_t uniffi_stacio_core_checksum_constructor_rdpsession_new(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_CONSTRUCTOR_RDPSESSION_VIA_DESKTOP_FORWARD
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_CONSTRUCTOR_RDPSESSION_VIA_DESKTOP_FORWARD
+uint16_t uniffi_stacio_core_checksum_constructor_rdpsession_via_desktop_forward(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_CONSTRUCTOR_RDPSESSION_VIA_LOCAL_FORWARD
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_CONSTRUCTOR_RDPSESSION_VIA_LOCAL_FORWARD
+uint16_t uniffi_stacio_core_checksum_constructor_rdpsession_via_local_forward(void
 
 );
 #endif
@@ -3086,6 +3269,12 @@ uint16_t uniffi_stacio_core_checksum_method_rdpsessiondelegate_on_clipboard(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSIONDELEGATE_ON_NETWORK_STATUS
 #define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSIONDELEGATE_ON_NETWORK_STATUS
 uint16_t uniffi_stacio_core_checksum_method_rdpsessiondelegate_on_network_status(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSIONDELEGATE_ON_CERTIFICATE_REQUIRED
+#define UNIFFI_FFIDEF_UNIFFI_STACIO_CORE_CHECKSUM_METHOD_RDPSESSIONDELEGATE_ON_CERTIFICATE_REQUIRED
+uint16_t uniffi_stacio_core_checksum_method_rdpsessiondelegate_on_certificate_required(void
 
 );
 #endif

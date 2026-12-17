@@ -5,6 +5,7 @@ public final class TranscriptRecorder {
 
     private var storage = ""
     private var storageByteCount = 0
+    private var pendingUTF8Bytes: [UInt8] = []
     public private(set) var outputPosition = 0
     private let maximumByteCount: Int
 
@@ -31,7 +32,12 @@ public final class TranscriptRecorder {
         guard maximumByteCount > 0, bytes.isEmpty == false else {
             return
         }
-        let text = String(decoding: bytes, as: UTF8.self)
+        // SSH and PTY reads can split a scalar. Count only committed bytes so a
+        // cursor never points into a replacement character from a partial read.
+        let combined = pendingUTF8Bytes.isEmpty ? bytes : pendingUTF8Bytes + bytes
+        let end = TimestampedRecorder.incompleteUTF8SuffixStart(in: combined) ?? combined.count
+        pendingUTF8Bytes = Array(combined[end...])
+        let text = String(decoding: combined[..<end], as: UTF8.self)
         let textByteCount = text.utf8.count
         guard textByteCount > 0 else {
             return
@@ -45,6 +51,7 @@ public final class TranscriptRecorder {
     public func reset() {
         storage.removeAll(keepingCapacity: true)
         storageByteCount = 0
+        pendingUTF8Bytes.removeAll(keepingCapacity: true)
     }
 
     private func retainRecentOutputIfNeeded() {
@@ -253,8 +260,8 @@ public final class TimestampedRecorder {
         return end
     }
 
-    private static func incompleteUTF8SuffixStart(in bytes: [UInt8]) -> Int? {
-        guard bytes.isEmpty == false else { return nil }
+    fileprivate static func incompleteUTF8SuffixStart(in bytes: [UInt8]) -> Int? {
+        guard let last = bytes.last, last >= 0x80 else { return nil }
         let firstCandidate = max(0, bytes.count - 4)
         for start in stride(from: bytes.count - 1, through: firstCandidate, by: -1) {
             let lead = bytes[start]

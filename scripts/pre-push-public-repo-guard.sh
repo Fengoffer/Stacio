@@ -17,12 +17,22 @@ fi
 IS_PUBLIC="$(BOUNDARY_ROOT="$ROOT_DIR" BOUNDARY_URL="$REMOTE_URL" python3 - <<'PY'
 import json
 import os
+from urllib.parse import urlsplit
+
+def repository(url):
+    if url.startswith("git@") and ":" in url:
+        url = "ssh://" + url.replace(":", "/", 1)
+    parsed = urlsplit(url)
+    path = parsed.path.rstrip("/").casefold()
+    if path.endswith(".git"):
+        path = path[:-4]
+    return parsed.hostname, path
 
 root = os.environ["BOUNDARY_ROOT"]
-url = os.environ["BOUNDARY_URL"].rstrip("/")
+url = repository(os.environ["BOUNDARY_URL"])
 with open(os.path.join(root, "config", "public-repo-boundary.json"), "r", encoding="utf-8") as stream:
     config = json.load(stream)
-public = {item.rstrip("/") for item in config.get("publicRepositories", [])}
+public = {repository(item) for item in config.get("publicRepositories", [])}
 print("yes" if url in public else "no")
 PY
 )"
@@ -31,9 +41,10 @@ if [[ "$IS_PUBLIC" != "yes" ]]; then
   exit 0
 fi
 
-echo "推送目标为公开仓库：$REMOTE_URL"
+echo "推送目标为公开仓库"
 echo "正在检查公开仓库边界（config/public-repo-boundary.json）……"
 
+export GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
 FAILED=0
 while read -r local_ref local_sha remote_ref remote_sha; do
   [[ -z "${local_sha:-}" ]] && continue
@@ -41,7 +52,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     continue
   fi
   if ! python3 "$ROOT_DIR/scripts/verify-public-repo-boundary.py" \
-      --ref "$local_sha" --skip-secrets; then
+      --ref "$local_sha" --history; then
     FAILED=1
   fi
 done

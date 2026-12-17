@@ -1,6 +1,7 @@
 import Foundation
 import IOKit
 import IOKit.usb
+import StacioCoreBindings
 
 public enum RDPUSBDeviceCategory: String, CaseIterable, Equatable, Hashable {
     case storage
@@ -31,19 +32,22 @@ public struct RDPUSBDeviceInfo: Equatable, Hashable {
     public let productName: String
     public let category: RDPUSBDeviceCategory
     public let locationID: UInt32?
+    public let serialNumber: String?
 
     public init(
         vendorID: Int,
         productID: Int,
         productName: String,
         category: RDPUSBDeviceCategory,
-        locationID: UInt32? = nil
+        locationID: UInt32? = nil,
+        serialNumber: String? = nil
     ) {
         self.vendorID = vendorID
         self.productID = productID
         self.productName = productName
         self.category = category
         self.locationID = locationID
+        self.serialNumber = serialNumber
     }
 
     public var identifier: String {
@@ -54,6 +58,15 @@ public struct RDPUSBDeviceInfo: Equatable, Hashable {
     public var vendorProductDescription: String {
         String(format: "VID %04X · PID %04X", vendorID, productID)
     }
+
+    var redirectionSelection: RdpUsbSelection? {
+        guard let vendor = UInt16(exactly: vendorID), vendor > 0,
+              let product = UInt16(exactly: productID), product > 0,
+              let serial = serialNumber, !serial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              serial.utf8.count <= 512,
+              serial.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return RdpUsbSelection(vendorId: vendor, productId: product, serial: serial)
+    }
 }
 
 public protocol RDPUSBDeviceEnumerating {
@@ -62,8 +75,7 @@ public protocol RDPUSBDeviceEnumerating {
 
 /// Enumerates USB metadata exposed by IOKit. Reading these registry properties
 /// does not claim or detach a device and therefore does not require a USB
-/// entitlement. The current embedded RDP transport uses the results only to
-/// explain capability; it does not advertise unsupported URBDRC forwarding.
+/// entitlement. The RDP engine claims only devices selected for that connection.
 public final class IOKitRDPUSBDeviceEnumerator: RDPUSBDeviceEnumerating {
     public init() {}
 
@@ -122,13 +134,15 @@ public final class IOKitRDPUSBDeviceEnumerator: RDPUSBDeviceEnumerating {
         let deviceClass = intValue(in: properties, keys: ["bDeviceClass", "kUSBDeviceClass"])
         let locationID = intValue(in: properties, keys: ["locationID", "kUSBDevicePropertyLocationID"])
             .flatMap { UInt32(exactly: $0) }
+        let serialNumber = stringValue(in: properties, keys: ["kUSBSerialNumberString", "USB Serial Number"])
 
         return RDPUSBDeviceInfo(
             vendorID: vendorID,
             productID: productID,
             productName: productName,
             category: category(deviceClass: deviceClass, interfaceClasses: interfaceClasses),
-            locationID: locationID
+            locationID: locationID,
+            serialNumber: serialNumber
         )
     }
 

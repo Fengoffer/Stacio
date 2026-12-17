@@ -294,6 +294,12 @@ final class LocalAgentSettingsViewControllerTests: XCTestCase {
         controller.view.frame = NSRect(x: 0, y: 0, width: 660, height: 580)
         controller.view.layoutSubtreeIfNeeded()
 
+        let sidebar = try XCTUnwrap(findView("Stacio.Settings.localAgent.sidebar", in: controller.view))
+        let status = try XCTUnwrap(findView("Stacio.Settings.localAgent.listStatus", in: sidebar))
+        XCTAssertFalse(status.translatesAutoresizingMaskIntoConstraints)
+        XCTAssertGreaterThan(status.frame.width, sidebar.bounds.width * 0.8)
+        XCTAssertTrue(sidebar.bounds.contains(status.frame))
+
         let detail = try XCTUnwrap(
             findView("Stacio.Settings.localAgent.detailScroll", in: controller.view)
                 as? NSScrollView

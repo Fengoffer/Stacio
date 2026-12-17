@@ -291,6 +291,7 @@ public final class FilesViewController: NSViewController, NSTableViewDataSource,
     private let moreMenu = NSMenu(title: "更多")
     private let fileBrowserPaneView = CompressibleFilesPaneView()
     private var searchBarHeightConstraint: NSLayoutConstraint?
+    private var searchControlHeightConstraints: [NSLayoutConstraint] = []
     private var allRows: [RemoteFileRow] = []
     private var searchRows: [RemoteFileRow] = []
     private var rows: [RemoteFileRow] = []
@@ -597,6 +598,13 @@ public final class FilesViewController: NSViewController, NSTableViewDataSource,
         transferStatusHeightConstraint = transferStatusContainer.heightAnchor.constraint(equalToConstant: 0)
         transferStatusHeightConstraint?.priority = .defaultHigh
         searchBarHeightConstraint = searchBar.heightAnchor.constraint(equalToConstant: 0)
+        // The hidden search row collapses to zero; its controls only require
+        // their normal heights while the row is visible.
+        searchControlHeightConstraints = [
+            searchField.heightAnchor.constraint(equalToConstant: 28),
+            searchDepthField.heightAnchor.constraint(equalToConstant: 24),
+            searchDepthStepper.heightAnchor.constraint(equalToConstant: 24)
+        ]
 
         let remoteFileListMinimumHeight = scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
         remoteFileListMinimumHeight.priority = NSLayoutConstraint.Priority(751)
@@ -617,11 +625,8 @@ public final class FilesViewController: NSViewController, NSTableViewDataSource,
             makeCompressibleWidthConstraint(searchBar.trailingAnchor.constraint(equalTo: fileBrowserPaneView.trailingAnchor, constant: -12)),
             searchBar.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: 2),
             searchBarHeightConstraint ?? searchBar.heightAnchor.constraint(equalToConstant: 0),
-            searchField.heightAnchor.constraint(equalToConstant: 28),
             searchDepthField.widthAnchor.constraint(equalToConstant: 34),
-            searchDepthField.heightAnchor.constraint(equalToConstant: 24),
             searchDepthStepper.widthAnchor.constraint(equalToConstant: 18),
-            searchDepthStepper.heightAnchor.constraint(equalToConstant: 24),
 
             pathLabel.widthAnchor.constraint(equalToConstant: 28),
             pathBreadcrumbScrollView.heightAnchor.constraint(equalToConstant: 28),
@@ -2362,6 +2367,7 @@ public final class FilesViewController: NSViewController, NSTableViewDataSource,
         }
         searchBar.isHidden = false
         searchBarHeightConstraint?.constant = 30
+        NSLayoutConstraint.activate(searchControlHeightConstraints)
         searchButton.contentTintColor = StacioDesignSystem.theme.accentColor
         view.needsLayout = true
     }
@@ -2378,6 +2384,7 @@ public final class FilesViewController: NSViewController, NSTableViewDataSource,
         searchBaseDirectory = normalizedCurrentPath()
         searchField.stringValue = ""
         searchBar.isHidden = true
+        NSLayoutConstraint.deactivate(searchControlHeightConstraints)
         searchBarHeightConstraint?.constant = 0
         searchButton.contentTintColor = nil
         restoreDirectoryColumnTitles()

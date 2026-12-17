@@ -430,15 +430,38 @@ final class AIProviderManagementViewControllerTests: XCTestCase {
         XCTAssertFalse(status?.contains("请检查") ?? true)
     }
 
+    func testStoredKeyMaskIsNeverPartOfTheFieldEditorOrSavedCredential() throws {
+        let fixture = makeFixture(defaultProviderID: providerAID, keys: [providerAID: "stored-key"])
+        let controller = fixture.controller
+        controller.loadView()
+        let window = NSWindow(contentViewController: controller)
+        window.setContentSize(NSSize(width: 840, height: 680))
+        defer { window.orderOut(nil) }
+        let field = try XCTUnwrap(textField("Stacio.Settings.aiProviders.apiKey", in: controller.view))
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        // The editor must be empty before AppKit calculates the insertion range.
+        guard editor.string.isEmpty else {
+            return XCTFail("The saved credential mask entered the editable value")
+        }
+        editor.insertText("replacement", replacementRange: editor.selectedRange())
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        XCTAssertEqual(fixture.coordinator.keys[providerAID], "replacement")
+        XCTAssertEqual(fixture.coordinator.saveCalls.count, 1)
+        XCTAssertEqual(field.stringValue, "")
+        XCTAssertFalse(field.placeholderString?.isEmpty ?? true)
+    }
+
     func testMaskedOrEmptyAPIKeyDoesNotOverwriteStoredCredential() {
         let fixture = makeFixture(defaultProviderID: providerAID, keys: [providerAID: "old-secret"])
         let controller = fixture.controller
         controller.loadView()
         controller.selectProvider(id: providerAID)
 
-        XCTAssertEqual(textField("Stacio.Settings.aiProviders.apiKey", in: controller.view)?.stringValue, AIProviderManagementViewController.maskedAPIKeyPlaceholder)
+        XCTAssertEqual(textField("Stacio.Settings.aiProviders.apiKey", in: controller.view)?.placeholderString, AIProviderManagementViewController.maskedAPIKeyPlaceholder)
 
         controller.commitAPIKeyForTesting("")
+        controller.commitAPIKeyForTesting("********")
         controller.commitAPIKeyForTesting(AIProviderManagementViewController.maskedAPIKeyPlaceholder)
 
         XCTAssertTrue(fixture.coordinator.saveCalls.isEmpty)
@@ -500,7 +523,7 @@ final class AIProviderManagementViewControllerTests: XCTestCase {
             .replace("newly-typed-secret")
         )
         XCTAssertEqual(
-            apiKeyField.stringValue,
+            apiKeyField.placeholderString,
             AIProviderManagementViewController.maskedAPIKeyPlaceholder
         )
         XCTAssertTrue(revealButton.isEnabled)
@@ -539,7 +562,7 @@ final class AIProviderManagementViewControllerTests: XCTestCase {
 
         XCTAssertFalse(controller.isAPIKeyRevealedForTesting)
         XCTAssertEqual(
-            secureField.stringValue,
+            secureField.placeholderString,
             AIProviderManagementViewController.maskedAPIKeyPlaceholder
         )
         XCTAssertTrue(revealButton.isEnabled)
@@ -563,7 +586,7 @@ final class AIProviderManagementViewControllerTests: XCTestCase {
         XCTAssertTrue(revealedField.isHidden)
         XCTAssertEqual(revealedField.stringValue, "")
         XCTAssertEqual(
-            secureField.stringValue,
+            secureField.placeholderString,
             AIProviderManagementViewController.maskedAPIKeyPlaceholder
         )
         XCTAssertEqual(revealButton.toolTip, "显示 API Key")
@@ -601,7 +624,7 @@ final class AIProviderManagementViewControllerTests: XCTestCase {
 
         XCTAssertEqual(fixture.store.provider(id: providerAID), originalProvider)
         XCTAssertEqual(fixture.coordinator.keys[providerAID], "old-secret")
-        XCTAssertEqual(textField("Stacio.Settings.aiProviders.apiKey", in: controller.view)?.stringValue, AIProviderManagementViewController.maskedAPIKeyPlaceholder)
+        XCTAssertEqual(textField("Stacio.Settings.aiProviders.apiKey", in: controller.view)?.placeholderString, AIProviderManagementViewController.maskedAPIKeyPlaceholder)
         XCTAssertTrue(textField("Stacio.Settings.aiProviders.catalogStatus", in: controller.view)?.stringValue.contains("已同步") ?? false)
         XCTAssertTrue(textField("Stacio.Settings.aiProviders.status", in: controller.view)?.stringValue.contains("settings save failed") ?? false)
     }
@@ -849,7 +872,7 @@ final class AIProviderManagementViewControllerTests: XCTestCase {
 
         XCTAssertEqual(controller.selectedProviderID, providerAID)
         XCTAssertEqual(textField("Stacio.Settings.aiProviders.baseURL", in: controller.view)?.stringValue, "https://external-update.example/v1")
-        XCTAssertEqual(textField("Stacio.Settings.aiProviders.apiKey", in: controller.view)?.stringValue, AIProviderManagementViewController.maskedAPIKeyPlaceholder)
+        XCTAssertEqual(textField("Stacio.Settings.aiProviders.apiKey", in: controller.view)?.placeholderString, AIProviderManagementViewController.maskedAPIKeyPlaceholder)
     }
 
     func testReloadFromStoreClearsMutationFailure() throws {
@@ -1345,6 +1368,89 @@ final class AIProviderManagementViewControllerTests: XCTestCase {
         XCTAssertEqual(fixture.coordinator.saveCalls.count, 1)
     }
 
+    func testCatalogAuthenticationFailureKeepsSavedKeyAndDistinguishesUnsyncedFromRemoved() throws {
+        let fixture = makeFixture(defaultProviderID: providerAID, keys: [providerAID: "test-credential"])
+        let controller = fixture.controller
+        controller.loadView()
+        controller.selectProvider(id: providerAID)
+        let original = try XCTUnwrap(fixture.store.provider(id: providerAID))
+        let status = try XCTUnwrap(textField("Stacio.Settings.aiProviders.status", in: controller.view))
+        let catalog = try XCTUnwrap(textField("Stacio.Settings.aiProviders.catalogStatus", in: controller.view))
+
+        for error in [
+            AIAssistantProviderError.httpStatus(401),
+            .apiError(statusCode: 401, message: "拒绝 test-credential (request id: demo-request)")
+        ] {
+            fixture.catalog.result = .failure(error)
+            controller.refreshModelsForTesting()
+            fixture.background.runNext()
+            XCTAssertEqual(fixture.catalog.calls.last?.apiKey, "test-credential")
+            XCTAssertEqual(fixture.coordinator.keys[providerAID], "test-credential")
+            XCTAssertEqual(fixture.store.provider(id: providerAID)?.lastVerifiedAt, original.lastVerifiedAt)
+            XCTAssertEqual(status.stringValue, "上次连接通过")
+            XCTAssertTrue(catalog.stringValue.contains("HTTP 401"))
+            XCTAssertTrue(catalog.stringValue.contains("已保存的 API Key"))
+            XCTAssertFalse(catalog.stringValue.contains("test-credential"))
+            XCTAssertFalse(catalog.stringValue.contains("网络"))
+            XCTAssertEqual(controller.modelStatusTextForTesting(modelID: "a-old"), "目录待同步")
+        }
+        XCTAssertTrue(catalog.stringValue.contains("demo-request"))
+        controller.selectProvider(id: providerBID)
+        XCTAssertEqual(status.stringValue, "已验证")
+        controller.selectProvider(id: providerAID)
+        XCTAssertEqual(status.stringValue, "上次连接通过")
+
+        controller.reloadFromStoreAsync(selecting: providerAID)
+        XCTAssertEqual(status.stringValue, "上次连接通过")
+        XCTAssertEqual(controller.providerSummariesForTesting.first?.statusText, status.stringValue)
+        XCTAssertEqual(controller.modelStatusTextForTesting(modelID: "a-default"), "目录待同步")
+
+        fixture.catalog.result = .success(["a-default"])
+        controller.refreshModelsForTesting()
+        fixture.background.runNext()
+        XCTAssertEqual(status.stringValue, "已验证")
+        XCTAssertEqual(controller.modelStatusTextForTesting(modelID: "a-default"), "目录可用")
+        XCTAssertEqual(controller.modelStatusTextForTesting(modelID: "a-old"), "目录中已移除")
+    }
+
+    func testCatalog401SupersedesEarlierConnectionSuccessAndEditingClearsObsoleteDiagnostics() throws {
+        let fixture = makeFixture(defaultProviderID: providerAID, keys: [providerAID: "test-credential"])
+        let controller = fixture.controller
+        controller.loadView()
+        let status = try XCTUnwrap(textField("Stacio.Settings.aiProviders.status", in: controller.view))
+        let catalog = try XCTUnwrap(textField("Stacio.Settings.aiProviders.catalogStatus", in: controller.view))
+        let key = try XCTUnwrap(textField("Stacio.Settings.aiProviders.apiKey", in: controller.view))
+        fixture.connection.result = .success(.init(message: "先前连接成功"))
+        controller.testConnectionForTesting()
+        fixture.background.runNext()
+        XCTAssertTrue(status.stringValue.contains("先前连接成功"))
+        fixture.catalog.result = .failure(AIAssistantProviderError.httpStatus(401))
+        controller.refreshModelsForTesting()
+        fixture.background.runNext()
+        XCTAssertEqual(status.stringValue, "上次连接通过")
+        XCTAssertEqual(status.toolTip, status.stringValue)
+        XCTAssertEqual(controller.providerSummariesForTesting.first?.statusText, status.stringValue)
+        XCTAssertTrue(catalog.stringValue.contains("HTTP 401"))
+
+        fixture.connection.result = .success(.init(message: "最新连接通过"))
+        controller.testConnectionForTesting()
+        fixture.background.runNext()
+        XCTAssertTrue(status.stringValue.contains("最新连接通过"))
+        XCTAssertTrue(catalog.stringValue.contains("HTTP 401"))
+
+        fixture.connection.result = .failure(AIAssistantProviderError.httpStatus(401))
+        controller.testConnectionForTesting()
+        fixture.background.runNext()
+        XCTAssertTrue(status.stringValue.contains("HTTP 401"))
+        key.stringValue = "new-test-credential"
+        controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: key))
+        XCTAssertFalse(status.stringValue.contains("401"))
+        XCTAssertFalse(status.toolTip?.contains("401") ?? false)
+        XCTAssertFalse(catalog.stringValue.contains("401"))
+        XCTAssertEqual(key.stringValue, "new-test-credential")
+        XCTAssertEqual(fixture.coordinator.keys[providerAID], "test-credential")
+    }
+
     func testEmptyCatalogSuccessIsRejectedAndMarksExistingCatalogStale() {
         let fixture = makeFixture(defaultProviderID: providerAID, keys: [providerAID: "a-secret"])
         let controller = fixture.controller
@@ -1747,6 +1853,56 @@ final class AIProviderManagementViewControllerTests: XCTestCase {
         XCTAssertTrue(refresh.isEnabled)
         XCTAssertTrue(testConnection.isEnabled)
         XCTAssertEqual(fixture.connection.calls.count, 1)
+    }
+
+    func testLongProviderDiagnosticsReflowWithoutCoveringControlsOrGrowingThePane() throws {
+        let fixture = makeFixture(defaultProviderID: providerAID, keys: [providerAID: "test-credential"])
+        let controller = fixture.controller
+        controller.loadView()
+        let pane = controller.view
+        controller.selectProvider(id: providerAID)
+        let status = try XCTUnwrap(textField("Stacio.Settings.aiProviders.status", in: pane))
+        let catalog = try XCTUnwrap(textField("Stacio.Settings.aiProviders.catalogStatus", in: pane))
+        let search = try XCTUnwrap(view("Stacio.Settings.aiProviders.modelSearch", in: pane))
+        let refresh = try XCTUnwrap(view("Stacio.Settings.aiProviders.refreshModels", in: pane))
+        let scroll = try XCTUnwrap(view("Stacio.Settings.aiProviders.detailScroll", in: pane))
+        let row = try XCTUnwrap(view("Stacio.Settings.aiProviders.modelSection", in: pane) as? NSStackView)
+        let title = try XCTUnwrap(row.arrangedSubviews.first as? NSTextField)
+        let requestID = String(repeating: "7", count: 4096)
+        let error = AIAssistantProviderError.apiError(
+            statusCode: 401, message: "test-credential (request id: \(requestID))"
+        )
+        fixture.catalog.result = .failure(error)
+        controller.refreshModelsForTesting()
+        fixture.background.runNext()
+        fixture.connection.result = .failure(error)
+        controller.testConnectionForTesting()
+        fixture.background.runNext()
+
+        for width in [700, 960, 700] as [CGFloat] {
+            pane.frame.size = NSSize(width: width, height: 520)
+            pane.layoutSubtreeIfNeeded()
+            XCTAssertEqual(pane.frame.width, width, accuracy: 1)
+            for label in [status, catalog] {
+                XCTAssertTrue(label.stringValue.contains(requestID))
+                XCTAssertFalse(label.stringValue.contains("test-credential"))
+                XCTAssertGreaterThan(label.frame.height, 30)
+                XCTAssertLessThanOrEqual(label.convert(label.bounds, to: pane).maxX, width)
+            }
+            XCTAssertFalse(status.convert(status.bounds, to: pane).intersects(refresh.convert(refresh.bounds, to: pane)))
+            XCTAssertFalse(status.convert(status.bounds, to: pane).intersects(scroll.convert(scroll.bounds, to: pane)))
+            XCTAssertFalse(catalog.convert(catalog.bounds, to: pane).intersects(search.convert(search.bounds, to: pane)))
+            let titleTop = title.convert(title.bounds, to: row).maxY
+            let messageTop = catalog.convert(catalog.bounds, to: row).maxY
+            XCTAssertEqual(titleTop, messageTop, accuracy: 4)
+            XCTAssertEqual(status.toolTip, status.stringValue)
+        }
+
+        controller.selectProvider(id: providerBID)
+        pane.layoutSubtreeIfNeeded()
+        XCTAssertLessThan(catalog.frame.height, 30)
+        XCTAssertLessThan(status.frame.height, 30)
+        XCTAssertFalse(status.toolTip?.contains(requestID) ?? false)
     }
 
     func testLongModelIDUsesTailTruncationAndTooltipWithoutBreakingSevenHundredPointLayout() {
@@ -2157,7 +2313,7 @@ final class AIProviderManagementViewControllerTests: XCTestCase {
         persistence.runNext()
 
         XCTAssertEqual(
-            textField("Stacio.Settings.aiProviders.apiKey", in: controller.view)?.stringValue,
+            textField("Stacio.Settings.aiProviders.apiKey", in: controller.view)?.placeholderString,
             AIProviderManagementViewController.maskedAPIKeyPlaceholder
         )
     }
@@ -2189,7 +2345,7 @@ final class AIProviderManagementViewControllerTests: XCTestCase {
         main.runNext()
 
         XCTAssertEqual(
-            textField("Stacio.Settings.aiProviders.apiKey", in: controller.view)?.stringValue,
+            textField("Stacio.Settings.aiProviders.apiKey", in: controller.view)?.placeholderString,
             AIProviderManagementViewController.maskedAPIKeyPlaceholder
         )
         XCTAssertEqual(
@@ -2256,6 +2412,77 @@ final class AIProviderManagementViewControllerTests: XCTestCase {
 
         XCTAssertFalse(controller.isAPIKeyRevealedForTesting)
         XCTAssertEqual(controller.selectedProviderID, providerBID)
+    }
+
+    func testCredentialLoadCompletesWhenUserTypesAndClearsReplacementBeforeItArrives() throws {
+        let persistence = ManualProviderExecutor()
+        let fixture = makeFixture(
+            defaultProviderID: providerAID,
+            keys: [providerAID: "previous"],
+            persistenceExecutor: persistence.execute
+        )
+        let controller = fixture.controller
+        controller.loadView()
+        persistence.runNext()
+        let field = try XCTUnwrap(textField("Stacio.Settings.aiProviders.apiKey", in: controller.view))
+        let refresh = try XCTUnwrap(view("Stacio.Settings.aiProviders.refreshModels", in: controller.view) as? NSButton)
+        for value in ["partial", ""] {
+            field.stringValue = value
+            controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        }
+        persistence.runNext()
+        XCTAssertEqual(field.placeholderString, AIProviderManagementViewController.maskedAPIKeyPlaceholder)
+        XCTAssertTrue(refresh.isEnabled)
+        XCTAssertTrue(fixture.coordinator.saveCalls.isEmpty)
+    }
+
+    func testNewerKeyEditSurvivesPreviousSaveAndCancelsItsDeferredRequest() throws {
+        let persistence = ManualProviderExecutor()
+        let fixture = makeFixture(defaultProviderID: providerAID, persistenceExecutor: persistence.execute)
+        let controller = fixture.controller
+        controller.loadView()
+        persistence.runNext()
+        persistence.runNext()
+        let field = try XCTUnwrap(textField("Stacio.Settings.aiProviders.apiKey", in: controller.view))
+        field.stringValue = "first"
+        controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        controller.refreshModelsForTesting()
+        field.stringValue = "replacement"
+        controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        persistence.runNext()
+        XCTAssertEqual(field.stringValue, "replacement")
+        XCTAssertEqual(persistence.pendingCount, 0)
+        XCTAssertEqual(fixture.background.pendingCount, 0)
+
+        controller.refreshModelsForTesting()
+        persistence.runNext()
+        persistence.runNext()
+        fixture.background.runNext()
+        XCTAssertEqual(fixture.catalog.calls.map(\.apiKey), ["replacement"])
+        XCTAssertEqual(fixture.coordinator.keys[providerAID], "replacement")
+    }
+
+    func testSavingAnotherProviderDoesNotClearOrTransferKeyBeingEdited() throws {
+        let persistence = ManualProviderExecutor()
+        let fixture = makeFixture(defaultProviderID: providerAID, persistenceExecutor: persistence.execute)
+        let controller = fixture.controller
+        controller.loadView()
+        persistence.runNext()
+        persistence.runNext()
+        controller.selectProvider(id: providerBID)
+        persistence.runNext()
+        controller.selectProvider(id: providerAID)
+        controller.commitDisplayNameForTesting("Renamed")
+        controller.selectProvider(id: providerBID)
+        let field = try XCTUnwrap(textField("Stacio.Settings.aiProviders.apiKey", in: controller.view))
+        field.stringValue = "provider-b-pending"
+        controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        persistence.runNext()
+        XCTAssertEqual(field.stringValue, "provider-b-pending")
+        controller.selectProvider(id: providerAID)
+        XCTAssertEqual(field.stringValue, "")
+        XCTAssertNil(fixture.coordinator.keys[providerAID])
+        XCTAssertEqual(persistence.pendingCount, 0)
     }
 
     func testPendingAPIKeyRefreshWaitsForPersistenceBeforeStartingNetwork() throws {

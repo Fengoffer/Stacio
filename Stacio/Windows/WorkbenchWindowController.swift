@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import StacioCoreBindings
 
 private struct WorkbenchUncheckedSendable<Value>: @unchecked Sendable {
@@ -49,6 +50,83 @@ public final class SidebarToggleTitlebarButton: NSButton {
 
     public func simulateTitlebarSidebarPointerExitedForTesting() {
         onPointerExited?()
+    }
+}
+
+/// Preserves the system's double-click behavior in the empty titlebar area of
+/// the unified workbench window. Controls and toolbar items keep their events.
+@MainActor
+private final class WorkbenchWindow: NSWindow {
+    override func sendEvent(_ event: NSEvent) {
+        guard event.type == .leftMouseDown,
+              event.clickCount == 2,
+              let action = titlebarDoubleClickAction,
+              isEmptyTitlebarArea(at: event.locationInWindow)
+        else {
+            super.sendEvent(event)
+            return
+        }
+
+        switch action {
+        case .zoom:
+            performZoom(nil)
+        case .minimize:
+            miniaturize(nil)
+        }
+    }
+
+    private enum DoubleClickAction {
+        case zoom
+        case minimize
+    }
+
+    private var titlebarDoubleClickAction: DoubleClickAction? {
+        switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick")?.lowercased() {
+        case nil, "maximize":
+            return .zoom
+        case "minimize":
+            return .minimize
+        default:
+            return nil
+        }
+    }
+
+    private func isEmptyTitlebarArea(at point: NSPoint) -> Bool {
+        guard styleMask.contains(.titled),
+              styleMask.contains(.resizable),
+              styleMask.contains(.fullSizeContentView),
+              styleMask.contains(.fullScreen) == false,
+              isMiniaturized == false,
+              contentLayoutRect.contains(point) == false
+        else {
+            return false
+        }
+
+        for buttonType in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            guard let button = standardWindowButton(buttonType) else { continue }
+            let buttonFrame = button.convert(button.bounds, to: nil)
+            if buttonFrame.contains(point) { return false }
+        }
+
+        for item in toolbar?.items ?? [] {
+            guard let view = item.view, view.window === self else { continue }
+            if view.convert(view.bounds, to: nil).contains(point) { return false }
+        }
+
+        for accessory in titlebarAccessoryViewControllers {
+            let view = accessory.view
+            guard view.window === self else { continue }
+            if view.convert(view.bounds, to: nil).contains(point) { return false }
+        }
+
+        if let contentView,
+           let hitView = contentView.hitTest(contentView.convert(point, from: nil)),
+           hitView is NSControl
+        {
+            return false
+        }
+
+        return true
     }
 }
 
@@ -995,7 +1073,7 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
     }
 
     public override func loadWindow() {
-        let window = NSWindow(
+        let window = WorkbenchWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
@@ -2538,6 +2616,9 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
                 } catch is CancellationError {
                 }
             },
+            onOpenRDPOptions: { [weak self] session in
+                _ = try self?.openSavedSession(session, transientPassword: nil, showRDPOptions: true)
+            },
             onConnectSession: { [weak self] session, transientPassword in
                 do {
                     _ = try self?.openSavedSession(session, transientPassword: transientPassword)
@@ -2557,6 +2638,10 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
             licenseAccess: licenseAccess
         )
         _ = sidebarController.view
+        sidebarController.onSessionCatalogReload = { [weak self] in
+            guard let self, let path = try? self.databasePathProvider() else { return }
+            TunnelRuntimeCoordinator.shared.desktopCatalogChanged(databasePath: path)
+        }
         let readableSidebarWidth = sidebarController.view.widthAnchor.constraint(
             greaterThanOrEqualToConstant: minimumReadableSidebarWidth
         )
@@ -2615,6 +2700,9 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
                 workspaceViewController?.currentSessionProtocol ?? .noSession
             },
             tunnelLiveSessionContextProvider: tunnelLiveSessionContextProvider,
+            tunnelOriginSessionIDProvider: { [weak workspaceViewController] in
+                workspaceViewController?.currentSavedSessionID
+            },
             remoteFilePathTerminalSender: { [weak workspaceViewController] path in
                 _ = workspaceViewController?.sendTextToCurrentTerminal(path)
             },
@@ -2676,18 +2764,20 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
                     self?.presentTerminalMacroError(error)
                 }
             },
+            databasePathProvider: databasePathProvider,
             settingsStore: settingsStore,
             licenseAccess: licenseAccess,
             transferCompletionNotificationPresenter: Self.defaultTransferCompletionNotificationPresenter(),
             transferQueueCoordinatorFactory: transferQueueCoordinatorFactory,
             remoteEditorPresentation: presentation
         )
-        inspectorController.aiAssistantFactory = { [weak workspaceViewController] () -> AgentPanelViewController? in
+        inspectorController.aiAssistantFactory = { [weak self, weak workspaceViewController] () -> AgentPanelViewController? in
  guard let workspaceViewController else { return nil }
  let panel = AgentPanelViewController.make(
  terminalLister: workspaceViewController,
  executorResolver: workspaceViewController
  )
+ panel.savedSessionConnection = self?.makeAgentSavedSessionConnection()
  // The header buttons were wired to callbacks nobody assigned, so the gear and
  // the full-screen glyph did nothing. Point them at real actions.
  panel.onRequestSettings = {
@@ -3379,7 +3469,7 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
             )
             item.target = self
             item.representedObject = source.type.rawValue
-            item.image = SessionImportSourceIconCatalog.image(for: source)
+            SessionImportSourceIconCatalog.configure(item, for: source)
             SessionImportSourceAvailability.configure(item, for: source)
             menu.addItem(item)
         }
@@ -3939,6 +4029,21 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
             inspectorViewController?.showFilesInitialLoadError(error)
         }
         finishInspectorPanelRevealIfNeeded(didRevealInspector, preserving: windowFrame)
+    }
+
+    var canShowDirectoryMounts: Bool {
+        guard let context = workspaceViewController.currentRemoteTerminalLiveSessionContext else { return false }
+        return context.proxyJump == nil && (context.secret != .agent || ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"] != nil)
+    }
+
+    func showDirectoryMounts() {
+        guard let parent = window, parent.attachedSheet == nil, canShowDirectoryMounts,
+              let context = workspaceViewController.currentRemoteTerminalLiveSessionContext else { return }
+        let targetID = CoreBridge.fingerprintHostKey(Array(
+            "\(context.config.username)@\(context.config.host):\(context.config.port):\(context.expectedFingerprintSHA256)".utf8
+        ))
+        let sessionID = workspaceViewController.currentSavedSessionID.map { "\($0).\(targetID)" } ?? targetID
+        MountViewController.present(on: parent, context: context, sessionIdentifier: sessionID)
     }
 
     @objc
@@ -4992,17 +5097,31 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
         return try openSavedSession(session, transientPassword: nil)
     }
 
+    // Retain only a digest: account, routing and device settings remain local.
+    private func agentConnectionFingerprint(_ session: SessionRecord) throws -> String {
+        let config = try CoreBridge.getSessionConfigJSON(databasePath: databasePathProvider(), id: session.id)
+        let fields: [String?] = [session.protocol, session.host, String(session.port), session.username,
+                                 session.privateKeyPath, session.credentialId, config]
+        return Data(SHA256.hash(data: try JSONEncoder().encode(fields))).base64EncodedString()
+    }
+
     @discardableResult
     private func openSavedSession(
         _ session: SessionRecord,
-        transientPassword: String?
+        transientPassword: String?,
+        showRDPOptions: Bool = false
     ) throws -> LiveShellStatus {
-        let status = try connectSavedSession(session, transientPassword: transientPassword)
+        // Keep the identity used to start this connection. Only a credential
+        // actually persisted by this login can replace its initial fingerprint.
+        var fingerprint = try? agentConnectionFingerprint(session)
+        let status = try connectSavedSession(session, transientPassword: transientPassword, showRDPOptions: showRDPOptions) { updated in
+            fingerprint = try? self.agentConnectionFingerprint(updated)
+        }
         workspaceViewController.setAIHistoryScopeID(
             "session:\(session.id)",
             runtimeID: status.runtimeId
         )
-        workspaceViewController.setSavedSessionID(session.id, runtimeID: status.runtimeId)
+        workspaceViewController.setSavedSessionID(session.id, runtimeID: status.runtimeId, connectionFingerprint: fingerprint)
         return status
     }
 
@@ -5014,20 +5133,27 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
     @discardableResult
     private func connectSavedSession(
         _ session: SessionRecord,
-        transientPassword: String?
+        transientPassword: String?,
+        showRDPOptions: Bool,
+        didPersistAuthentication: (SessionRecord) -> Void
     ) throws -> LiveShellStatus {
         let normalizedProtocol = session.protocol.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if normalizedProtocol == "ssh" {
             do {
-                return try openSavedSSHSession(session, transientPassword: transientPassword)
+                return try openSavedSSHSession(session, transientPassword: transientPassword, didPersistAuthentication: didPersistAuthentication)
             } catch {
                 guard isMissingSavedCredentialError(error),
                       let repairedSession = try repairMissingSavedSessionCredentialIfPossible(for: session)
                 else {
                     throw error
                 }
-                return try openSavedSSHSession(repairedSession, transientPassword: nil)
+                didPersistAuthentication(repairedSession)
+                return try openSavedSSHSession(repairedSession, transientPassword: nil, didPersistAuthentication: didPersistAuthentication)
             }
+        }
+        if normalizedProtocol == "rdp" {
+            // RDP owns its single credential prompt, including the missing-user case.
+            return try openRDPDesktop(session, password: transientPassword, showOptions: showRDPOptions)
         }
         if normalizedProtocol == "telnet" {
             try confirmPlaintextProtocolSession(protocolName: "Telnet")
@@ -5035,24 +5161,24 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
         let prepared = try prepareSavedSessionAuthentication(session, transientPassword: transientPassword)
         var preparedSession = prepared.session
         guard let password = prepared.password else {
-            return try openSavedSession(preparedSession, allowMissingCredentialRepair: true)
+            return try openSavedSession(preparedSession, allowMissingCredentialRepair: true, didPersistAuthentication: didPersistAuthentication)
         }
         if normalizedProtocol == "scp", optionalTrimmed(preparedSession.privateKeyPath) != nil {
             let ref = TransientSSHCredentialStore.shared.store(password: password)
             do {
                 return try openSavedSession(
                     sessionReplacingCredentialID(preparedSession, credentialID: ref),
-                    allowMissingCredentialRepair: true
+                    allowMissingCredentialRepair: true, didPersistAuthentication: didPersistAuthentication
                 )
             } catch {
                 TransientSSHCredentialStore.shared.discardPassword(for: ref)
                 throw error
             }
         }
-        if ["scp", "ftp", "telnet", "vnc", "rdp"].contains(normalizedProtocol) {
-            preparedSession = try prepareSavedPasswordSessionForConnection(preparedSession, password: password)
+        if ["scp", "ftp", "telnet", "vnc"].contains(normalizedProtocol) {
+            preparedSession = try prepareSavedPasswordSessionForConnection(preparedSession, password: password, didPersistAuthentication: didPersistAuthentication)
             do {
-                return try openSavedSession(preparedSession, allowMissingCredentialRepair: true)
+                return try openSavedSession(preparedSession, allowMissingCredentialRepair: true, didPersistAuthentication: didPersistAuthentication)
             } catch {
                 if let credentialID = preparedSession.credentialId,
                    credentialID != session.credentialId {
@@ -5061,7 +5187,7 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
                 throw error
             }
         }
-        return try openSavedSession(preparedSession, allowMissingCredentialRepair: true)
+        return try openSavedSession(preparedSession, allowMissingCredentialRepair: true, didPersistAuthentication: didPersistAuthentication)
     }
 
     private func prepareSavedSessionAuthentication(
@@ -5069,7 +5195,7 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
         transientPassword: String?
     ) throws -> PreparedSavedSessionAuthentication {
         let normalizedProtocol = session.protocol.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard ["scp", "ftp", "telnet", "vnc", "rdp"].contains(normalizedProtocol) else {
+        guard ["scp", "ftp", "telnet", "vnc"].contains(normalizedProtocol) else {
             return PreparedSavedSessionAuthentication(session: session, password: optionalTrimmed(transientPassword))
         }
         let hasUsername = optionalTrimmed(session.username) != nil
@@ -5094,7 +5220,8 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
     @discardableResult
     private func openSavedSSHSession(
         _ originalSession: SessionRecord,
-        transientPassword: String?
+        transientPassword: String?,
+        didPersistAuthentication: (SessionRecord) -> Void
     ) throws -> LiveShellStatus {
         var session = originalSession
         var suppliedPassword = optionalTrimmed(transientPassword)
@@ -5135,8 +5262,9 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
                     databasePath: databasePath,
                     id: session.id,
                     update: SessionUpdate(name: nil, protocol: nil, folderId: nil, host: nil, port: nil,
-                                          username: nil, privateKeyPath: nil, credentialId: credential.id, tags: nil, configJson: nil)
+                                          username: config.username, privateKeyPath: nil, credentialId: credential.id, tags: nil, configJson: nil)
                 )
+                didPersistAuthentication(session)
                 config = try savedSessionSSHConfig(for: session)
             } else {
                 let ref = TransientSSHCredentialStore.shared.store(password: password)
@@ -5172,7 +5300,8 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
     @discardableResult
     private func openSavedSession(
         _ session: SessionRecord,
-        allowMissingCredentialRepair: Bool
+        allowMissingCredentialRepair: Bool,
+        didPersistAuthentication: (SessionRecord) -> Void
     ) throws -> LiveShellStatus {
         do {
             return try openSavedSessionWithoutCredentialRepair(session)
@@ -5183,7 +5312,8 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
             else {
                 throw error
             }
-            return try openSavedSession(repairedSession, allowMissingCredentialRepair: false)
+            didPersistAuthentication(repairedSession)
+            return try openSavedSession(repairedSession, allowMissingCredentialRepair: false, didPersistAuthentication: didPersistAuthentication)
         }
     }
 
@@ -5328,7 +5458,7 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
                     port: port,
                     environment: environment
                 )
-                let redactedArguments = redactedGraphicsLaunchArguments(runtimeArguments)
+                let redactedArguments = request.parsedArguments.redacted
                 let pane = workspaceViewController.openConnectingGraphicsSession(
                     title: title,
                     protocolName: protocolName,
@@ -5363,7 +5493,8 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
                 configureGraphicsRuntimeStart(
                     pane: pane,
                     request: request,
-                    redactedArguments: redactedArguments
+                    redactedArguments: redactedArguments,
+                    sessionID: session.id
                 )
                 markSavedSessionOpened(session)
                 return LiveShellStatus(
@@ -5391,53 +5522,6 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
                 diagnostic: diagnosticStatus
             )
         }
-        if normalizedProtocol == "rdp" {
-            let protocolName = normalizedProtocol.uppercased()
-            // Embedded IronRDP client runs in-process; no external adapter
-            // binary is required, so we do not gate on adapterPathProvider.
-            let adapterPath = graphicsAdapterPathProvider(normalizedProtocol) ?? ""
-            let title = session.name.isEmpty ? session.host : session.name
-            let port = try networkPort(for: session)
-            let pane = workspaceViewController.openConnectingGraphicsSession(
-                title: title,
-                protocolName: protocolName,
-                host: session.host,
-                port: port
-            )
-            let sessionHost = session.host
-            let prefill = savedRDPSessionFormPrefill(for: session)
-            DispatchQueue.main.async { [weak pane, weak self] in
-                guard let self, let pane, let window = self.window else { return }
-                self.rdpSessionFormPresenter(window, prefill) { [weak pane, weak self] result in
-                    guard let self, let pane else { return }
-                    guard let result else {
-                        self.workspaceViewController.cancelConnectingGraphicsSession(pane)
-                        return
-                    }
-                    let launchArgs = ["--host", sessionHost, "--port", String(port)] + result.makeAdapterArguments()
-                    let request = GraphicsRuntimeStartRequest(
-                        protocolName: protocolName,
-                        adapterPath: adapterPath,
-                        arguments: launchArgs,
-                        host: sessionHost,
-                        port: port,
-                        environment: [:]
-                    )
-                    let redactedArgs = self.redactedGraphicsLaunchArguments(launchArgs)
-                    self.configureGraphicsRuntimeStart(
-                        pane: pane,
-                        request: request,
-                        redactedArguments: redactedArgs
-                    )
-                    self.markSavedSessionOpened(session)
-                }
-            }
-            return LiveShellStatus(
-                runtimeId: pane.runtimeID,
-                status: "connecting",
-                diagnostic: L10n.TerminalLifecycle.connecting
-            )
-        }
         guard normalizedProtocol == "ssh" else {
             throw WorkbenchSessionOpenError.protocolRuntimeUnavailable(session.protocol)
         }
@@ -5461,6 +5545,65 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
         workspaceViewController.setManualSessionIcon(manualIconID, runtimeID: status.runtimeId)
         markSavedSessionOpened(session)
         return status
+    }
+
+    func makeAgentSavedSessionConnection() -> AgentSavedSessionConnection {
+        let supported: Set<String> = ["ssh", "telnet", "serial", "console", "shell"]
+        return .init(destinations: { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try CoreBridge.listAllSessionRecords(databasePath: databasePathProvider()).compactMap { record in
+                let kind = record.protocol.lowercased()
+                guard supported.contains(kind) else { return nil }
+                return AgentSavedDestination(id: record.id, name: record.name, host: record.host,
+                                             port: record.port, kind: kind, tags: record.tags, username: record.username)
+            }
+        }, open: { [weak self] destination in
+            guard let self else { throw CancellationError() }
+            try Task.checkCancellation()
+            let workspace = workspaceViewController
+            // Re-read immediately before opening: a saved profile may have been
+            // changed or deleted after it was matched.
+            guard let record = try CoreBridge.listAllSessionRecords(databasePath: databasePathProvider()).first(where: {
+                $0.id == destination.id && $0.name == destination.name && $0.username == destination.username &&
+                    $0.host == destination.host && $0.port == destination.port && $0.protocol.lowercased() == destination.kind
+            }) else { throw AgentRunError.transport("会话资料已变更，请重新指定目标。") }
+
+            let fingerprint = try agentConnectionFingerprint(record)
+            let runtimeID: String
+            if let live = workspace.listAgentTerminalSessions().first(where: {
+                $0.savedSessionID == record.id && workspace.hasConnectionFingerprint(fingerprint, runtimeID: $0.runtimeID) &&
+                    workspace.agentTerminalTarget(runtimeID: $0.runtimeID)?.isAgentRuntimeConnected == true
+            }) {
+                runtimeID = live.runtimeID
+                _ = workspace.activateTerminal(runtimeID: runtimeID)
+            } else {
+                // The same native login, host-key and credential UI as a
+                // double-click in the sidebar. No credentials enter chat.
+                runtimeID = try openSavedSession(record).runtimeId
+            }
+            guard let pane = workspace.agentTerminalTarget(runtimeID: runtimeID) else {
+                throw AgentRunError.transport("无法定位已打开的终端。")
+            }
+            var deadline = ContinuousClock.now + .seconds(120)
+            while true {
+                try Task.checkCancellation()
+                guard workspace.agentTerminalTarget(runtimeID: pane.runtimeID) === pane else {
+                    throw AgentRunError.transport("终端已关闭，未执行后续操作。")
+                }
+                if pane.isAgentRuntimeConnected && !pane.isAwaitingSensitiveInput && !pane.isSensitiveInputProtectionActive,
+                   let live = workspace.listAgentTerminalSessions().first(where: { $0.runtimeID == pane.runtimeID && $0.savedSessionID == record.id }) { return live }
+                if let remote = pane as? RemoteTerminalPaneViewController,
+                   [.disconnected, .closed].contains(remote.lifecycleState) {
+                    throw AgentRunError.transport("会话连接未成功，未执行后续操作。")
+                }
+                if pane.isAwaitingSensitiveInput || pane.isSensitiveInputProtectionActive {
+                    deadline = .now + .seconds(120)
+                } else if ContinuousClock.now >= deadline {
+                    throw AgentRunError.transport("等待终端就绪超时，未执行后续操作。")
+                }
+                try await Task.sleep(for: .milliseconds(150))
+            }
+        })
     }
 
     public func openSavedSession(id: String) {
@@ -5651,25 +5794,53 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
         savedSessionCredentialSaver ?? KeychainSessionSidebarCredentialSaver(databasePath: databasePath)
     }
 
+    private func prepareDesktopTunnel(sessionID: String, request: GraphicsRuntimeStartRequest, cancellation: Progress) async throws -> String? {
+        let path = try databasePathProvider()
+        guard let row = try listDesktopRouteSessions(databasePath: path, includeGateways: false).first(where: { $0.session.id == sessionID }) else {
+            throw DesktopRouteError.connectionFailed("此桌面会话已删除，请从会话列表重新选择。")
+        }
+        let session = row.session
+        guard session.host == request.host, session.port == UInt32(request.port),
+              session.protocol.caseInsensitiveCompare(request.protocolName) == .orderedSame else {
+            throw DesktopRouteError.connectionFailed("此桌面会话的目标已更改，请重新打开会话。")
+        }
+        guard let record = try DesktopSessionRoute.record(session: session, configJSON: row.configJson, databasePath: path) else {
+            TunnelRuntimeCoordinator.shared.remove(profileID: DesktopSessionRoute.profileID(sessionID: sessionID, databasePath: path))
+            return nil
+        }
+        try LicenseFeatureAuthorizer(accessProvider: licenseAccess).authorize(.sshTunnel)
+        let bridge = CoreBridgeTunnelRuntimeBridge(
+            endpointSessionResolver: StoredTunnelEndpointSessionResolver(store: CoreBridgeSessionSidebarStore(databasePath: path)),
+            endpointContextBuilder: try resolvedSavedSessionContextBuilder(),
+            licenseAccess: licenseAccess, databasePathProvider: { path }
+        )
+        return try await TunnelRuntimeCoordinator.shared.forwardIDForDesktop(record: record, bridge: bridge, cancellation: cancellation)
+    }
+
     private func configureGraphicsRuntimeStart(
         pane: GraphicsSessionPaneViewController,
         request: GraphicsRuntimeStartRequest,
-        redactedArguments: [String]
+        redactedArguments: [String],
+        sessionID: String
     ) {
         pane.setRetryAction { [weak self, weak pane, request, redactedArguments] in
             guard let self, let pane else { return }
+            var request = request
+            if request.protocolName == "RDP" {
+                request.rdpCertificatePin = pane.certificatePin(host: request.host, port: request.port)
+            }
             self.startGraphicsRuntime(
                 pane: pane,
                 request: request,
                 redactedArguments: redactedArguments,
-                previousRuntimeID: pane.runtimeID
+                sessionID: sessionID
             )
         }
         startGraphicsRuntime(
             pane: pane,
             request: request,
             redactedArguments: redactedArguments,
-            previousRuntimeID: nil
+            sessionID: sessionID
         )
     }
 
@@ -5677,16 +5848,34 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
         pane: GraphicsSessionPaneViewController,
         request: GraphicsRuntimeStartRequest,
         redactedArguments: [String],
-        previousRuntimeID: String?
+        sessionID: String
+    ) {
+        let cancellation = pane.launchCancellation
+        Task { @MainActor [weak self, weak pane] in
+            guard let self, !cancellation.isCancelled else { return }
+            let route: Result<String?, Error>
+            do { route = .success(try await self.prepareDesktopTunnel(sessionID: sessionID, request: request, cancellation: cancellation)) }
+            catch { route = .failure(error) }
+            guard let pane, !cancellation.isCancelled else { return }
+            self.launchGraphicsRuntime(pane: pane, request: request, redactedArguments: redactedArguments, route: route)
+        }
+    }
+
+    private func launchGraphicsRuntime(
+        pane: GraphicsSessionPaneViewController,
+        request: GraphicsRuntimeStartRequest,
+        redactedArguments: [String],
+        route: Result<String?, Error>
     ) {
         let managerBox = WorkbenchUncheckedSendable(value: graphicsRuntimeManager)
         let requestBox = WorkbenchUncheckedSendable(value: request)
+        let cancellation = pane.launchCancellation
         DispatchQueue.global(qos: .userInitiated).async { [weak pane] in
-            if let previousRuntimeID {
-                _ = managerBox.value.stop(runtimeID: previousRuntimeID)
-            }
-            let result = Result {
-                try managerBox.value.start(request: requestBox.value)
+            guard !cancellation.isCancelled else { return }
+            let result = Result { () -> GraphicsRuntimeStatus in
+                var routed = requestBox.value
+                routed.desktopForwardID = try route.get()
+                return try managerBox.value.start(request: routed)
             }
             DispatchQueue.main.async {
                 let request = requestBox.value
@@ -5794,7 +5983,8 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
 
     private func prepareSavedPasswordSessionForConnection(
         _ session: SessionRecord,
-        password: String
+        password: String,
+        didPersistAuthentication: (SessionRecord) -> Void
     ) throws -> SessionRecord {
         let username = optionalTrimmed(session.username) ?? NSUserName()
         if savedSessionPasswordSavingConfirmation.shouldSavePassword(
@@ -5809,12 +5999,14 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
                 account: "\(username)@\(session.host)",
                 secret: password
             )
-            return try CoreBridge.updateSessionRecord(
+            let updated = try CoreBridge.updateSessionRecord(
                 databasePath: databasePath,
                 id: session.id,
                 update: SessionUpdate(name: nil, protocol: nil, folderId: nil, host: nil, port: nil,
-                                      username: nil, privateKeyPath: nil, credentialId: credential.id, tags: nil, configJson: nil)
+                                      username: session.username, privateKeyPath: nil, credentialId: credential.id, tags: nil, configJson: nil)
             )
+            didPersistAuthentication(updated)
+            return updated
         }
         let ref = TransientSSHCredentialStore.shared.store(password: password)
         return sessionReplacingCredentialID(session, credentialID: ref)
@@ -5867,6 +6059,187 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
         optionalTrimmed(session.username) ?? NSUserName()
     }
 
+    private func openRDPDesktop(
+        _ session: SessionRecord,
+        password: String?,
+        showOptions: Bool
+    ) throws -> LiveShellStatus {
+        let protocolName = "RDP"
+        // Embedded IronRDP client runs in-process; no external adapter
+        // binary is required, so we do not gate on adapterPathProvider.
+        let adapterPath = graphicsAdapterPathProvider("rdp") ?? ""
+        let title = session.name.isEmpty ? session.host : session.name
+        let port = try networkPort(for: session)
+        var prefill = savedRDPSessionFormPrefill(for: session)
+        prefill.destination = "\(session.host):\(port)"
+        prefill.showsOptions = showOptions
+        if let password, !password.isEmpty {
+            prefill.password = password
+        } else if optionalTrimmed(session.credentialId) != nil {
+            do {
+                prefill.password = try savedSessionGraphicsPassword(for: session)
+            } catch KeychainCredentialError.notFound {
+                // A stale reference is missing input. Do not suppress other keychain failures.
+            }
+        }
+        let pane = workspaceViewController.openConnectingGraphicsSession(
+            title: title,
+            protocolName: protocolName,
+            host: session.host,
+            port: port
+        )
+        DispatchQueue.main.async { [weak pane, weak self] in
+            guard let self, let pane, !pane.launchCancellation.isCancelled else { return }
+            let start: (RDPSessionFormResult?) -> Void = { [weak pane, weak self] result in
+                guard let self, let pane, !pane.launchCancellation.isCancelled else { return }
+                guard let result else {
+                    self.workspaceViewController.cancelConnectingGraphicsSession(pane)
+                    return
+                }
+                self.startRDPDesktop(pane, session: session, port: port, adapterPath: adapterPath, options: result)
+                self.markSavedSessionOpened(session)
+            }
+            if let result = prefill.directConnection {
+                start(result)
+            } else if let window = self.window {
+                self.rdpSessionFormPresenter(window, prefill, start)
+            } else {
+                start(nil)
+            }
+        }
+        return LiveShellStatus(
+            runtimeId: pane.runtimeID,
+            status: "connecting",
+            diagnostic: L10n.TerminalLifecycle.connecting
+        )
+    }
+
+    private func startRDPDesktop(
+        _ pane: GraphicsSessionPaneViewController,
+        session: SessionRecord, port: UInt16, adapterPath: String, options: RDPSessionFormResult
+    ) {
+        persistRDPDisplaySettings(options, sessionID: session.id)
+        var current = options
+        var updating = false
+        pane.onRDPTool = { [weak self, weak pane] tool in
+            guard let self, let pane, let client = pane.activeRDPClient,
+                  let window = pane.view.window, window.attachedSheet == nil else { return }
+            if updating {
+                pane.showRDPStatus("正在等待远程桌面确认，请稍候。")
+                return
+            }
+            let previous = pane.runtimeID
+            let pixels = RDPDisplaySettings.fittedSize(pane.view.bounds.size, scale: window.backingScaleFactor)
+            var failure: String?
+            do {
+                switch tool {
+                case .folder:
+                    current.drive = try client.currentDrive()
+                    if current.drive == nil { current.selectedDrive = nil }
+                case .usb: current.usbDevices = try client.currentUSBDevices(among: current.usbDevices)
+                case .display: break
+                }
+            } catch {
+                failure = RDPDesktopOptionsViewController.message(for: error)
+            }
+            let sheet = RDPDesktopOptionsViewController(tool: tool, original: current, windowPixels: pixels,
+                                                       failure: failure)
+            sheet.present(on: window) { [weak self, weak pane, weak client] next in
+                guard let self, let pane, let client, pane.runtimeID == previous, pane.activeRDPClient === client else { return }
+                if tool == .display {
+                    guard pane.prepareRDPReconfiguration() else { return }
+                    self.startRDPDesktop(pane, session: session, port: port, adapterPath: adapterPath, options: next)
+                    return
+                }
+                updating = true
+                let priorDrive = current.selectedDrive
+                if tool == .folder {
+                    current.drive = nil
+                    current.selectedDrive = nil
+                } else { current.usbDevices = [] }
+                pane.showRDPStatus(tool == .folder ? "正在更新共享目录…" : "正在更新 USB 设备…", duration: 12)
+                client.updateRedirection(tool, options: next) { [weak pane, weak client] result in
+                    updating = false
+                    guard let pane, let client, pane.runtimeID == previous, pane.activeRDPClient === client else { return }
+                    if tool == .folder {
+                        current.drive = try? client.currentDrive()
+                        if current.drive != nil {
+                            if case .success = result { current.selectedDrive = next.selectedDrive }
+                            else { current.selectedDrive = priorDrive }
+                        }
+                    }
+                    else { current.usbDevices = (try? client.currentUSBDevices(among: next.usbDevices)) ?? [] }
+                    switch result {
+                    case .success:
+                        pane.showRDPStatus(RDPDesktopOptionsViewController.confirmation(for: tool, options: current))
+                    case let .failure(error):
+                        pane.showRDPStatus(RDPDesktopOptionsViewController.message(for: error), duration: 8)
+                    }
+                }
+            }
+        }
+        func request(for options: RDPSessionFormResult, pane: GraphicsSessionPaneViewController) -> GraphicsRuntimeStartRequest {
+            pane.view.window?.contentView?.layoutSubtreeIfNeeded()
+            let scale = pane.view.window?.backingScaleFactor ?? 1
+            let size = options.fitsWindow ? RDPDisplaySettings.fittedSize(pane.view.bounds.size, scale: scale) : nil
+            let args = ["--host", session.host, "--port", String(port)] + options.makeAdapterArguments(desktopSize: size)
+            var request = GraphicsRuntimeStartRequest(
+                protocolName: "RDP", adapterPath: adapterPath, arguments: args,
+                host: session.host, port: port, rdpUSBDevices: options.usbDevices
+            )
+            request.rdpFitsWindow = options.fitsWindow
+            request.rdpSelectedDrive = options.selectedDrive
+            if size != nil { request.rdpScalePercent = UInt32((scale * 100).rounded()) }
+            request.rdpCertificatePin = pane.certificatePin(host: session.host, port: port)
+            return request
+        }
+        let start = { [weak self, weak pane] in
+            guard let self, let pane else { return }
+            let next = request(for: current, pane: pane)
+            self.startGraphicsRuntime(pane: pane, request: next,
+                                      redactedArguments: next.parsedArguments.redacted, sessionID: session.id)
+        }
+        pane.setRetryAction(start)
+        start()
+    }
+
+    private func persistRDPDisplaySettings(_ result: RDPSessionFormResult, sessionID: String) {
+        guard let settings = RDPDisplaySettings(
+            width: result.width,
+            height: result.height,
+            quality: result.quality,
+            fitsWindow: result.fitsWindow
+        ) else {
+            return
+        }
+        do {
+            let databasePath = try databasePathProvider()
+            let existingJSON = try CoreBridge.getSessionConfigJSON(databasePath: databasePath, id: sessionID)
+            guard let updatedJSON = settings.updatingConfigJSON(existingJSON) else {
+                NSLog("Stacio could not save RDP display preferences because the saved session config is invalid.")
+                return
+            }
+            _ = try CoreBridge.updateSessionRecord(
+                databasePath: databasePath,
+                id: sessionID,
+                update: SessionUpdate(
+                    name: nil,
+                    protocol: nil,
+                    folderId: nil,
+                    host: nil,
+                    port: nil,
+                    username: nil,
+                    privateKeyPath: nil,
+                    credentialId: nil,
+                    tags: nil,
+                    configJson: updatedJSON
+                )
+            )
+        } catch {
+            NSLog("Stacio could not save RDP display preferences: %@", String(describing: error))
+        }
+    }
+
     private func savedRDPSessionFormPrefill(for session: SessionRecord) -> RDPSessionFormPrefill {
         guard let databasePath = try? databasePathProvider(),
               let configJSON = try? CoreBridge.getSessionConfigJSON(
@@ -5880,23 +6253,6 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
             user: session.username ?? "",
             configJSON: configJSON
         )
-    }
-
-    private func redactedGraphicsLaunchArguments(_ arguments: [String]) -> [String] {
-        var redacted: [String] = []
-        var shouldRedactNext = false
-        for argument in arguments {
-            if shouldRedactNext {
-                redacted.append("<redacted>")
-                shouldRedactNext = false
-                continue
-            }
-            redacted.append(argument)
-            if argument == "--password" || argument == "--gw-pass" {
-                shouldRedactNext = true
-            }
-        }
-        return redacted
     }
 
     private func resolvedRemoteSessionStarter() throws -> RemoteSSHSessionStarting {
@@ -6099,7 +6455,7 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
         for sessionProtocol: WorkspaceSessionProtocol
     ) -> Bool {
         switch sessionProtocol {
-        case .scp, .sftp, .vnc, .serial, .console, .telnet, .unsupportedRemote, .noSession:
+        case .scp, .sftp, .vnc, .rdp, .serial, .console, .telnet, .unsupportedRemote, .noSession:
             return true
         case .ssh, .local, .browser, .unmanaged:
             return false
@@ -6217,6 +6573,10 @@ public final class WorkbenchWindowController: NSWindowController, NSWindowDelega
         return AppKitSessionSidebarSessionEditor(
             credentialSaver: credentialSaver,
             licenseAccess: licenseAccess,
+            desktopGatewaysProvider: { [databasePathProvider] in
+                guard let records = try? CoreBridge.listAllSessionRecords(databasePath: databasePathProvider()) else { return [] }
+                return TunnelEndpointSession.selectable(from: records)
+            },
             sessionConfigJSONProvider: { [databasePathProvider] session in
                 guard let databasePath = try? databasePathProvider() else {
                     return nil

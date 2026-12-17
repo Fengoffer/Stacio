@@ -242,6 +242,26 @@ final class VNCAdapterRuntimeSupportTests: XCTestCase {
         XCTAssertEqual(VNCFenceRTTMonitor.networkMode(forRTTMilliseconds: 301), "very_poor")
     }
 
+    func testDisplayRateControlsFramebufferRequestsWithinUserAndNetworkLimits() {
+        var state = VNCAdaptiveQualityState(desiredQuality: 7, configuredMaxFPS: 165)
+        state.setDisplayRefreshRate(120)
+        XCTAssertEqual(state.effectiveMaxFPS, 120)
+        XCTAssertEqual(VNCFrameLoopTiming.pollTimeoutMicroseconds(
+            framebufferRequestOutstanding: false, lastFramebufferRequestTime: 0,
+            now: 0, maxFPS: state.effectiveMaxFPS), 8333)
+        state.applyNetworkMode("poor")
+        state.setDisplayRefreshRate(144)
+        XCTAssertEqual(state.effectiveMaxFPS, 15)
+        state.applyNetworkMode("very_poor")
+        XCTAssertEqual(state.effectiveMaxFPS, 8)
+        state.applyNetworkMode("normal")
+        XCTAssertEqual(state.effectiveMaxFPS, 144)
+        state.setDisplayRefreshRate(240)
+        XCTAssertEqual(state.effectiveMaxFPS, 165)
+        state.setDisplayRefreshRate(60)
+        XCTAssertEqual(state.effectiveMaxFPS, 60)
+    }
+
     func testAdaptiveQualityRestoresUserTargetAfterNetworkRecovery() {
         var state = VNCAdaptiveQualityState(desiredQuality: 7, configuredMaxFPS: 30)
 

@@ -47,10 +47,14 @@ enum TerminalCurrentDirectoryReporter {
     }
 
     private static func shellCompatibleBootstrapScript(separator: String = "\n") -> String {
+        // Match the SSH prompt protocol in live_shell_service.rs. Snapshot
+        // status before invoking either the cwd helper or a user prompt hook.
         [
             osc7ReportFunctionScript(),
-            "if [ -n \"${ZSH_VERSION:-}\" ]; then eval 'typeset -ga precmd_functions 2>/dev/null || true; case \" ${precmd_functions[*]-} \" in *\" __stacio_report_cwd \"*) ;; *) precmd_functions+=(__stacio_report_cwd) ;; esac'; fi",
-            "if [ -n \"${BASH_VERSION:-}\" ]; then case \";${PROMPT_COMMAND:-};\" in *\";__stacio_report_cwd;\"*) ;; *) PROMPT_COMMAND=\"${PROMPT_COMMAND:+${PROMPT_COMMAND%;};}__stacio_report_cwd\" ;; esac; fi"
+            #"__stacio_status_frame() { local IFS=' ' __stacio_ec="$1"; shift; printf '\033]7777;StacioExit=%s;%s\007' "$__stacio_ec" "$*"; }"#,
+            #"__stacio_prompt() { __stacio_status_frame "$?" "${PIPESTATUS[@]-${pipestatus[@]-}}"; __stacio_report_cwd; return "${1:-0}"; }"#,
+            #"if [ -n "${ZSH_VERSION:-}" ]; then eval 'typeset -ga precmd_functions; case " ${precmd_functions[*]} " in *" __stacio_prompt "*) ;; *) precmd_functions+=(__stacio_prompt) ;; esac'; fi"#,
+            #"if [ -n "${BASH_VERSION:-}" ]; then case "${PROMPT_COMMAND:-}" in __stacio_prompt\ *) ;; *) PROMPT_COMMAND="__stacio_prompt \"\$?\" && :${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;; esac; fi"#
         ].joined(separator: separator)
     }
 

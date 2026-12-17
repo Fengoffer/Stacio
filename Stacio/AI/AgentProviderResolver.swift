@@ -44,20 +44,37 @@ struct AgentProviderResolver {
  self.keyStore = keyStore
  }
 
- func modelChoices() -> [AgentModelSelection] {
+ // Menu hints belong to the same settings snapshot as the models, never to saved conversations.
+ struct ModelChoices {
+     var models: [AgentModelSelection] = []
+     var providerHosts: [String: String] = [:]
+ }
+
+ private static func menuHost(for baseURL: String) -> String? {
+     // Keep IPv6 brackets and IDNA hostnames. Never display user info, paths or query data.
+     guard let url = OpenAICompatibleAIAssistantProvider.normalizedBaseURL(from: baseURL),
+           let host = URLComponents(url: url, resolvingAgainstBaseURL: false)?.encodedHost?.lowercased(),
+           !host.isEmpty, !host.contains("%") else { return nil }
+     guard let port = url.port, port != (url.scheme == "https" ? 443 : 80) else { return host }
+     return "\(host):\(port)"
+ }
+
+ func modelChoices() -> ModelChoices {
  let settings = settingsStore.snapshot()
- var choices: [AgentModelSelection] = []
+ var choices = ModelChoices()
  for provider in settings.aiProviders {
  if provider.isEnabled == false { continue }
+ let providerID = provider.id.uuidString
+ choices.providerHosts[providerID] = Self.menuHost(for: provider.baseURL)
  for model in provider.models where model.isEnabled {
  let modelID = model.id
- var selection = AgentModelSelection(providerID: provider.id.uuidString, providerName: provider.displayName, modelID: modelID, modelDisplayName: modelID)
+ var selection = AgentModelSelection(providerID: providerID, providerName: provider.displayName, modelID: modelID, modelDisplayName: modelID)
  let cached = DefaultAIModelCatalogLoader.cachedReasoning(provider, modelID)
  selection.supportedEfforts = (model.capabilities.supportedReasoningEfforts ?? cached?.supportedReasoningEfforts)?.map(\.rawValue)
  selection.supportsImages = model.capabilities.supportsImages ?? cached?.supportsImages
  selection.supportsThinking = model.capabilities.supportsThinking ?? cached?.supportsThinking
  selection.reasoningEffort = model.capabilities.reasoningEffort?.rawValue
- choices.append(selection)
+ choices.models.append(selection)
  }
  }
  return choices

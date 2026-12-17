@@ -7,32 +7,123 @@ public final class TerminalLineInfoGutterView: NSView {
         static let trailingInset: CGFloat = 6
         static let separatorGap: CGFloat = 6
         static let separatorWidth: CGFloat = 1
-        static let verticalInset: CGFloat = 0
         static let minLineNumberWidth: CGFloat = 28
         static let minTimestampWidth: CGFloat = 78
         static let minCombinedWidth: CGFloat = 108
     }
 
+    private final class LineTimestamp {
+        let generation: UInt64
+        let textHash: Int?
+        let date: Date
+
+        init(_ line: BufferLine, date: Date, textHash: Int? = nil) {
+            generation = line.generation
+            self.date = date
+            self.textHash = textHash
+        }
+    }
+
+    private struct Label {
+        var number: String?
+        var timestamp: Date?
+    }
+
+    @MainActor
+    private struct ColumnLayout {
+        let font: NSFont
+        let boldFont: NSFont
+        let numberWidth: CGFloat
+        let gap: CGFloat
+        let width: CGFloat
+        let digits: Int
+        let showsNumbers: Bool
+        let showsTimestamps: Bool
+        let showsMilliseconds: Bool
+
+        init(settings: AppSettings, font: NSFont, digits: Int) {
+            self.font = font
+            self.digits = digits
+            boldFont = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+            showsNumbers = settings.terminalLineNumbersEnabled
+            showsTimestamps = settings.terminalTimestampsEnabled
+            showsMilliseconds = settings.terminalTimestampMillisecondsEnabled
+
+            // Proportional fonts can have wider digits in bold. Reserve both weights
+            // up front so moving the cursor never changes the grid or the timestamp.
+            func measure(_ text: String, _ font: NSFont) -> CGFloat {
+                (text as NSString).size(withAttributes: [.font: font]).width
+            }
+            func widestDigit(_ font: NSFont) -> CGFloat {
+                (0...9).map { measure(String($0), font) }.max() ?? 0
+            }
+            let regularDigit = widestDigit(font)
+            numberWidth = showsNumbers ? ceil(CGFloat(digits) * max(regularDigit, widestDigit(boldFont))) : 0
+            gap = showsNumbers && showsTimestamps ? ceil(measure("  ", font)) : 0
+            let timestampWidth = showsTimestamps
+                ? ceil(measure(showsMilliseconds ? "[::.]" : "[::]", font) + regularDigit * (showsMilliseconds ? 9 : 6))
+                : 0
+            let chrome = Metrics.leadingInset + Metrics.trailingInset + Metrics.separatorGap + Metrics.separatorWidth
+            let minimum = showsTimestamps
+                ? (showsNumbers ? Metrics.minCombinedWidth : Metrics.minTimestampWidth)
+                : Metrics.minLineNumberWidth
+            width = max(minimum, chrome + numberWidth + gap + timestampWidth)
+        }
+
+        func matches(settings: AppSettings, font: NSFont, digits: Int) -> Bool {
+            self.font == font && self.digits == digits
+                && showsNumbers == settings.terminalLineNumbersEnabled
+                && showsTimestamps == settings.terminalTimestampsEnabled
+                && showsMilliseconds == settings.terminalTimestampMillisecondsEnabled
+        }
+    }
+
     private let separator = NSView()
     private var settings = AppSettings()
     private var presentationEnabled = true
-    private var visibleLineTexts: [Int: String] = [:]
-    private var visibleLineTimestamps: [Int: Date] = [:]
-    private var visibleLineValues: [String] = []
-    private var cachedBufferIdentity: ObjectIdentifier?
-    private var cachedTrimmedLineCount = 0
-    private var maximumRenderedAbsoluteLine: Int?
-    private var lastRenderedAbsoluteLine: Int?
-    private var lastRenderWasHistory = false
-    private var cellSize: CGSize = .zero
-    private var lineInfoFont: NSFont?
+    // Match the lifetime of actual scrollback lines, including while an alternate
+    // screen is active. Neither the lines nor a second copy of their text is retained.
+    private let timestamps = NSMapTable<BufferLine, LineTimestamp>(
+        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory
+    )
+    private var lastScreenStart = 0
+    private weak var lastHistoryLine: BufferLine?
+    private var labels: [Label] = []
+    private weak var normalBuffer: Buffer?
+    private var maximumLineNumber = 0
+    private var digits = 2
+    private var columns: ColumnLayout?
     private var lineInfoColor: NSColor?
-    public private(set) var visibleTextForTesting = ""
-    public private(set) var preferredWidthForTesting: CGFloat = 0
+    private var rowHeight: CGFloat = 0
+    private var visibleCursorRow: Int?
+
+    var highlightedRow: Int? { settings.terminalLineNumbersEnabled ? visibleCursorRow : nil }
+
+    private var visibleLabels: ArraySlice<Label> {
+        if settings.terminalLineNumbersEnabled { return labels[...] }
+        guard let last = labels.lastIndex(where: { $0.timestamp != nil }) else { return [] }
+        return labels[...last]
+    }
+
+    private func timestampText(_ label: Label) -> String? {
+        guard settings.terminalTimestampsEnabled, let date = label.timestamp else { return nil }
+        let formatter = settings.terminalTimestampMillisecondsEnabled ? Self.milliseconds : Self.seconds
+        return formatter.string(from: date)
+    }
+
+    public var visibleTextForTesting: String {
+        visibleLabels.map { label in
+            let number = settings.terminalLineNumbersEnabled ? label.number.map {
+                String(repeating: " ", count: max(0, digits - $0.count)) + $0
+            } : nil
+            return [timestampText(label), number].compactMap { $0 }.joined(separator: "  ")
+        }.joined(separator: "\n")
+    }
+    public var preferredWidthForTesting: CGFloat { columns?.width ?? 0 }
     public private(set) var usesTerminalSurfaceStyleForTesting = true
-    public private(set) var lineInfoFontPointSizeForTesting: CGFloat = 0
-    public private(set) var lineInfoLabelCountForTesting = 0
-    public private(set) var lineInfoRowHeightForTesting: CGFloat = 0
+    public var lineInfoFontPointSizeForTesting: CGFloat { columns?.font.pointSize ?? 0 }
+    public var lineInfoLabelCountForTesting: Int { visibleLabels.count }
+    public var lineInfoRowHeightForTesting: CGFloat { rowHeight }
     public var lineInfoColorForTesting: NSColor? {
         lineInfoColor.map { StacioDesignSystem.resolvedColor($0, for: self) }
     }
@@ -87,233 +178,193 @@ public final class TerminalLineInfoGutterView: NSView {
         rows: Int,
         maximumLineNumber: Int? = nil
     ) -> CGFloat {
-        guard settings.terminalLineNumbersEnabled || settings.terminalTimestampsEnabled else {
-            return 0
-        }
-        let sample = sampleText(settings: settings, rows: rows, maximumLineNumber: maximumLineNumber)
-        let measuredWidth = ceil((sample as NSString).size(withAttributes: [.font: lineInfoFont(for: settings)]).width)
-        let chromeWidth = Metrics.leadingInset + Metrics.trailingInset + Metrics.separatorGap + Metrics.separatorWidth
-        let minimumWidth: CGFloat
-        switch (settings.terminalLineNumbersEnabled, settings.terminalTimestampsEnabled) {
-        case (true, true):
-            minimumWidth = Metrics.minCombinedWidth
-        case (true, false):
-            minimumWidth = Metrics.minLineNumberWidth
-        case (false, true):
-            minimumWidth = Metrics.minTimestampWidth
-        case (false, false):
-            minimumWidth = 0
-        }
-        return max(minimumWidth, measuredWidth + chromeWidth)
+        guard settings.terminalLineNumbersEnabled || settings.terminalTimestampsEnabled else { return 0 }
+        let digits = max(2, String(max(maximumLineNumber ?? 0, rows)).count)
+        return ColumnLayout(settings: settings, font: TerminalAppearanceApplier.font(for: settings), digits: digits).width
     }
 
-    private func rebuild(from terminalView: TerminalView, date: Date = Date()) {
-        guard isHidden == false else {
-            visibleTextForTesting = ""
-            preferredWidthForTesting = 0
-            visibleLineTexts.removeAll(keepingCapacity: true)
-            visibleLineTimestamps.removeAll(keepingCapacity: true)
-            visibleLineValues.removeAll(keepingCapacity: true)
-            maximumRenderedAbsoluteLine = nil
-            self.lastRenderedAbsoluteLine = nil
-            lastRenderWasHistory = false
-            cellSize = .zero
-            lineInfoLabelCountForTesting = 0
-            lineInfoRowHeightForTesting = 0
-            needsDisplay = true
+    private func rebuild(from terminalView: TerminalView, date: Date) {
+        guard !isHidden else {
+            guard columns != nil else { return }
+            terminalView.synchronizeMetalPresentation(false, cursorChanged: false)
+            labels.removeAll(keepingCapacity: true)
+            timestamps.removeAllObjects()
+            lastScreenStart = 0
+            lastHistoryLine = nil
+            normalBuffer = nil
+            columns = nil
+            visibleCursorRow = nil
+            maximumLineNumber = 0
+            digits = 2
+            rowHeight = 0
             return
         }
         let terminal = terminalView.getTerminal()
-        let rows = terminal.getDims().rows
-        let buffer = terminal.buffer
-        let isAlternateBuffer = terminal.isCurrentBufferAlternate
-        let bufferIdentity = ObjectIdentifier(buffer)
-        let trimmedLineCount = isAlternateBuffer ? 0 : buffer.totalLinesTrimmed
-        if cachedBufferIdentity != bufferIdentity || trimmedLineCount < cachedTrimmedLineCount {
-            visibleLineTexts.removeAll(keepingCapacity: true)
-            visibleLineTimestamps.removeAll(keepingCapacity: true)
-            maximumRenderedAbsoluteLine = nil
-            lastRenderedAbsoluteLine = nil
-            lastRenderWasHistory = false
-        }
-        cachedBufferIdentity = bufferIdentity
-        cachedTrimmedLineCount = trimmedLineCount
-        let absoluteRowOffset = isAlternateBuffer
-            ? 0
-            : trimmedLineCount + buffer.yDisp
-        let visibleLines = (0..<rows).map { terminal.getLine(row: $0) }
-        let visibleTexts = visibleLines.map { line in
-            line?.translateToString(trimRight: true) ?? ""
-        }
-        let cursor = terminal.getCursorLocation()
-        let isViewingHistory = isAlternateBuffer == false
-            && terminalView.canScroll
-            && terminalView.scrollPosition < 0.999_999
-        let lastRenderedRow = isViewingHistory
-            ? rows - 1
-            : min(max(cursor.y, 0), rows - 1)
-        let lastRenderedAbsoluteLine = absoluteRowOffset + lastRenderedRow
-        let likelyBufferReset = cachedBufferIdentity == bufferIdentity
-            && lastRenderWasHistory == false
-            && isViewingHistory == false
-            && self.lastRenderedAbsoluteLine.map({ lastRenderedAbsoluteLine < $0 }) == true
-        if likelyBufferReset {
-            visibleLineTexts.removeAll(keepingCapacity: true)
-            visibleLineTimestamps.removeAll(keepingCapacity: true)
-            maximumRenderedAbsoluteLine = nil
-            self.lastRenderedAbsoluteLine = nil
-            lastRenderWasHistory = false
-        }
-        let terminalIsUntouched = lastRenderedRow == 0
-            && cursor.x == 0
-            && visibleTexts.first?.isEmpty != false
-            && self.lastRenderedAbsoluteLine == nil
-        guard rows > 0, terminalIsUntouched == false else {
-            visibleTextForTesting = ""
-            preferredWidthForTesting = Self.preferredWidth(for: settings, rows: rows)
-            visibleLineTexts.removeAll(keepingCapacity: true)
-            visibleLineTimestamps.removeAll(keepingCapacity: true)
-            visibleLineValues.removeAll(keepingCapacity: true)
-            maximumRenderedAbsoluteLine = nil
-            self.lastRenderedAbsoluteLine = nil
-            lastRenderWasHistory = false
-            cellSize = .zero
-            lineInfoLabelCountForTesting = 0
-            lineInfoRowHeightForTesting = 0
-            needsDisplay = true
-            return
-        }
-        let retainFromAbsoluteLine = max(0, lastRenderedAbsoluteLine - 3_000)
-        // Keep entries above the current viewport as well. They are needed when
-        // the user scrolls back down without rewriting the terminal content.
-        visibleLineTexts = visibleLineTexts.filter { $0.key >= retainFromAbsoluteLine }
-        visibleLineTimestamps = visibleLineTimestamps.filter { $0.key >= retainFromAbsoluteLine }
-        for row in 0...lastRenderedRow {
-            let absoluteLine = absoluteRowOffset + row
-            if visibleLineTexts[absoluteLine] != visibleTexts[row] {
-                visibleLineTexts[absoluteLine] = visibleTexts[row]
-                visibleLineTimestamps[absoluteLine] = date
-            }
-        }
-        let digitCount = max(2, String(lastRenderedAbsoluteLine + 1).count)
-        let values = (0...lastRenderedRow).map { row -> String in
-            let lineNumber = absoluteRowOffset + row + 1
-            if visibleLines[row].map(Self.isWrappedLine) == true {
-                return ""
-            }
-            let timestamp = Self.timestampString(
-                from: visibleLineTimestamps[absoluteRowOffset + row] ?? date,
-                includeMilliseconds: settings.terminalTimestampMillisecondsEnabled
+        // SwiftTerm displays the previous frame until commit or timeout. Keep
+        // that snapshot, but still allow the user to change the visible columns.
+        if !terminal.synchronizedOutputActive {
+            let oldRow = visibleCursorRow
+            captureRows(from: terminal, date: date)
+            terminalView.synchronizeMetalPresentation(
+                settings.terminalLineNumbersEnabled && terminal.isFullScreenApplication,
+                cursorChanged: oldRow != visibleCursorRow
             )
-            switch (settings.terminalLineNumbersEnabled, settings.terminalTimestampsEnabled) {
-            case (true, true):
-                return "\(timestamp)  \(Self.paddedRowNumber(lineNumber, digitCount: digitCount))"
-            case (true, false):
-                return Self.paddedRowNumber(lineNumber, digitCount: digitCount)
-            case (false, true):
-                return timestamp
-            case (false, false):
-                return ""
+        }
+        let font = TerminalAppearanceApplier.font(for: settings)
+        if columns?.matches(settings: settings, font: font, digits: digits) != true {
+            columns = ColumnLayout(settings: settings, font: font, digits: digits)
+        }
+        rowHeight = Self.rowHeight(for: terminalView, font: font)
+        needsDisplay = true
+    }
+
+    private func captureRows(from terminal: Terminal, date: Date) {
+        let buffer = terminal.buffer
+        let alternate = terminal.isCurrentBufferAlternate
+        let rows = terminal.getDims().rows
+        if !alternate {
+            if normalBuffer !== buffer {
+                timestamps.removeAllObjects()
+                lastScreenStart = 0
+                lastHistoryLine = nil
+                maximumLineNumber = 0
+                normalBuffer = buffer
+            }
+            // Clearing scrollback shrinks the buffer. Scrolling up or erasing
+            // a completion only changes the viewport and must not shrink it.
+            maximumLineNumber = min(maximumLineNumber, terminal.screenStartRow + rows)
+        }
+        let offset = alternate ? 0 : buffer.totalLinesTrimmed + buffer.yDisp
+        let historyOffset = alternate ? 0 : max(0, terminal.screenStartRow - offset)
+        let cursor = terminal.getCursorLocation()
+        let cursorRow = historyOffset + cursor.y
+        let lines = (0..<rows).map { terminal.getLine(row: $0) }
+        // Vim can draw directly in the normal buffer when t_ti/t_te are empty.
+        // Keep scrollback absolute even while the application owns the live screen.
+        let fullScreen = historyOffset == 0 && terminal.isFullScreenApplication
+        var count = rows
+        if !fullScreen && historyOffset == 0 {
+            while count > max(1, cursorRow + 1) && (lines[count - 1]?.getTrimmedLength() ?? 0) == 0 {
+                count -= 1
+            }
+            if count == 1 && maximumLineNumber == 0 && cursor.x == 0 && (lines[0]?.getTrimmedLength() ?? 0) == 0 {
+                count = 0
             }
         }
-        visibleTextForTesting = values.joined(separator: "\n")
-        maximumRenderedAbsoluteLine = max(
-            maximumRenderedAbsoluteLine ?? 0,
-            lastRenderedAbsoluteLine + 1
-        )
-        preferredWidthForTesting = Self.preferredWidth(
-            for: settings,
-            rows: rows,
-            maximumLineNumber: maximumRenderedAbsoluteLine
-        )
-        let font = Self.lineInfoFont(for: settings)
-        let rowHeight = Self.rowHeight(for: terminalView, font: font)
-        visibleLineValues = values
-        cellSize = CGSize(width: terminalView.caretFrame.size.width, height: rowHeight)
-        lineInfoFont = font
-        lineInfoColor = Self.lineInfoColor(for: settings)
-        lineInfoFontPointSizeForTesting = font.pointSize
-        lineInfoLabelCountForTesting = values.count
-        lineInfoRowHeightForTesting = rowHeight
-        self.lastRenderedAbsoluteLine = lastRenderedAbsoluteLine
-        lastRenderWasHistory = isViewingHistory
-        needsDisplay = true
+        if !fullScreen && count > 0 { maximumLineNumber = max(maximumLineNumber, offset + count) }
+        digits = max(2, String(fullScreen ? rows : maximumLineNumber).count)
+        visibleCursorRow = nil
+        if !terminal.cursorHidden, (0..<count).contains(cursorRow) {
+            var row = cursorRow
+            while !fullScreen && row > 0 && lines[row]?.isWrapped == true { row -= 1 }
+            if fullScreen || lines[row]?.isWrapped != true { visibleCursorRow = row }
+        }
+
+        if !alternate {
+            for line in lines.dropFirst(count) {
+                if let line { timestamps.removeObject(forKey: line) }
+            }
+            // A single output batch can skip entire screens. Record its time now,
+            // deferring text extraction for rows already archived in scrollback.
+            // ED 3 and fresh output can arrive together and leave the same row
+            // count. Resume only if the previous scrollback boundary survived.
+            let historyContinues = lastScreenStart > buffer.totalLinesTrimmed && lastHistoryLine != nil
+                && lastHistoryLine === terminal.getScrollInvariantLine(row: lastScreenStart - 1)
+            let first = historyContinues ? lastScreenStart : buffer.totalLinesTrimmed
+            let end = terminal.screenStartRow + rows
+            if first < offset { recordOffscreenRows(first..<offset, in: terminal, date: date) }
+            let below = max(first, offset + rows)
+            if below < end { recordOffscreenRows(below..<end, in: terminal, date: date) }
+            lastScreenStart = terminal.screenStartRow
+            lastHistoryLine = terminal.getScrollInvariantLine(row: lastScreenStart - 1)
+        }
+        let numberOffset = fullScreen ? 0 : offset
+        labels = (0..<count).map { row in
+            let stamp = lines[row].flatMap { timestamp(for: $0, date: date) }
+            guard fullScreen || lines[row]?.isWrapped != true else { return Label() }
+            return Label(number: String(numberOffset + row + 1), timestamp: stamp)
+        }
+    }
+
+    private func recordOffscreenRows(_ rows: Range<Int>, in terminal: Terminal, date: Date) {
+        for row in rows {
+            guard let line = terminal.getScrollInvariantLine(row: row) else { continue }
+            _ = timestamp(for: line, date: date, archived: row < terminal.screenStartRow)
+        }
+    }
+
+    private func timestamp(for line: BufferLine, date: Date, archived: Bool = false) -> Date? {
+        // The circular buffer recycles objects. Even identical text then belongs
+        // to a new row. A layout change alone must keep the original output time.
+        var previous = timestamps.object(forKey: line)
+        if let cached = previous, cached.generation < line.lastClearGeneration { previous = nil }
+        if let previous, previous.generation == line.generation, previous.textHash != nil {
+            return previous.date
+        }
+        if archived && previous?.textHash == nil {
+            if previous == nil { timestamps.setObject(LineTimestamp(line, date: date), forKey: line) }
+            return nil
+        }
+        let text = line.translateToString(trimRight: true)
+        guard text.contains(where: { !$0.isWhitespace && $0 != "\0" }) else {
+            timestamps.removeObject(forKey: line)
+            return nil
+        }
+        let hash = text.hashValue
+        let unchanged = previous?.textHash == nil || previous?.textHash == hash
+        let stamp = unchanged ? (previous?.date ?? date) : date
+        timestamps.setObject(LineTimestamp(line, date: stamp, textHash: hash), forKey: line)
+        return stamp
     }
 
     public override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard isHidden == false,
-              visibleLineValues.isEmpty == false,
-              let font = lineInfoFont,
-              let color = lineInfoColor.map({ StacioDesignSystem.resolvedColor($0, for: self) }),
-              cellSize.height > 0
-        else {
-            return
-        }
-
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.alignment = .right
-        paragraphStyle.lineBreakMode = .byClipping
+        let labels = visibleLabels
+        guard !isHidden, !labels.isEmpty, let columns, let lineInfoColor, rowHeight > 0 else { return }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .right
+        paragraph.lineBreakMode = .byClipping
+        let font = columns.font
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
-            .foregroundColor: color,
-            .paragraphStyle: paragraphStyle
+            .foregroundColor: StacioDesignSystem.resolvedColor(lineInfoColor, for: self),
+            .paragraphStyle: paragraph
         ]
-        let textHeight = ceil(font.ascender - font.descender + font.leading)
-        let textYOffset = max(0, (cellSize.height - textHeight) / 2)
-        let textWidth = max(0, bounds.width - Metrics.leadingInset - Metrics.trailingInset - Metrics.separatorGap - Metrics.separatorWidth)
-
-        for (row, value) in visibleLineValues.enumerated() {
-            let rowY = bounds.height - CGFloat(row + 1) * cellSize.height
-            guard rowY + cellSize.height >= dirtyRect.minY, rowY <= dirtyRect.maxY else { continue }
-            let rect = NSRect(
-                x: Metrics.leadingInset,
-                y: rowY + textYOffset,
-                width: textWidth,
-                height: textHeight
-            )
-            (value as NSString).draw(in: rect, withAttributes: attributes)
+        var active = attributes
+        active[.font] = columns.boldFont
+        active[.foregroundColor] = highlightedNumberColor
+        let height = ceil(font.ascender - font.descender + font.leading)
+        let inset = max(0, (rowHeight - height) / 2)
+        let right = bounds.width - Metrics.trailingInset - Metrics.separatorGap - Metrics.separatorWidth
+        let numberX = right - columns.numberWidth
+        let timeWidth = max(0, numberX - columns.gap - Metrics.leadingInset)
+        for (row, label) in labels.enumerated() {
+            let y = bounds.height - CGFloat(row + 1) * rowHeight
+            guard y + rowHeight >= dirtyRect.minY, y <= dirtyRect.maxY else { continue }
+            if let timestamp = timestampText(label) {
+                let rect = NSRect(x: Metrics.leadingInset, y: y + inset, width: timeWidth, height: height)
+                (timestamp as NSString).draw(in: rect, withAttributes: attributes)
+            }
+            if settings.terminalLineNumbersEnabled, let number = label.number {
+                let rect = NSRect(x: numberX, y: y + inset, width: columns.numberWidth, height: height)
+                (number as NSString).draw(in: rect, withAttributes: row == highlightedRow ? active : attributes)
+            }
         }
     }
 
-    private static func timestampString(from date: Date, includeMilliseconds: Bool) -> String {
+    var highlightedNumberColor: NSColor {
+        StacioDesignSystem.resolvedColor(StacioDesignSystem.theme.accentColor, for: self)
+    }
+
+    private static let seconds = timestampFormatter(format: "HH:mm:ss")
+    private static let milliseconds = timestampFormatter(format: "HH:mm:ss.SSS")
+
+    private static func timestampFormatter(format: String) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = includeMilliseconds ? "HH:mm:ss.SSS" : "HH:mm:ss"
-        return "[\(formatter.string(from: date))]"
-    }
-
-    private static func sampleText(
-        settings: AppSettings,
-        rows: Int,
-        maximumLineNumber: Int?
-    ) -> String {
-        let count = max(maximumLineNumber ?? 0, max(1, min(max(rows, 24), 80)))
-        let digitCount = max(2, String(count).count)
-        let timestamp = settings.terminalTimestampMillisecondsEnabled ? "[88:88:88.888]" : "[88:88:88]"
-        let row = String(repeating: "8", count: digitCount)
-        switch (settings.terminalLineNumbersEnabled, settings.terminalTimestampsEnabled) {
-        case (true, true):
-            return "\(timestamp)  \(row)"
-        case (true, false):
-            return row
-        case (false, true):
-            return timestamp
-        case (false, false):
-            return ""
-        }
-    }
-
-    private static func paddedRowNumber(_ row: Int, digitCount: Int) -> String {
-        String(format: "%\(digitCount)d", row)
-    }
-
-    private static func isWrappedLine(_ line: BufferLine) -> Bool {
-        line.isWrapped
-    }
-
-    private static func lineInfoFont(for settings: AppSettings) -> NSFont {
-        TerminalAppearanceApplier.font(for: settings)
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "'['\(format)']'"
+        return formatter
     }
 
     private static func rowHeight(for terminalView: TerminalView, font: NSFont) -> CGFloat {
@@ -341,10 +392,8 @@ public final class TerminalLineInfoGutterView: NSView {
             return TerminalColorTheme.resolvedBuiltInTheme(id: settings.terminalBuiltInThemeID).foregroundColor.withAlphaComponent(0.48)
         case .custom:
             return (settings.customTerminalTheme?.foregroundColor ?? .secondaryLabelColor).withAlphaComponent(0.48)
-        case .system:
+        case .system, .light:
             return StacioDesignSystem.dynamicColor(.secondaryLabelColor, alpha: 0.78)
-        case .light:
-            return .secondaryLabelColor.withAlphaComponent(0.78)
         }
     }
 

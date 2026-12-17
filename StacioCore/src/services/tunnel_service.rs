@@ -2,10 +2,11 @@ use crate::domain::tunnel::{
     transition_tunnel_state, tunnel_requires_local_port_check, validate_tunnel_profile,
     TunnelError, TunnelProfile, TunnelState,
 };
+use crate::infrastructure::tunnel::bind_listeners;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
-use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_TUNNEL_AUTOMATIC_RECONNECT_ATTEMPTS: usize = 10;
 
@@ -47,6 +48,18 @@ pub trait ManagedTunnelWorker {
 struct ManagedTunnel<W> {
     profile: TunnelProfile,
     worker: W,
+    last_desktop_activity: Option<Instant>,
+}
+
+impl<W> ManagedTunnel<W> {
+    fn new(profile: TunnelProfile, worker: W) -> Self {
+        Self { profile, worker, last_desktop_activity: None }
+    }
+
+    fn desktop_active(&self) -> bool {
+        self.last_desktop_activity
+            .is_some_and(|time| time.elapsed() < Duration::from_millis(50))
+    }
 }
 
 struct PendingTunnelReconnect {
@@ -71,6 +84,9 @@ impl PendingTunnelReconnect {
 
 pub struct TunnelRuntimeManager<W: ManagedTunnelWorker> {
     workers: BTreeMap<String, ManagedTunnel<W>>,
+    // Desktop routes retain their listener while replacing the SSH worker.
+    desktop_listeners: BTreeMap<String, (TunnelProfile, Arc<TcpListener>)>,
+    retired_desktop_listeners: Vec<Weak<TcpListener>>,
     reconnecting: BTreeMap<String, PendingTunnelReconnect>,
     starting: BTreeMap<String, u64>,
     next_start_generation: u64,
@@ -81,6 +97,8 @@ impl<W: ManagedTunnelWorker> TunnelRuntimeManager<W> {
     pub fn new() -> Self {
         Self {
             workers: BTreeMap::new(),
+            desktop_listeners: BTreeMap::new(),
+            retired_desktop_listeners: Vec::new(),
             reconnecting: BTreeMap::new(),
             starting: BTreeMap::new(),
             next_start_generation: 0,
@@ -102,6 +120,48 @@ impl<W: ManagedTunnelWorker> TunnelRuntimeManager<W> {
 
     pub fn has_active_profile(&self, profile_id: &str) -> bool {
         self.workers.contains_key(profile_id)
+    }
+
+    pub(crate) fn reserve_desktop_listener(&mut self, profile: TunnelProfile, listener: TcpListener) {
+        self.desktop_listeners.insert(profile.id.clone(), (profile, Arc::new(listener)));
+    }
+
+    pub(crate) fn desktop_listener(&self, profile_id: &str) -> Option<&(TunnelProfile, Arc<TcpListener>)> {
+        self.desktop_listeners.get(profile_id)
+    }
+
+    pub(crate) fn has_pending_pump_work(&self) -> bool {
+        !self.workers.is_empty() || !self.desktop_listeners.is_empty() || !self.retired_desktop_listeners.is_empty()
+    }
+
+    /// Retain the port while an adapter can still dial it, but never let an
+    /// offline or retired listener queue connections for a future SSH worker.
+    pub(crate) fn reject_pending_desktop_clients(&mut self) {
+        for (id, (_, listener)) in &self.desktop_listeners {
+            if !self.workers.contains_key(id) {
+                let _ = Self::drain_desktop_backlog(listener);
+            }
+        }
+        self.retired_desktop_listeners.retain(|weak| {
+            let Some(listener) = weak.upgrade() else { return false };
+            let _ = Self::drain_desktop_backlog(&listener);
+            true
+        });
+    }
+
+    pub(crate) fn drain_desktop_backlog(listener: &TcpListener) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        // Bound time spent under the shared runtime lock, even if another
+        // local process keeps connecting faster than the queue can be drained.
+        for _ in 0..256 {
+            match listener.accept() {
+                Ok((stream, _)) => drop(stream),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::new(ErrorKind::WouldBlock, "desktop listener backlog still busy"))
     }
 
     /// Reserve a profile before doing network work outside the manager lock.
@@ -145,9 +205,10 @@ impl<W: ManagedTunnelWorker> TunnelRuntimeManager<W> {
                 message: "start_cancelled".to_string(),
             };
         }
+        self.starting.remove(&profile_id);
         self.reconnecting.remove(&profile_id);
         self.workers
-            .insert(profile_id.clone(), ManagedTunnel { profile, worker });
+            .insert(profile_id.clone(), ManagedTunnel::new(profile, worker));
         Self::running_status(profile_id)
     }
 
@@ -158,7 +219,7 @@ impl<W: ManagedTunnelWorker> TunnelRuntimeManager<W> {
         }
         self.reconnecting.remove(&profile_id);
         self.workers
-            .insert(profile_id.clone(), ManagedTunnel { profile, worker });
+            .insert(profile_id.clone(), ManagedTunnel::new(profile, worker));
         Self::running_status(profile_id)
     }
 
@@ -190,11 +251,20 @@ impl<W: ManagedTunnelWorker> TunnelRuntimeManager<W> {
         };
 
         match managed.worker.poll_once() {
-            Ok(tick) => Ok(TunnelRuntimeStatus {
-                profile_id,
-                state: TunnelState::Running,
-                message: tick.summary(),
-            }),
+            Ok(tick) => {
+                if (tick.accepted_connections > 0
+                    || tick.client_to_remote_bytes > 0
+                    || tick.remote_to_client_bytes > 0)
+                    && self.desktop_listeners.contains_key(&profile_id)
+                {
+                    managed.last_desktop_activity = Some(Instant::now());
+                }
+                Ok(TunnelRuntimeStatus {
+                    profile_id,
+                    state: TunnelState::Running,
+                    message: tick.summary(),
+                })
+            }
             Err(error) => {
                 let profile_id = managed.profile.id.clone();
                 self.workers.remove(&profile_id);
@@ -218,6 +288,23 @@ impl<W: ManagedTunnelWorker> TunnelRuntimeManager<W> {
         }
     }
 
+    // A VNC frame needs a round trip. Two 25 ms polls per update would
+    // throttle even a loopback desktop to 20 FPS. Only accelerate the
+    // dedicated desktop workers, and back off again after a quiet interval.
+    pub(crate) fn pump_desktops(&mut self) {
+        let ids: Vec<_> = self.workers.values()
+            .filter(|worker| worker.desktop_active())
+            .map(|worker| worker.profile.id.clone())
+            .collect();
+        for id in ids {
+            let _ = self.poll(id);
+        }
+    }
+
+    pub(crate) fn desktop_active(&self) -> bool {
+        self.workers.values().any(ManagedTunnel::desktop_active)
+    }
+
     pub fn poll_all(&mut self) -> Result<Vec<TunnelRuntimeStatus>, TunnelError> {
         let profile_ids = self.active_profile_ids();
         let mut statuses = Vec::with_capacity(profile_ids.len());
@@ -229,6 +316,13 @@ impl<W: ManagedTunnelWorker> TunnelRuntimeManager<W> {
 
     pub fn stop(&mut self, profile_id: String) -> Result<TunnelRuntimeStatus, TunnelError> {
         self.workers.remove(&profile_id);
+        if let Some((_, listener)) = self.desktop_listeners.remove(&profile_id) {
+            // A lease may outlive Stop while a native adapter is being launched.
+            // Keep rejecting on this socket until that adapter can no longer dial.
+            if Arc::strong_count(&listener) > 1 {
+                self.retired_desktop_listeners.push(Arc::downgrade(&listener));
+            }
+        }
         self.reconnecting.remove(&profile_id);
         self.starting.remove(&profile_id);
         Ok(TunnelRuntimeStatus {
@@ -371,15 +465,22 @@ pub fn stop_tunnel(state: TunnelState) -> Result<TunnelState, TunnelError> {
     transition_tunnel_state(state, "stop")
 }
 
+pub(crate) fn local_bind_error(error: std::io::Error) -> TunnelError {
+    match error.kind() {
+        std::io::ErrorKind::AddrInUse => TunnelError::LocalPortInUse,
+        _ => TunnelError::LocalBindFailed,
+    }
+}
+
 pub fn check_tunnel_local_port_available(profile: TunnelProfile) -> Result<(), TunnelError> {
     validate_tunnel_profile(profile.clone())?;
     if !tunnel_requires_local_port_check(&profile) {
         return Ok(());
     }
 
-    TcpListener::bind((profile.local_host.as_str(), profile.local_port))
+    bind_listeners(&profile.local_host, profile.local_port)
         .map(|_| ())
-        .map_err(|_| TunnelError::LocalPortInUse)
+        .map_err(local_bind_error)
 }
 
 #[cfg(test)]
@@ -397,6 +498,41 @@ mod tunnel_port_preflight_tests {
             remote_host: "127.0.0.1".to_string(),
             remote_port: 5432,
         }
+    }
+
+    #[test]
+    fn localhost_cannot_fall_back_to_other_family_when_a_loopback_port_is_taken() {
+        use crate::infrastructure::tunnel::libssh2_channel::TcpTunnelClientAcceptor;
+        use std::net::ToSocketAddrs;
+        let addresses: std::collections::BTreeSet<_> =
+            ("localhost", 0).to_socket_addrs().unwrap().collect();
+        for address in addresses {
+            let occupied = TcpListener::bind(address).unwrap();
+            let port = occupied.local_addr().unwrap().port();
+            let mut target = profile(TunnelKind::Dynamic, port);
+            target.local_host = "localhost".into();
+            assert_eq!(
+                check_tunnel_local_port_available(target),
+                Err(TunnelError::LocalPortInUse)
+            );
+            assert_eq!(
+                TcpTunnelClientAcceptor::bind("localhost", port)
+                    .err()
+                    .unwrap()
+                    .kind(),
+                std::io::ErrorKind::AddrInUse
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_listen_address_is_not_a_port_collision() {
+        let mut profile = profile(TunnelKind::Local, 12345);
+        profile.local_host = "192.0.2.254".to_string();
+        assert_eq!(
+            check_tunnel_local_port_available(profile),
+            Err(TunnelError::LocalBindFailed)
+        );
     }
 
     #[test]
@@ -470,6 +606,39 @@ mod tunnel_runtime_manager_tests {
     }
 
     #[test]
+    fn desktop_pump_only_accelerates_dedicated_routes_while_transferring() {
+        let mut manager = TunnelRuntimeManager::new();
+        let traffic = TunnelRuntimeTick {
+            remote_to_client_bytes: 42,
+            ..Default::default()
+        };
+        let regular = profile();
+        manager.register(regular.clone(), FakeManagedTunnelWorker::with_ticks(vec![traffic; 2]));
+        for id in ["active", "idle"] {
+            let desktop = TunnelProfile { id: id.into(), ..profile() };
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            manager.reserve_desktop_listener(desktop.clone(), listener);
+            manager.register(desktop, FakeManagedTunnelWorker::with_ticks(vec![
+                TunnelRuntimeTick::default(),
+                traffic,
+                TunnelRuntimeTick { active_connections: 1, ..Default::default() },
+            ]));
+        }
+        manager.poll_all().unwrap();
+        assert!(!manager.desktop_active());
+        manager.poll("active".into()).unwrap();
+        assert!(manager.desktop_active());
+        manager.pump_desktops();
+        assert!(manager.workers["active"].worker.ticks.is_empty());
+        manager.workers.get_mut("active").unwrap().last_desktop_activity =
+            Some(Instant::now() - Duration::from_millis(80));
+        assert!(!manager.desktop_active());
+        for id in [regular.id, "idle".into()] {
+            assert!(manager.poll(id).unwrap().message.contains("remote_to_client_bytes=42"));
+        }
+    }
+
+    #[test]
     fn manager_stop_removes_worker_and_returns_stopped_status() {
         let mut manager: TunnelRuntimeManager<FakeManagedTunnelWorker> =
             TunnelRuntimeManager::new();
@@ -514,6 +683,31 @@ mod tunnel_runtime_manager_tests {
         assert_eq!(completed.state, TunnelState::Stopped);
         assert_eq!(completed.message, "start_cancelled");
         assert_eq!(manager.active_count(), 0);
+    }
+
+    #[test]
+    fn completed_handshake_can_reconnect_after_worker_disconnects() {
+        let mut manager = TunnelRuntimeManager::new();
+        let id = profile().id;
+        let generation = manager.reserve_start(&id).unwrap();
+        manager.complete_start(
+            profile(),
+            FakeManagedTunnelWorker::with_errors(vec![TunnelError::SshFailed]),
+            generation,
+        );
+        manager.poll_all().unwrap();
+        assert!(manager
+            .poll(id.clone())
+            .unwrap()
+            .message
+            .starts_with("reconnecting"));
+        let replacement = manager.reserve_start(&id).expect("replacement handshake");
+        assert_eq!(
+            manager
+                .complete_start(profile(), FakeManagedTunnelWorker::new(), replacement)
+                .state,
+            TunnelState::Running
+        );
     }
 
     #[test]

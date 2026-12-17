@@ -27,6 +27,9 @@ compile_error!(
 #[cfg(any(feature = "stub", feature = "native-tls", feature = "rustls-no-provider"))]
 pub use impl_::{TlsStream, negotiated, upgrade};
 
+#[cfg(feature = "rustls-no-provider")]
+pub use impl_::{TlsFailure, upgrade_with_pin};
+
 /// TLS parameters negotiated during the handshake, to the extent the active
 /// backend exposes them.
 ///

@@ -195,16 +195,22 @@ extension TerminalView {
     {
         resetCaches()
         self.cellDimension = computeFontDimensions ()
+        #if os(macOS)
+        // Changing a font or line spacing is a layout change. The public resize
+        // helper issues DECSTR, which would also reset an editor's cursor modes.
+        updateCaretView()
+        if frame.width > 0 && frame.height > 0 {
+            _ = processSizeChange(newSize: frame.size)
+            updateCursorPosition()
+        }
+        needsDisplay = true
+        #else
         if (frame.width > 0) && (frame.height > 0) {
             let newCols = Int(frame.width / cellDimension.width)
             let newRows = Int(frame.height / cellDimension.height)
             resize(cols: newCols, rows: newRows)
         }
         updateCaretView()
-        
-        #if os(macOS)
-        needsDisplay = true
-        #else
         setNeedsDisplay(frame)
         #endif
     }
@@ -1977,6 +1983,20 @@ extension TerminalView {
     }
 
 #if canImport(MetalKit)
+    #if os(macOS)
+    /// Keep a cursor-dependent AppKit accessory and the Metal drawable in one
+    /// frame. Request the corresponding draw even outside the input echo window.
+    public func synchronizeMetalPresentation(_ enabled: Bool, cursorChanged: Bool) {
+        guard let metalView else { return }
+        if metalView.presentsWithTransaction != enabled {
+            metalView.presentsWithTransaction = enabled
+        }
+        if enabled && cursorChanged && !terminal.synchronizedOutputActive {
+            requestMetalDisplay()
+        }
+    }
+    #endif
+
     func requestMetalDisplay() {
         guard let metalView = metalView else {
             return

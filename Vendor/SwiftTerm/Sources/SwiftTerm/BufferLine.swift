@@ -40,6 +40,10 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// changes without diffing individual cells.
     public private(set) var generation: UInt64 = 0
 
+    /// Last reuse of this storage for a fresh line. Ordinary edits, resizes and
+    /// reflow can also change generation, but do not start a new line lifetime.
+    public private(set) var lastClearGeneration: UInt64 = 0
+
     @inline(__always)
     private func bump() { generation &+= 1 }
 
@@ -124,6 +128,7 @@ public final class BufferLine: CustomDebugStringConvertible {
         data.update(repeating: empty)
         images = nil
         bump()
+        lastClearGeneration = generation
     }
     /// Test whether contains any chars.
     public func hasContent (index: Int) -> Bool {

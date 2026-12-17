@@ -371,15 +371,18 @@ final class StacioApplicationTests: XCTestCase {
     func testApplicationShouldAskBeforeTerminatingWithRunningTunnelsAndCancelWhenUserDeclines() {
         let workbench = FakeWorkbenchWindowController(hasRunningTunnels: true)
         let confirmation = RecordingRunningTunnelTerminationConfirmation(shouldTerminate: false)
+        let updater = RecordingSparkleUpdateChecker()
         let delegate = AppDelegate(
             factory: { workbench },
-            runningTunnelTerminationConfirmation: confirmation
+            runningTunnelTerminationConfirmation: confirmation,
+            sparkleUpdateChecker: updater
         )
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
 
         let reply = delegate.applicationShouldTerminate(NSApplication.shared)
 
         XCTAssertEqual(reply, .terminateCancel)
+        XCTAssertEqual(updater.cancelledTerminations, 1)
         XCTAssertEqual(confirmation.requestedCounts, [1])
         XCTAssertEqual(workbench.prepareForTerminationCount, 0)
     }
@@ -460,13 +463,14 @@ final class StacioApplicationTests: XCTestCase {
 
     func testApplicationRepliesExactlyOnceAfterDeferredWorkbenchTerminationIsCanceled() {
         let workbench = DeferredTerminationWorkbenchWindowController()
+        let updater = RecordingSparkleUpdateChecker()
         var replies: [Bool] = []
         let delegate = AppDelegate(
             factory: { workbench },
             runningTunnelTerminationConfirmation: RecordingRunningTunnelTerminationConfirmation(
                 shouldTerminate: true
             ),
-            sparkleUpdateChecker: RecordingSparkleUpdateChecker(),
+            sparkleUpdateChecker: updater,
             terminationReply: { _, shouldTerminate in
                 replies.append(shouldTerminate)
             }
@@ -474,9 +478,11 @@ final class StacioApplicationTests: XCTestCase {
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
 
         XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        XCTAssertEqual(updater.cancelledTerminations, 0)
         workbench.resolveTermination(false)
         workbench.resolveTermination(true)
 
+        XCTAssertEqual(updater.cancelledTerminations, 1)
         XCTAssertEqual(replies, [false])
         XCTAssertEqual(workbench.prepareForTerminationCount, 1)
     }
@@ -762,6 +768,10 @@ final class StacioApplicationTests: XCTestCase {
             installedUpdateReleaseNotesPresenter: presenter
         )
 
+        delegate.presentInstalledUpdateReleaseNotesIfNeeded(currentVersion: "0.14.0", build: "49")
+        XCTAssertTrue(presenter.presentedVersions.isEmpty)
+        XCTAssertNotNil(store.pendingNotesMatching(version: "0.14.0", build: "50"))
+
         delegate.presentInstalledUpdateReleaseNotesIfNeeded(currentVersion: "0.14.0", build: "50")
 
         XCTAssertEqual(presenter.presentedVersions, ["0.14.0"])
@@ -783,7 +793,10 @@ final class StacioApplicationTests: XCTestCase {
             .joined(separator: "\n")
         let presenter = AppKitInstalledUpdateReleaseNotesPresenter()
 
-        let alert = presenter.makeAlert(version: "0.14.0", releaseNotes: releaseNotes)
+        let alert = presenter.makeAlert(
+            version: "0.14.0", releaseNotes: releaseNotes,
+            visibleFrame: NSRect(x: 0, y: 0, width: 1280, height: 720)
+        )
         alert.layout()
 
         XCTAssertEqual(alert.messageText, "Stacio 已更新到 0.14.0")
@@ -804,6 +817,32 @@ final class StacioApplicationTests: XCTestCase {
         XCTAssertFalse(textView.string.contains("## 更新内容"))
         XCTAssertTrue(textView.string.contains("更新内容 80"))
         XCTAssertGreaterThan(textView.frame.height, scrollView.contentSize.height)
+    }
+
+    func testInstalledUpdateReleaseNotesKeepDismissButtonVisibleOnSmallScreen() throws {
+        let screen = NSRect(x: -512, y: 24, width: 512, height: 400)
+        let alert = AppKitInstalledUpdateReleaseNotesPresenter().makeAlert(
+            version: "0.15.4",
+            releaseNotes: (1...150).map { "- 第 \($0) 条更新说明" }.joined(separator: "\n"),
+            visibleFrame: screen
+        )
+        alert.layout()
+        XCTAssertLessThanOrEqual(alert.window.frame.width, screen.width)
+        XCTAssertLessThanOrEqual(alert.window.frame.height, screen.height)
+        let content = try XCTUnwrap(alert.window.contentView)
+        let button = try XCTUnwrap(alert.buttons.first)
+        XCTAssertEqual(button.title, L10n.Common.ok)
+        XCTAssertTrue(button.isEnabled)
+        XCTAssertFalse(button.isHiddenOrHasHiddenAncestor)
+        let buttonRect = button.convert(button.bounds, to: content)
+        XCTAssertTrue(content.bounds.contains(buttonRect))
+        let scroll = try XCTUnwrap(alert.accessoryView as? NSScrollView)
+        XCTAssertFalse(buttonRect.intersects(scroll.convert(scroll.bounds, to: content)))
+        let text = try XCTUnwrap(scroll.documentView as? NSTextView)
+        XCTAssertTrue(text.string.contains("第 150 条更新说明"))
+        text.scrollToEndOfDocument(nil)
+        XCTAssertGreaterThan(scroll.contentView.bounds.minY, 0)
+        XCTAssertEqual(button.convert(button.bounds, to: content), buttonRect)
     }
 
     func testSparkleUpdatePromptOnlyTreatsBackendNewerVersionOrBuildAsAvailable() {
@@ -1026,7 +1065,11 @@ private extension NSView {
     }
 }
 
-private final class RecordingSparkleUpdateChecker: SparkleUpdateChecking, SparkleAvailableUpdateNotifying {
+private final class RecordingSparkleUpdateChecker: SparkleUpdateChecking, SparkleAvailableUpdateNotifying, SparkleUpdateTerminationProtecting {
+    var cancelledTerminations = 0
+    func prepareForApplicationTermination() -> Bool { true }
+    func applicationTerminationWasCancelled() { cancelledTerminations += 1 }
+
     var senderDescriptions: [String] = []
     var manualStates: [SparkleManualUpdateCheckState] = []
     var onAvailableUpdate: ((SparkleUpdatePromptInfo) -> Void)?

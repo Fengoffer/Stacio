@@ -31,22 +31,24 @@ final class TunnelsViewControllerTests: XCTestCase {
         XCTAssertEqual(controller.tunnelCount, 2)
         XCTAssertEqual(controller.tableView.numberOfRows, 2)
         XCTAssertNotNil(controller.tableView.enclosingScrollView)
-        XCTAssertEqual(controller.tableView.tableColumns.map(\.title), ["类型", "本地", "远端", "状态", "详情", "操作"])
-        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 0), "本地")
+        XCTAssertEqual(controller.tableView.tableColumns.map(\.title), ["名称", "监听端点", "目标端点", "状态", "连接详情", "操作"])
+        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 0), "local")
         XCTAssertEqual(controller.tableView.viewText(atColumn: 1, row: 0), "127.0.0.1:15432")
         XCTAssertEqual(controller.tableView.viewText(atColumn: 2, row: 0), "db.internal:5432")
         XCTAssertEqual(controller.tableView.viewText(atColumn: 2, row: 1), "由 SOCKS 客户端指定")
         XCTAssertEqual(controller.tableView.viewText(atColumn: 3, row: 0), "已停止")
         XCTAssertEqual(controller.tableView.viewText(atColumn: 4, row: 1), "就绪")
+        XCTAssertTrue(controller.visibleTextSnapshot.contains("来源 · 未关联"))
+        XCTAssertTrue(controller.visibleTextSnapshot.contains("SSH · 未绑定"))
         XCTAssertEqual(controller.tunnelTrafficTextsForTesting, ["—", "—"])
         XCTAssertEqual(controller.tunnelStatusIndicatorStyleNamesForTesting, ["stopped", "stopped"])
-        XCTAssertEqual(controller.engineSummaryText, "内置 SSH 隧道")
+        XCTAssertEqual(controller.engineSummaryText, "端口转发与远程桌面")
         XCTAssertFalse(controller.visibleTextSnapshot.localizedCaseInsensitiveContains("system ssh"))
         XCTAssertFalse(controller.visibleTextSnapshot.localizedCaseInsensitiveContains("OpenSSH"))
         XCTAssertFalse(controller.visibleTextSnapshot.localizedCaseInsensitiveContains("SFTP"))
     }
 
-    func testTunnelActionHelperClicksTheRenderedTableCellButton() {
+    func testTunnelActionHelperUsesTheRenderedNativeSwitch() {
         let bridge = RecordingTunnelRuntimeBridge()
         let controller = TunnelsViewController(runtimeBridge: bridge)
         controller.loadView()
@@ -61,9 +63,13 @@ final class TunnelsViewControllerTests: XCTestCase {
             )
         ])
 
-        let button = controller.tunnelActionButtonForTesting(at: 0)
-        XCTAssertEqual(button?.accessibilityLabel(), "启动隧道")
-        XCTAssertTrue(button?.target === controller)
+        let toggle = controller.tunnelActionSwitchForTesting(at: 0)
+        XCTAssertEqual(toggle?.accessibilityLabel(), "启动隧道")
+        XCTAssertEqual(toggle?.state, .off)
+        XCTAssertTrue(toggle?.target === controller)
+        let moreButton = controller.tunnelActionButtonForTesting(at: 0)
+        XCTAssertEqual(moreButton?.accessibilityLabel(), "更多操作")
+        XCTAssertTrue(moreButton?.target === controller)
 
         controller.performTunnelActionForTesting(at: 0)
 
@@ -76,7 +82,7 @@ final class TunnelsViewControllerTests: XCTestCase {
 
         XCTAssertEqual(controller.tunnelCount, 0)
         XCTAssertEqual(controller.tableView.accessibilityIdentifier(), "Stacio.Tunnels.table")
-        XCTAssertEqual(controller.tableView.accessibilityLabel(), "SSH 隧道")
+        XCTAssertEqual(controller.tableView.accessibilityLabel(), "全局隧道列表")
         XCTAssertTrue(controller.visibleTextSnapshot.contains("暂无隧道"))
     }
 
@@ -97,8 +103,9 @@ final class TunnelsViewControllerTests: XCTestCase {
 
         XCTAssertEqual(store.events, ["list"])
         XCTAssertEqual(controller.tunnelCount, 1)
-        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 0), "远端")
-        XCTAssertEqual(controller.tableView.viewText(atColumn: 2, row: 0), "0.0.0.0:19000")
+        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 0), "persisted")
+        XCTAssertEqual(controller.tableView.viewText(atColumn: 1, row: 0), "0.0.0.0:19000")
+        XCTAssertEqual(controller.tableView.viewText(atColumn: 2, row: 0), "127.0.0.1:15432")
     }
 
     func testTunnelProfileReloadDeduplicatesLegacyProfileIDs() {
@@ -124,7 +131,7 @@ final class TunnelsViewControllerTests: XCTestCase {
         controller.setTunnelProfiles([first, duplicate])
 
         XCTAssertEqual(controller.tunnelCount, 1)
-        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 0), "本地")
+        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 0), "duplicate")
         XCTAssertEqual(controller.tableView.viewText(atColumn: 1, row: 0), "127.0.0.1:15432")
     }
 
@@ -184,6 +191,11 @@ final class TunnelsViewControllerTests: XCTestCase {
             let total = table.tableColumns.reduce(CGFloat(0)) { $0 + $1.width }
             XCTAssertFalse(scroll.hasHorizontalScroller)
             XCTAssertEqual(total, scroll.contentView.bounds.width, accuracy: 1, "width=\(width)")
+            XCTAssertGreaterThanOrEqual(table.tableColumns[5].width, 70, "action column width=\(width)")
+            let menuButton = try XCTUnwrap(controller.tunnelActionButtonForTesting(at: 0))
+            let buttonRect = menuButton.convert(menuButton.bounds, to: scroll.contentView)
+            XCTAssertTrue(scroll.contentView.bounds.contains(buttonRect), "width=\(width), menu=\(buttonRect)")
+            XCTAssertGreaterThanOrEqual(buttonRect.width, 23)
             if width >= 500 {
                 var centers: [CGFloat] = []
                 for column in 0...4 {
@@ -191,7 +203,7 @@ final class TunnelsViewControllerTests: XCTestCase {
                     cell.layoutSubtreeIfNeeded()
                     let field = try XCTUnwrap(cell.textField)
                     centers.append(field.convert(field.bounds, to: table).midY)
-                    if column != 4 {
+                    if column != 3 && column != 4 {
                         XCTAssertGreaterThanOrEqual(field.frame.width + 1, field.intrinsicContentSize.width,
                                                     "column=\(column) width=\(width)")
                     }
@@ -255,6 +267,440 @@ final class TunnelsViewControllerTests: XCTestCase {
         XCTAssertEqual(controller.tunnelStatusIndicatorStyleNamesForTesting, ["running"])
     }
 
+    func testQuickAddPortConflictCanSaveWithoutStartingAndKeepsSessionAttribution() {
+        let store = RecordingTunnelProfileStore()
+        let bridge = RecordingTunnelRuntimeBridge(portCheckError: TunnelError.LocalPortInUse)
+        let presenter = RecordingTunnelLocalPortConflictPresenter(saveWithoutStarting: true)
+        let endpointStore = RecordingTunnelEndpointSessionStore(rootSessions: [
+            savedSession(id: "session_origin", name: "My NAS", protocol: "ssh", host: "nas.example.com", port: 22)
+        ])
+        let controller = TunnelsViewController(
+            runtimeBridge: bridge,
+            profileStore: store,
+            endpointSessionStore: endpointStore,
+            originSessionIDProvider: { "session_origin" },
+            portConflictPresenter: presenter
+        )
+
+        controller.performQuickAddTunnelForTesting(
+            kind: .local,
+            localPort: "18080",
+            target: "app.internal:8080",
+            remark: "API"
+        )
+
+        XCTAssertEqual(store.records.map(\.sessionId), ["session_origin"])
+        XCTAssertEqual(store.records.map(\.endpointSessionId), ["session_origin"])
+        XCTAssertEqual(presenter.savePromptProfileIDs, ["tun_api"])
+        XCTAssertTrue(presenter.blockedProfileIDs.isEmpty)
+        XCTAssertTrue(bridge.startedProfiles.isEmpty)
+        XCTAssertEqual(controller.tableView.viewText(atColumn: 3, row: 0), "已停止")
+        XCTAssertTrue(controller.visibleTextSnapshot.contains("来源 · My NAS"))
+        XCTAssertTrue(controller.visibleTextSnapshot.contains("SSH · My NAS"))
+    }
+
+    func testQuickAddFromDesktopPrefillsTheTargetAndGatewayAndRequiresAChoiceWhenMissing() throws {
+        let desktop = savedSession(id: "desktop", name: "Desktop", protocol: "rdp", host: "2001:db8::1", port: 3389)
+        let gateway = try XCTUnwrap(TunnelEndpointSession(session:
+            savedSession(id: "gateway", name: "Gateway", protocol: "ssh", host: "gateway.example", port: 22)))
+        for preferred in [gateway.id, "deleted-gateway"] {
+            let controller = TunnelQuickAddViewController(existingProfiles: [], desktop: desktop,
+                gateways: [gateway], preferredGatewayID: preferred)
+            let view = controller.view
+            let picker = try XCTUnwrap(view.firstSubview(withIdentifier: "Stacio.Tunnels.quickAdd.gateway") as? NSPopUpButton)
+            let target = try XCTUnwrap(view.firstSubview(withIdentifier: "Stacio.Tunnels.quickAdd.target") as? NSTextField)
+            let localPort = try XCTUnwrap(view.firstSubview(withIdentifier: "Stacio.Tunnels.quickAdd.localPort") as? NSTextField)
+            let create = try XCTUnwrap(view.firstSubview(withIdentifier: "Stacio.Tunnels.quickAdd.create") as? NSButton)
+            var submitted: TunnelProfileEditResult?
+            controller.onCreate = { submitted = $0 }
+            XCTAssertEqual(target.stringValue, "[2001:db8::1]:3389")
+            localPort.stringValue = "13389"
+            if preferred == gateway.id {
+                XCTAssertEqual(picker.selectedItem?.representedObject as? String, gateway.id)
+            } else {
+                create.performClick(nil)
+                XCTAssertNil(submitted)
+                picker.selectItem(at: 1)
+            }
+            create.performClick(nil)
+            XCTAssertEqual(submitted?.endpointSessionID, gateway.id)
+            XCTAssertEqual(submitted?.profile.remotePort, 3389)
+        }
+    }
+
+    func testQuickAddKeepsLocalDesktopTargetSeparateFromTheRemoteListenAddress() throws {
+        let desktop = savedSession(id: "desktop", name: "Desktop", protocol: "rdp", host: "desktop.example", port: 3389)
+        let gateway = try XCTUnwrap(TunnelEndpointSession(session:
+            savedSession(id: "gateway", name: "Gateway", protocol: "ssh", host: "gateway.example", port: 22)))
+        let controller = TunnelQuickAddViewController(existingProfiles: [], desktop: desktop,
+            gateways: [gateway], preferredGatewayID: gateway.id)
+        let view = controller.view
+        let kind = try XCTUnwrap(view.firstSubview(withIdentifier: "Stacio.Tunnels.quickAdd.kind") as? NSPopUpButton)
+        let target = try XCTUnwrap(view.firstSubview(withIdentifier: "Stacio.Tunnels.quickAdd.target") as? NSTextField)
+        let localPort = try XCTUnwrap(view.firstSubview(withIdentifier: "Stacio.Tunnels.quickAdd.localPort") as? NSTextField)
+        let create = try XCTUnwrap(view.firstSubview(withIdentifier: "Stacio.Tunnels.quickAdd.create") as? NSButton)
+        var submitted: TunnelProfileEditResult?
+        controller.onCreate = { submitted = $0 }
+        localPort.stringValue = "13389"
+        func select(_ index: Int) {
+            kind.selectItem(at: index)
+            kind.sendAction(kind.action, to: kind.target)
+        }
+        XCTAssertEqual(target.stringValue, "desktop.example:3389")
+        select(1)
+        XCTAssertTrue(target.stringValue.isEmpty)
+        create.performClick(nil)
+        XCTAssertNil(submitted, "Reverse forwarding must require its own listen address")
+        target.stringValue = "127.0.0.1:23389"
+        select(2)
+        XCTAssertFalse(target.isEnabled)
+        select(0)
+        XCTAssertEqual(target.stringValue, "desktop.example:3389")
+        select(1)
+        XCTAssertEqual(target.stringValue, "127.0.0.1:23389")
+        create.performClick(nil)
+        XCTAssertEqual(submitted?.endpointSessionID, gateway.id)
+        XCTAssertEqual(submitted?.profile.kind, .remote)
+        XCTAssertEqual(submitted?.profile.remotePort, 23389)
+    }
+
+    func testStartingTunnelWithOccupiedLocalPortShowsWarningAndDoesNotStart() {
+        let bridge = RecordingTunnelRuntimeBridge(portCheckError: TunnelError.LocalPortInUse)
+        let presenter = RecordingTunnelLocalPortConflictPresenter(saveWithoutStarting: false)
+        let controller = TunnelsViewController(runtimeBridge: bridge, portConflictPresenter: presenter)
+        controller.loadView()
+        controller.setTunnelProfiles([TunnelProfile(
+            id: "tun_port_conflict",
+            kind: .local,
+            localHost: "127.0.0.1",
+            localPort: 18080,
+            remoteHost: "app.internal",
+            remotePort: 8080
+        )])
+
+        controller.performTunnelActionDirectlyForTesting(at: 0)
+
+        XCTAssertEqual(presenter.blockedProfileIDs, ["tun_port_conflict"])
+        XCTAssertTrue(bridge.startedProfiles.isEmpty)
+        XCTAssertEqual(controller.tableView.viewText(atColumn: 3, row: 0), "已停止")
+    }
+
+    func testRemoteTunnelDoesNotRunLocalPortPreflight() {
+        let bridge = RecordingTunnelRuntimeBridge(portCheckError: TunnelError.LocalPortInUse)
+        let controller = TunnelsViewController(runtimeBridge: bridge)
+        controller.loadView()
+        controller.setTunnelProfiles([TunnelProfile(
+            id: "tun_remote_no_local_bind",
+            kind: .remote,
+            localHost: "127.0.0.1",
+            localPort: 18080,
+            remoteHost: "0.0.0.0",
+            remotePort: 18080
+        )])
+
+        controller.performTunnelActionDirectlyForTesting(at: 0)
+
+        XCTAssertTrue(bridge.checkedProfiles.isEmpty)
+        XCTAssertEqual(bridge.startedProfiles.map(\.id), ["tun_remote_no_local_bind"])
+    }
+
+    func testDesktopRouteFingerprintTracksSavedJumpsAndRejectsAnEditedDesktopBeforeAuthentication() throws {
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        defer { try? FileManager.default.removeItem(atPath: db) }
+        let store = CoreBridgeSessionSidebarStore(databasePath: db)
+        let folder = try store.createFolder(parentID: nil, name: "Nested")
+        func save(_ name: String, _ kind: String, _ port: UInt32, config: String? = nil) throws -> SessionRecord {
+            try store.createSession(SessionDraft(folderId: folder.id, name: name, protocol: kind,
+                host: name + ".test", port: port, username: "dev", privateKeyPath: nil,
+                credentialId: nil, tags: [], configJson: config))
+        }
+        let jump = try save("jump", "ssh", 22)
+        let gateway = try save("gateway", "ssh", 22, config: #"{"proxyJump":{"mode":"session","sessionId":"\#(jump.id)"}}"#)
+        let desktop = try save("owner", "rdp", 3389, config: #"{"desktopGatewayID":"\#(gateway.id)"}"#)
+        _ = try save("direct", "vnc", 5900)
+        let builder = RecordingEndpointTunnelContextBuilder()
+        let bridge = CoreBridgeTunnelRuntimeBridge(endpointSessionResolver: StoredTunnelEndpointSessionResolver(store: store),
+            endpointContextBuilder: builder, databasePathProvider: { db })
+        let records = try CoreBridgeTunnelProfileStore(databasePath: db).listProfileRecords()
+        XCTAssertEqual(records.map(\.sessionId), [desktop.id])
+        XCTAssertTrue(try CoreBridgeTunnelProfileStore(databasePath: db, sessionID: gateway.id).listProfileRecords().isEmpty)
+        let route = try XCTUnwrap(records.first)
+        let initial = try XCTUnwrap(bridge.desktopGatewayFingerprint(for: route))
+        func edit(_ id: String, host: String) throws {
+            _ = try store.updateSession(id: id, update: SessionUpdate(name: nil, protocol: nil, folderId: nil,
+                host: host, port: nil, username: nil, privateKeyPath: nil, credentialId: nil, tags: nil, configJson: nil))
+        }
+        try edit(jump.id, host: "edited.test")
+        XCTAssertThrowsError(try bridge.resolveDesktopContext(for: route, expectedGateway: initial))
+        XCTAssertTrue(builder.configs.isEmpty)
+        let updated = try XCTUnwrap(bridge.desktopGatewayFingerprint(for: route))
+        _ = try bridge.resolveDesktopContext(for: route, expectedGateway: updated)
+        XCTAssertEqual(builder.resolvedJumpHosts, ["edited.test"])
+        try edit(desktop.id, host: "new-target.test")
+        XCTAssertThrowsError(try bridge.resolveDesktopContext(for: route, expectedGateway: updated))
+        XCTAssertEqual(builder.configs.count, 1)
+    }
+
+    func testDesktopNeverRedialsAChangedGatewayOrUsesAStaleAuthenticationResult() async throws {
+        let profile = TunnelProfile(id: DesktopSessionRoute.profileID(sessionID: "desktop", databasePath: "/tmp/test"),
+            kind: .local, localHost: "127.0.0.1", localPort: 0, remoteHost: "private.desktop", remotePort: 3389)
+        let record = TunnelProfileRecord(profile: profile, sessionId: "desktop", endpointSessionId: "gateway")
+        for duringAuthentication in [false, true] {
+            let coordinator = TunnelRuntimeCoordinator(pollInterval: 60, retryDelay: { _ in 0.005 })
+            let bridge = RetryingTunnelRuntimeBridge(failuresBeforeSuccess: duringAuthentication ? 0 : 1)
+            bridge.changeGatewayDuringAuthentication = duringAuthentication
+            bridge.changeGatewayOnFailure = !duringAuthentication
+            _ = try coordinator.start(record: record, bridge: bridge)
+            try await waitForTunnelAsync { coordinator.status(profileID: profile.id)?.state != .starting }
+            XCTAssertEqual(coordinator.status(profileID: profile.id)?.state, .failed)
+            XCTAssertEqual(bridge.startAttempts, duringAuthentication ? 0 : 1)
+            XCTAssertEqual(bridge.resolutions, 1, "A changed route must be rejected before requesting another credential")
+            XCTAssertEqual(bridge.stops, 1, "A stale listener must be retired")
+            coordinator.remove(profileID: profile.id)
+        }
+    }
+
+    func testTunnelRuntimeCoordinatorRetriesPastTenAttemptsAndManualStopCancelsRetry() async throws {
+        let context = TunnelLiveSessionContext(
+            config: SshConnectionConfig(
+                host: "jump.example.com",
+                port: 2222,
+                username: "ops",
+                authMethod: .agent,
+                connectTimeoutMs: 10_000
+            ),
+            secret: .agent,
+            expectedFingerprintSHA256: "SHA256:test"
+        )
+        let bridge = RetryingTunnelRuntimeBridge(failuresBeforeSuccess: 11, liveSessionContext: context)
+        let coordinator = TunnelRuntimeCoordinator(pollInterval: 60, retryDelay: { _ in 0.005 })
+        let profile = TunnelProfile(
+            id: "tun_long_retry",
+            kind: .local,
+            localHost: "127.0.0.1",
+            localPort: 18080,
+            remoteHost: "app.internal",
+            remotePort: 8080
+        )
+        let record = TunnelProfileRecord(profile: profile, sessionId: "source", endpointSessionId: "endpoint")
+
+        let initial = try coordinator.start(record: record, bridge: bridge)
+        XCTAssertEqual(initial.state, .starting)
+
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        XCTAssertEqual(bridge.startAttempts, 12)
+        XCTAssertEqual(coordinator.status(profileID: profile.id)?.state, .running)
+        XCTAssertEqual(coordinator.endpointIdentity(profileID: profile.id), "ops@jump.example.com:2222")
+        _ = try coordinator.stop(record: record, state: .running, bridge: bridge)
+        XCTAssertNil(coordinator.status(profileID: profile.id))
+
+        bridge.failuresBeforeSuccess = Int.max
+        let pendingProfile = TunnelProfile(
+            id: "tun_cancel_retry",
+            kind: .local,
+            localHost: "127.0.0.1",
+            localPort: 18081,
+            remoteHost: "app.internal",
+            remotePort: 8080
+        )
+        let pendingRecord = TunnelProfileRecord(profile: pendingProfile, sessionId: nil, endpointSessionId: nil)
+        _ = try coordinator.start(record: pendingRecord, bridge: bridge)
+        try await waitForTunnelAsync { coordinator.status(profileID: pendingProfile.id)?.message.hasPrefix("重连中") == true }
+        let attemptsAtStop = bridge.startAttempts
+        _ = try coordinator.stop(record: pendingRecord, state: .starting, bridge: bridge)
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        XCTAssertEqual(bridge.startAttempts, attemptsAtStop)
+        XCTAssertNil(coordinator.status(profileID: pendingProfile.id))
+    }
+
+    func testTunnelRuntimeCoordinatorStopsRetryingWhenLocalPortBecomesOccupied() async throws {
+        let bridge = RetryingTunnelRuntimeBridge(failuresBeforeSuccess: 1, conflictAfterRetries: true)
+        let coordinator = TunnelRuntimeCoordinator(pollInterval: 60, retryDelay: { _ in 0.005 })
+        let profile = TunnelProfile(
+            id: "tun_retry_port_conflict",
+            kind: .local,
+            localHost: "127.0.0.1",
+            localPort: 18082,
+            remoteHost: "app.internal",
+            remotePort: 8080
+        )
+        let record = TunnelProfileRecord(profile: profile, sessionId: nil, endpointSessionId: nil)
+
+        _ = try coordinator.start(record: record, bridge: bridge)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        coordinator.pollNow()
+
+        XCTAssertEqual(bridge.startAttempts, 2)
+        XCTAssertEqual(coordinator.status(profileID: profile.id)?.state, .failed)
+        XCTAssertTrue(coordinator.status(profileID: profile.id)?.message.contains("本地端口已被占用") == true)
+        _ = try coordinator.stop(record: record, state: .failed, bridge: bridge)
+    }
+
+    func testStoppingABlockedHandshakeIgnoresItsLateResultAndCanRestart() async throws {
+        let context = TunnelLiveSessionContext(config: sshConfig(), secret: .agent, expectedFingerprintSHA256: "test")
+        let blocked = BlockingStartTunnelRuntimeBridge(liveSessionContext: context)
+        let coordinator = TunnelRuntimeCoordinator()
+        let record = TunnelProfileRecord(profile: TunnelProfile(id: "cancel-inflight", kind: .remote,
+            localHost: "localhost", localPort: 8080, remoteHost: "localhost", remotePort: 8080),
+            sessionId: nil, endpointSessionId: nil)
+        _ = try coordinator.start(record: record, bridge: blocked)
+        await fulfillment(of: [blocked.startEntered], timeout: 2)
+        XCTAssertTrue(blocked.snapshotWasCapturedOnMainThread)
+        XCTAssertFalse(blocked.startWasCalledOnMainThread)
+        _ = try coordinator.stop(record: record, state: .starting, bridge: blocked)
+        XCTAssertNil(coordinator.status(profileID: record.profile.id))
+        let replacement = RecordingTunnelRuntimeBridge()
+        _ = try coordinator.start(record: record, bridge: replacement)
+        blocked.resumeStart()
+        await fulfillment(of: [blocked.startReturned], timeout: 2)
+        try await waitForTunnelAsync { coordinator.status(profileID: record.profile.id)?.state == .running }
+        XCTAssertEqual(replacement.startedProfiles, [record.profile])
+        _ = try coordinator.stop(record: record, state: .running, bridge: replacement)
+    }
+
+    func testMissingContextAndRejectedAuthenticationStayFailed() async throws {
+        let record = TunnelProfileRecord(profile: TunnelProfile(id: "fail", kind: .remote,
+            localHost: "localhost", localPort: 8080, remoteHost: "localhost", remotePort: 8080),
+            sessionId: nil, endpointSessionId: nil)
+        let auth = RecordingTunnelRuntimeBridge(startErrors: [SshRuntimeError.AuthFailed])
+        for bridge: TunnelRuntimeBridging in [CoreBridgeTunnelRuntimeBridge(), auth] {
+            let coordinator = TunnelRuntimeCoordinator(retryDelay: { _ in 0.001 })
+            _ = try coordinator.start(record: record, bridge: bridge)
+            try await waitForTunnelAsync { coordinator.status(profileID: record.profile.id)?.state == .failed }
+            try await Task.sleep(nanoseconds: 20_000_000)
+            XCTAssertEqual(coordinator.status(profileID: record.profile.id)?.state, .failed)
+        }
+        XCTAssertEqual(auth.startedProfiles.count, 1)
+    }
+
+    func testTwoListsObserveStartAndStopEvenWhenOpenedAfterStart() {
+        let coordinator = TunnelRuntimeCoordinator()
+        let bridge = RecordingTunnelRuntimeBridge()
+        let profile = TunnelProfile(id: "shared", kind: .remote, localHost: "localhost", localPort: 8080,
+                                    remoteHost: "localhost", remotePort: 8080)
+        func makeList() -> TunnelsViewController {
+            let list = TunnelsViewController(runtimeBridge: bridge, runtimeCoordinator: coordinator)
+            list.loadView()
+            list.setTunnelProfiles([profile])
+            return list
+        }
+        let first = makeList(), second = makeList()
+        first.performTunnelActionDirectlyForTesting(at: 0)
+        XCTAssertTrue(waitForTunnelTestCondition { coordinator.status(profileID: profile.id)?.state == .running })
+        let third = makeList()
+        XCTAssertEqual([first, second, third].map(\.runningTunnelCount), [1, 1, 1])
+        third.performTunnelActionDirectlyForTesting(at: 0)
+        XCTAssertEqual([first, second, third].map(\.runningTunnelCount), [0, 0, 0])
+        XCTAssertEqual(bridge.stoppedProfiles, [profile])
+    }
+
+    func testDuplicatingFromStaleListNeverOverwritesEditedSQLiteCopy() throws {
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: db) }
+        let store = CoreBridgeTunnelProfileStore(databasePath: db.path)
+        let profile = TunnelProfile(id: "original", kind: .remote, localHost: "localhost", localPort: 8080,
+                                    remoteHost: "localhost", remotePort: 8080)
+        try store.saveProfile(profile)
+        let a = TunnelsViewController(profileStore: store), b = TunnelsViewController(profileStore: store)
+        a.loadView()
+        b.loadView()
+        a.performTunnelContextMenuActionForTesting(row: 0, title: "创建副本")
+        var edited = try XCTUnwrap(store.listProfileRecords().first { $0.profile.id == "original_copy" })
+        edited.profile.localPort = 9999
+        try store.saveProfileRecord(edited)
+        b.performTunnelContextMenuActionForTesting(row: 0, title: "创建副本")
+        let records = try store.listProfileRecords()
+        XCTAssertEqual(records.map(\.profile.id), ["original", "original_copy", "original_copy_2"])
+        XCTAssertEqual(records.map(\.profile.localPort), [8080, 9999, 8080])
+    }
+
+    func testQuickAddFromStaleListStartsNewRecordWithoutReplacingOriginal() throws {
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: db) }
+        let store = CoreBridgeTunnelProfileStore(databasePath: db.path)
+        let first = TunnelsViewController(runtimeBridge: RecordingTunnelRuntimeBridge(), profileStore: store)
+        let bridge = RecordingTunnelRuntimeBridge()
+        let second = TunnelsViewController(runtimeBridge: bridge, profileStore: store)
+        first.loadView()
+        second.loadView()
+        first.performQuickAddTunnelForTesting(kind: .remote, localPort: "1234", target: "localhost:8888", remark: "API")
+        second.performQuickAddTunnelForTesting(kind: .remote, localPort: "5678", target: "localhost:9999", remark: "API")
+        XCTAssertEqual(try store.listProfileRecords().map(\.profile.localPort), [1234, 5678])
+        XCTAssertEqual(bridge.startedProfiles.map(\.id), ["tun_api_2"])
+    }
+
+    func testOpenListsShareProfileCreationAndDeletion() throws {
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: db) }
+        let coordinator = TunnelRuntimeCoordinator()
+        func list() -> TunnelsViewController {
+            TunnelsViewController(runtimeBridge: RecordingTunnelRuntimeBridge(),
+                profileStore: CoreBridgeTunnelProfileStore(databasePath: db.path),
+                deletionConfirmation: RecordingTunnelProfileDeletionConfirmation(shouldDelete: true),
+                runtimeCoordinator: coordinator)
+        }
+        let a = list(), b = list()
+        a.loadView()
+        b.loadView()
+        a.performQuickAddTunnelForTesting(kind: .remote, localPort: "1234", target: "localhost:8888", remark: "API")
+        XCTAssertEqual(b.tunnelCount, 1)
+        XCTAssertTrue(waitForTunnelTestCondition { coordinator.status(profileID: "tun_api")?.state == .running })
+        b.performTunnelContextMenuActionForTesting(row: 0, title: "删除隧道")
+        XCTAssertNil(coordinator.status(profileID: "tun_api"))
+        XCTAssertEqual([a.tunnelCount, b.tunnelCount], [0, 0])
+    }
+
+    func testNonSSHCreatorIsNamedWithoutBecomingTunnelEndpoint() throws {
+        let store = RecordingTunnelProfileStore()
+        let sessions = RecordingTunnelEndpointSessionStore(rootSessions: [
+            savedSession(id: "web", name: "控制台网页", protocol: "browser", host: "example.test", port: 443)
+        ])
+        let controller = TunnelsViewController(runtimeBridge: RecordingTunnelRuntimeBridge(), profileStore: store,
+            endpointSessionStore: sessions, originSessionIDProvider: { "web" })
+        controller.loadView()
+        controller.performQuickAddTunnelForTesting(kind: .remote, localPort: "1234", target: "localhost:80", remark: "browser")
+        let saved = try XCTUnwrap(store.records.first)
+        XCTAssertEqual(saved.sessionId, "web")
+        XCTAssertNil(saved.endpointSessionId)
+        XCTAssertTrue(controller.visibleTextSnapshot.contains("来源 · 控制台网页"))
+    }
+
+    func testStaleEditorDoesNotResurrectDeletedTunnelOrRewriteUnknownCreator() throws {
+        let profile = TunnelProfile(id: "edit", kind: .remote, localHost: "localhost", localPort: 8080,
+                                    remoteHost: "localhost", remotePort: 8080)
+        let store = RecordingTunnelProfileStore(profiles: [profile])
+        let controller = TunnelsViewController(profileStore: store, profileEditor: RecordingTunnelProfileEditor(editedProfile: profile),
+                                               originSessionIDProvider: { "another" })
+        controller.loadView()
+        controller.performTunnelContextMenuActionForTesting(row: 0, title: "编辑隧道")
+        XCTAssertNil(try XCTUnwrap(store.records.first).sessionId)
+        XCTAssertNil(try XCTUnwrap(store.records.first).endpointSessionId)
+        try store.deleteProfile(id: profile.id)
+        controller.performTunnelContextMenuActionForTesting(row: 0, title: "编辑隧道")
+        XCTAssertEqual(controller.tunnelCount, 0)
+        XCTAssertTrue(store.records.isEmpty)
+    }
+
+    func testMalformedJumpConfigurationNeverStartsDirectConnection() throws {
+        let endpoint = savedSession(id: "ep", name: "Endpoint", protocol: "ssh", host: "target.test", port: 22)
+        let relay = RecordingLiveTunnelCoreBridge(), builder = RecordingEndpointTunnelContextBuilder()
+        let record = TunnelProfileRecord(profile: TunnelProfile(id: "routed", kind: .remote, localHost: "localhost",
+            localPort: 1234, remoteHost: "localhost", remotePort: 5678), sessionId: nil, endpointSessionId: endpoint.id)
+        for invalid in [#"{"proxyJump":{"mode":"session"}}"#, #"{"proxyJump":{"mode":"manual","port":0}}"#, "not json"] {
+            let bridge = CoreBridgeTunnelRuntimeBridge(liveBridge: relay, endpointSessionResolver:
+                RecordingTunnelEndpointSessionResolver(sessions: [endpoint], configLoader: { _, _ in invalid }),
+                endpointContextBuilder: builder)
+            XCTAssertThrowsError(try bridge.start(record: record)) {
+                XCTAssertEqual($0 as? SSHProxyJumpConfigError, .invalidSavedConfiguration)
+            }
+        }
+        XCTAssertTrue(builder.configs.isEmpty)
+        XCTAssertTrue(relay.startedProfiles.isEmpty)
+        XCTAssertEqual(try SSHProxyJumpConfigCodec.validatedSelection(from: #"{"proxyJump":{"mode":"disabled"}}"#), .disabled)
+    }
+
     func testQuickAddDynamicTunnelIgnoresTargetAndStartsSocksForward() {
         let bridge = RecordingTunnelRuntimeBridge()
         let controller = TunnelsViewController(runtimeBridge: bridge)
@@ -272,7 +718,7 @@ final class TunnelsViewControllerTests: XCTestCase {
         XCTAssertEqual(bridge.startedProfiles.map(\.localPort), [1080])
         XCTAssertEqual(bridge.startedProfiles.map(\.remoteHost), ["socks"])
         XCTAssertEqual(bridge.startedProfiles.map(\.remotePort), [1080])
-        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 0), "动态")
+        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 0), "socks")
     }
 
     func testEditTunnelProfileOffersOnlySSHandSCPSessionsAsEndpointSources() {
@@ -542,9 +988,9 @@ final class TunnelsViewControllerTests: XCTestCase {
         controller.performTunnelManagementActionForTesting("编辑隧道")
 
         XCTAssertEqual(editor.events, ["edit:tun_edit:1"])
-        XCTAssertEqual(store.events, ["list", "save:tun_edit", "list"])
+        XCTAssertEqual(store.events, ["list", "list", "save:tun_edit", "list"])
         XCTAssertEqual(store.profiles.map(\.kind), [.dynamic])
-        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 0), "动态")
+        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 0), "edit")
         XCTAssertEqual(controller.tableView.viewText(atColumn: 1, row: 0), "127.0.0.1:1080")
     }
 
@@ -1189,7 +1635,7 @@ final class TunnelsViewControllerTests: XCTestCase {
 
         XCTAssertEqual(
             controller.tunnelContextMenuTitlesForTesting(row: 0),
-            ["启动隧道", "编辑隧道", "", "复制 SSH 隧道命令", "", "删除隧道"]
+            ["启动隧道", "", "编辑隧道", "创建副本", "", "复制 SSH 隧道命令", "", "删除隧道"]
         )
 
         NSPasteboard.general.clearContents()
@@ -1233,7 +1679,7 @@ final class TunnelsViewControllerTests: XCTestCase {
         controller.loadView()
         controller.setTunnelProfiles([profile])
 
-        XCTAssertEqual(controller.tunnelContextMenuTitlesForTesting(row: 0), ["启动隧道", "编辑隧道", "", "复制 SSH 隧道命令", "", "删除隧道"])
+        XCTAssertEqual(controller.tunnelContextMenuTitlesForTesting(row: 0), ["启动隧道", "", "编辑隧道", "创建副本", "", "复制 SSH 隧道命令", "", "删除隧道"])
         controller.performTunnelContextMenuActionForTesting(row: 0, title: "启动隧道")
         XCTAssertEqual(bridge.startedProfiles.map(\.id), [profile.id])
         XCTAssertEqual(controller.tunnelActionLabels, [L10n.Tunnels.stop])
@@ -1242,13 +1688,47 @@ final class TunnelsViewControllerTests: XCTestCase {
         controller.performTunnelContextMenuActionForTesting(row: 0, title: "停止隧道")
         XCTAssertEqual(bridge.stoppedProfiles.map(\.id), [profile.id])
 
+        XCTAssertEqual(
+            controller.tunnelMoreActionsMenuTitlesForTesting(row: 0),
+            ["编辑隧道", "创建副本", "", "复制 SSH 隧道命令", "", "删除隧道"]
+        )
+
         controller.performTunnelContextMenuActionForTesting(row: 0, title: "编辑隧道")
         XCTAssertEqual(editor.events, ["edit:\(profile.id):1"])
-        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 0), "动态")
+        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 0), "context actions")
 
         controller.performTunnelContextMenuActionForTesting(row: 0, title: "删除隧道")
         XCTAssertEqual(confirmation.events, ["delete:\(profile.id)"])
         XCTAssertEqual(controller.tunnelCount, 0)
+    }
+
+    func testDuplicateTunnelPreservesCreatorAndEndpointAndStaysStopped() {
+        let profile = TunnelProfile(
+            id: "tun_source_tunnel",
+            kind: .remote,
+            localHost: "127.0.0.1",
+            localPort: 15432,
+            remoteHost: "0.0.0.0",
+            remotePort: 19000
+        )
+        let original = TunnelProfileRecord(
+            profile: profile,
+            sessionId: "creator-session",
+            endpointSessionId: "ssh-endpoint"
+        )
+        let store = RecordingTunnelProfileStore(profiles: [profile])
+        store.records = [original]
+        let controller = TunnelsViewController(profileStore: store)
+        controller.loadView()
+
+        controller.performTunnelContextMenuActionForTesting(row: 0, title: "创建副本")
+
+        XCTAssertEqual(store.records.map(\.profile.id), [profile.id, "tun_source_tunnel_copy"])
+        XCTAssertEqual(store.records[1].sessionId, "creator-session")
+        XCTAssertEqual(store.records[1].endpointSessionId, "ssh-endpoint")
+        XCTAssertEqual(controller.tunnelCount, 2)
+        XCTAssertEqual(controller.tunnelActionLabels, [L10n.Tunnels.start, L10n.Tunnels.start])
+        XCTAssertEqual(controller.tableView.viewText(atColumn: 0, row: 1), "source tunnel copy")
     }
 
     func testTunnelStartFailureShowsRedactedDiagnostic() {
@@ -1336,7 +1816,7 @@ final class TunnelsViewControllerTests: XCTestCase {
         XCTAssertEqual(controller.tableView.viewText(atColumn: 3, row: 0), "失败")
         XCTAssertEqual(
             controller.tableView.viewText(atColumn: 4, row: 0),
-            "需要先打开一个 SSH 或 SCP 会话，再启动隧道。"
+            "请在隧道设置中选择已保存的 SSH 会话，或先打开一个 SSH 会话。"
         )
         XCTAssertFalse(controller.visibleTextSnapshot.contains("missing_live_session_context"))
         XCTAssertFalse(controller.visibleTextSnapshot.localizedCaseInsensitiveContains("SFTP"))
@@ -2116,14 +2596,14 @@ final class TunnelsViewControllerTests: XCTestCase {
 
         controller.tunnelsViewControllerForTesting.performTunnelActionForTesting(at: 0)
 
-        XCTAssertEqual(controller.tunnelsViewControllerForTesting.tableView.viewText(atColumn: 3, row: 0), "运行中")
+        XCTAssertTrue(waitForTunnelTestCondition { controller.tunnelsViewControllerForTesting.tableView.viewText(atColumn: 3, row: 0) == "运行中" })
         XCTAssertEqual(resolver.resolvedSessionIDs, ["session_scp"])
         XCTAssertEqual(contextBuilder.configs.map(\.host), ["jump.example.com"])
         XCTAssertEqual(liveBridge.startedProfiles.map(\.id), ["tun_endpoint_from_inspector"])
         XCTAssertEqual(liveBridge.expectedFingerprints, ["SHA256:endpoint"])
     }
 
-    func testSavedTunnelEndpointInheritsPersistedConnectTimeout() throws {
+    func testSavedTunnelEndpointRestoresTimeoutAndProxyJumpWithoutOpenTerminal() throws {
         let databaseURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("sqlite")
@@ -2140,14 +2620,16 @@ final class TunnelsViewControllerTests: XCTestCase {
                 privateKeyPath: nil,
                 credentialId: nil,
                 tags: [],
-                configJson: #"{"connectTimeoutMs":45000}"#
+                configJson: #"{"connectTimeoutMs":45000,"proxyJump":{"mode":"session","sessionId":"jump"}}"#
             )
         )
         let liveBridge = RecordingLiveTunnelCoreBridge()
         let contextBuilder = RecordingEndpointTunnelContextBuilder()
         let runtimeBridge = CoreBridgeTunnelRuntimeBridge(
             liveBridge: liveBridge,
-            endpointSessionResolver: RecordingTunnelEndpointSessionResolver(sessions: [endpointSession]),
+            endpointSessionResolver: RecordingTunnelEndpointSessionResolver(sessions: [endpointSession,
+                savedSession(id: "jump", name: "Jump", protocol: "ssh", host: "bastion.test", port: 22)
+            ], configLoader: { try CoreBridge.getSessionConfigJSON(databasePath: $1, id: $0) }),
             endpointContextBuilder: contextBuilder,
             databasePathProvider: { databaseURL.path }
         )
@@ -2168,6 +2650,8 @@ final class TunnelsViewControllerTests: XCTestCase {
         )
 
         XCTAssertEqual(contextBuilder.configs.map(\.connectTimeoutMs), [45_000])
+        XCTAssertEqual(contextBuilder.selections, [.session(id: "jump")])
+        XCTAssertEqual(contextBuilder.resolvedJumpHosts, ["bastion.test"])
     }
 }
 
@@ -2206,6 +2690,12 @@ private final class RecordingTunnelProfileStore: TunnelProfileStoring {
         } else {
             records.append(record)
         }
+    }
+
+    func insertProfileRecordIfAbsent(_ record: TunnelProfileRecord) throws -> Bool {
+        guard !records.contains(where: { $0.profile.id == record.profile.id }) else { return false }
+        try saveProfileRecord(record)
+        return true
     }
 
     func saveProfileRecord(_ record: TunnelProfileRecord) throws {
@@ -2315,7 +2805,9 @@ private final class RecordingTunnelRuntimeBridge: TunnelRuntimeBridging {
     var stoppedProfiles: [TunnelProfile] = []
     var stoppedStates: [TunnelState] = []
     var polledProfileIDs: [String] = []
+    var checkedProfiles: [TunnelProfile] = []
     private let startError: Error?
+    private let portCheckError: Error?
     private var startErrors: [Error?]
     private var startStatuses: [TunnelRuntimeStatus]
     private var stopErrors: [Error?]
@@ -2330,15 +2822,24 @@ private final class RecordingTunnelRuntimeBridge: TunnelRuntimeBridging {
         stopErrors: [Error?] = [],
         stopStatuses: [TunnelRuntimeStatus] = [],
         polledStatuses: [TunnelRuntimeStatus] = [],
-        pollErrors: [Error?] = []
+        pollErrors: [Error?] = [],
+        portCheckError: Error? = nil
     ) {
         self.startError = startError
+        self.portCheckError = portCheckError
         self.startErrors = startErrors
         self.startStatuses = startStatuses
         self.stopErrors = stopErrors
         self.stopStatuses = stopStatuses
         self.polledStatuses = polledStatuses
         self.pollErrors = pollErrors
+    }
+
+    func checkLocalPortAvailable(_ profile: TunnelProfile) throws {
+        checkedProfiles.append(profile)
+        if let portCheckError {
+            throw portCheckError
+        }
     }
 
     func start(profile: TunnelProfile) throws -> TunnelRuntimeStatus {
@@ -2383,6 +2884,86 @@ private final class RecordingTunnelRuntimeBridge: TunnelRuntimeBridging {
             return status
         }
         return TunnelRuntimeStatus(profileId: profileID, state: status.state, message: status.message)
+    }
+}
+
+@MainActor
+private final class RecordingTunnelLocalPortConflictPresenter: TunnelLocalPortConflictPresenting {
+    let saveWithoutStarting: Bool
+    var savePromptProfileIDs: [String] = []
+    var blockedProfileIDs: [String] = []
+
+    init(saveWithoutStarting: Bool) {
+        self.saveWithoutStarting = saveWithoutStarting
+    }
+
+    func shouldSaveWithoutStarting(_ profile: TunnelProfile, parentWindow: NSWindow?) -> Bool {
+        savePromptProfileIDs.append(profile.id)
+        return saveWithoutStarting
+    }
+
+    func showStartBlocked(_ profile: TunnelProfile, parentWindow: NSWindow?) {
+        blockedProfileIDs.append(profile.id)
+    }
+}
+
+private final class RetryingTunnelRuntimeBridge: TunnelRuntimeBridging {
+    var failuresBeforeSuccess: Int
+    let conflictAfterRetries: Bool
+    let liveSessionContext: TunnelLiveSessionContext?
+    var startAttempts = 0
+    var changeGatewayDuringAuthentication = false
+    var changeGatewayOnFailure = false
+    var gateway = "original"
+    var resolutions = 0
+    var stops = 0
+
+    func desktopGatewayFingerprint(for record: TunnelProfileRecord) throws -> String? { gateway }
+
+    func resolveLiveSessionContext(for record: TunnelProfileRecord) throws -> TunnelLiveSessionContext? {
+        resolutions += 1
+        if changeGatewayDuringAuthentication { gateway = "changed" }
+        return liveSessionContext
+    }
+
+    init(
+        failuresBeforeSuccess: Int,
+        conflictAfterRetries: Bool = false,
+        liveSessionContext: TunnelLiveSessionContext? = nil
+    ) {
+        self.failuresBeforeSuccess = failuresBeforeSuccess
+        self.conflictAfterRetries = conflictAfterRetries
+        self.liveSessionContext = liveSessionContext
+    }
+
+    func captureLiveSessionContext() -> TunnelLiveSessionContext? {
+        liveSessionContext
+    }
+
+    func start(profile: TunnelProfile) throws -> TunnelRuntimeStatus {
+        startAttempts += 1
+        guard failuresBeforeSuccess == 0 else {
+            if changeGatewayOnFailure { gateway = "changed" }
+            failuresBeforeSuccess -= 1
+            throw SshRuntimeError.Timeout
+        }
+        if conflictAfterRetries {
+            throw TunnelError.LocalPortInUse
+        }
+        return TunnelRuntimeStatus(profileId: profile.id, state: .running, message: "running")
+    }
+
+    func start(record: TunnelProfileRecord) throws -> TunnelRuntimeStatus {
+        try start(profile: record.profile)
+    }
+
+    func poll(profileID: String) throws -> TunnelRuntimeStatus {
+        TunnelRuntimeStatus(profileId: profileID, state: .running, message: "running")
+    }
+
+    func stop(profile: TunnelProfile, state: TunnelState) throws -> TunnelRuntimeStatus {
+        stops += 1
+        return TunnelRuntimeStatus(profileId: profile.id, state: .stopped, message: "stopped")
     }
 }
 
@@ -2549,8 +3130,15 @@ private final class RecordingTunnelEndpointSessionResolver: TunnelEndpointSessio
     var resolvedSessionIDs: [String] = []
     private let sessions: [SessionRecord]
 
-    init(sessions: [SessionRecord]) {
+    private let configLoader: (String, String) throws -> String?
+
+    init(sessions: [SessionRecord], configLoader: @escaping (String, String) throws -> String? = { _, _ in nil }) {
+        self.configLoader = configLoader
         self.sessions = sessions
+    }
+
+    func configJSON(id: String, databasePath: String) throws -> String? {
+        try configLoader(id, databasePath)
     }
 
     func resolveEndpointSession(id: String) throws -> SessionRecord {
@@ -2575,6 +3163,19 @@ private final class RecordingEndpointTunnelContextBuilder: TunnelLiveSessionCont
         )
     ) {
         self.context = context
+    }
+
+    var selections: [SSHProxyJumpSelection] = []
+    var resolvedJumpHosts: [String] = []
+
+    func makeTunnelLiveSessionContext(config: SshConnectionConfig, databasePath: String,
+                                      proxyJumpSelection: SSHProxyJumpSelection,
+                                      proxyJumpSessionResolver: (String) throws -> SessionRecord?) throws -> TunnelLiveSessionContext {
+        selections.append(proxyJumpSelection)
+        if case .session(let id) = proxyJumpSelection, let session = try proxyJumpSessionResolver(id) {
+            resolvedJumpHosts.append(session.host)
+        }
+        return try makeTunnelLiveSessionContext(config: config, databasePath: databasePath)
     }
 
     func makeTunnelLiveSessionContext(
@@ -2661,6 +3262,13 @@ private extension InspectorViewController {
     var tunnelsViewControllerForTesting: TunnelsViewController {
         tunnelsViewController!
     }
+}
+
+@MainActor
+private func waitForTunnelAsync(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
+    XCTAssertTrue(condition(), file: file, line: line)
 }
 
 @MainActor

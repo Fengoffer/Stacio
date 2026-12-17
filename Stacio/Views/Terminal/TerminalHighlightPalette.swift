@@ -108,6 +108,18 @@ public struct TerminalHighlightPalette {
         color(for: role).contrastRatio(with: background)
     }
 
+    func promptCellColors() -> (foreground: (UInt8, UInt8, UInt8), background: (UInt8, UInt8, UInt8)) {
+        let backdrop = backgroundColor(for: .prompt)!
+        let foreground = Self.readableColor(
+            candidates: [color(for: .prompt), self.foreground, .white, .black],
+            foreground: self.foreground, background: backdrop, minimumContrast: 4.5
+        )
+        return (
+            (UInt8(clamping: foreground.red), UInt8(clamping: foreground.green), UInt8(clamping: foreground.blue)),
+            (UInt8(clamping: backdrop.red), UInt8(clamping: backdrop.green), UInt8(clamping: backdrop.blue))
+        )
+    }
+
     private func color(for role: TerminalHighlightSemanticRole) -> RGBColor {
         colorsByRole[role] ?? foreground
     }

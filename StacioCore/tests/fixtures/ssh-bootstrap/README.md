@@ -11,7 +11,11 @@ the new production bootstrap separately avoids that issue with a space after `$!
 Only OSC7 hostname/path metadata was replaced with `fixture-host/srv/fixture`.
 No credentials or remote data are present. Expected output preserves login text,
 native prompt bytes, terminal mode toggles and OSC7; only injected command echo
-and redraw are absent. Hex keeps control sequences visible in source control.
+and redraw are absent. A confirmed echo is replaced by the app's OSC 7777
+`StacioPrompt=redraw` marker. The terminal uses its parsed soft-wrap metadata
+to rewind the entire logical input line before the new prompt arrives. This
+also works when the prompt spans multiple rows. Raw PTY captures are unchanged.
+Hex keeps control sequences visible in source control.
 
 The 24/80-column ZLE captures contain multi-screen redraws and cursor movement,
 so deleting ANSI sequences and CR/LF alone cannot recreate the original command.

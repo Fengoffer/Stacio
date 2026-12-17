@@ -40,6 +40,8 @@ pub enum TunnelError {
     SshFailed,
     #[error("隧道状态转换无效")]
     InvalidTransition,
+    #[error("无法监听本地地址，请检查地址和监听权限")]
+    LocalBindFailed,
 }
 
 impl TunnelError {
@@ -48,6 +50,7 @@ impl TunnelError {
             TunnelError::InvalidPort => "TUNNEL_INVALID_PORT",
             TunnelError::LocalPortInUse => "TUNNEL_LOCAL_PORT_IN_USE",
             TunnelError::SshFailed => "TUNNEL_SSH_FAILED",
+            TunnelError::LocalBindFailed => "TUNNEL_LOCAL_BIND_FAILED",
             TunnelError::InvalidTransition => "TUNNEL_INVALID_TRANSITION",
         }
         .to_string()
@@ -226,6 +229,7 @@ mod tunnel_domain_tests {
             TunnelError::LocalPortInUse.code(),
             TunnelError::SshFailed.code(),
             TunnelError::InvalidTransition.code(),
+            TunnelError::LocalBindFailed.code(),
         ];
         let unique_codes = current_codes.iter().collect::<BTreeSet<_>>();
 
@@ -237,6 +241,7 @@ mod tunnel_domain_tests {
                 "TUNNEL_LOCAL_PORT_IN_USE".to_string(),
                 "TUNNEL_SSH_FAILED".to_string(),
                 "TUNNEL_INVALID_TRANSITION".to_string(),
+                "TUNNEL_LOCAL_BIND_FAILED".to_string(),
             ]
         );
     }

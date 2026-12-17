@@ -20,26 +20,17 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
 
     func testOpeningSavedVNCInjectsUploadHandlerAndReportsMissingSSH() throws {
         let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let databaseURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
         let controller = WorkbenchWindowController(
             workspaceViewController: workspace,
+            databasePathProvider: { databaseURL.path },
             graphicsRuntimeManager: UploadIntegrationGraphicsRuntimeManager(),
             graphicsAdapterPathProvider: { _ in
                 "/Applications/Stacio.app/Contents/Adapters/vnc"
             }
         )
-        let session = SessionRecord(
-            id: "session_vnc_upload_integration",
-            folderId: nil,
-            name: "VNC Desktop",
-            protocol: "vnc",
-            host: "desktop.example.com",
-            port: 5900,
-            username: "admin",
-            privateKeyPath: nil,
-            credentialId: nil,
-            tags: [],
-            lastOpenedAt: nil
-        )
+        let session = try Self.savedDesktop("vnc", databaseURL)
 
         controller.loadWindow()
         _ = try controller.openSavedSession(session)
@@ -61,7 +52,6 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
         )
     }
 
-    #if STACIO_RDP
     func testCancelingRDPFormRemovesPendingGraphicsPane() throws {
         var formPresentationCount = 0
         let recentRecorder = UploadIntegrationSavedSessionOpenRecorder()
@@ -82,7 +72,7 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
         )
 
         controller.loadWindow()
-        _ = try controller.openSavedSession(Self.rdpSession())
+        _ = try controller.openSavedSession(Self.savedDesktop("rdp", databaseURL))
         let pendingPane = try XCTUnwrap(
             workspace.currentTerminalPane as? GraphicsSessionPaneViewController
         )
@@ -94,10 +84,43 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
         XCTAssertTrue(recentRecorder.requests.isEmpty)
     }
 
-    func testSavedRDPConfigPrefillsFormAndFlowsIntoRuntimeArguments() throws {
+    func testClosingDesktopBeforeStartIgnoresQueuedLaunchAndLateFormResult() throws {
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: db) }
+        let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let runtime = SequencedUploadIntegrationGraphicsRuntimeManager(outcomes: [
+            .failure(GraphicsUploadIntegrationTestError.startFailed), .failure(GraphicsUploadIntegrationTestError.startFailed)
+        ])
+        let recorder = UploadIntegrationSavedSessionOpenRecorder()
+        var submit: ((RDPSessionFormResult?) -> Void)?
+        let controller = WorkbenchWindowController(workspaceViewController: workspace, savedSessionOpenRecorder: recorder,
+            databasePathProvider: { db.path }, graphicsRuntimeManager: runtime,
+            rdpSessionFormPresenter: { _, _, done in submit = done },
+            graphicsAdapterPathProvider: { _ in "/Applications/Stacio.app/Contents/Adapters/vnc" })
+        controller.loadWindow()
+        _ = try controller.openSavedSession(Self.savedDesktop("rdp", db))
+        let rdp = try XCTUnwrap(workspace.currentTerminalPane as? GraphicsSessionPaneViewController)
+        XCTAssertTrue(waitUntil { submit != nil })
+        workspace.closeCurrentTerminal()
+        submit?(RDPSessionFormResult(user: "fixture", password: "fixture", domain: nil,
+            security: .nla, ignoreCert: false, width: 800, height: 600, quality: 7))
+        XCTAssertTrue(recorder.requests.isEmpty)
+        _ = try controller.openSavedSession(Self.savedDesktop("vnc", db))
+        let vnc = try XCTUnwrap(workspace.currentTerminalPane as? GraphicsSessionPaneViewController)
+        workspace.closeCurrentTerminal()
+        withExtendedLifetime((rdp, vnc)) {
+            XCTAssertFalse(waitUntil(timeout: 0.3) { !runtime.requests.isEmpty })
+        }
+        XCTAssertEqual(workspace.openTerminalPaneCount, 0)
+    }
+
+    func testCompleteSavedRDPStartsDirectlyWithSavedSettings() throws {
         let databaseURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("stacio-rdp-prefill-\(UUID().uuidString).sqlite")
         defer { try? FileManager.default.removeItem(at: databaseURL) }
+        let store = KeychainCredentialStore(backend: InMemoryKeychainBackend())
+        let saver = KeychainSessionSidebarCredentialSaver(databasePath: databaseURL.path, keychainStore: store)
+        let credential = try saver.saveCredential(kind: "password", label: "RDP test", account: "Administrator@windows.example.com", secret: "fixture-secret")
         let session = try CoreBridge.createSessionRecord(
             databasePath: databaseURL.path,
             draft: SessionDraft(
@@ -108,9 +131,9 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
                 port: 3389,
                 username: "Administrator",
                 privateKeyPath: nil,
-                credentialId: nil,
+                credentialId: credential.id,
                 tags: [],
-                configJson: #"{"rdpDomain":"CORP","rdpSecurity":"tls","rdpIgnoreCert":true}"#
+                configJson: #"{"rdpDomain":"CORP","rdpSecurity":"tls","rdpIgnoreCert":true,"rdpWidth":1440,"rdpHeight":900,"rdpQuality":8,"drive":"share:/tmp","usbDevices":["ignored"]}"#
             )
         )
         let runtimeManager = SequencedUploadIntegrationGraphicsRuntimeManager(
@@ -126,28 +149,14 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
             ]
         )
         let recentRecorder = UploadIntegrationSavedSessionOpenRecorder()
-        var capturedPrefill: RDPSessionFormPrefill?
         let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
         let controller = WorkbenchWindowController(
             workspaceViewController: workspace,
             savedSessionOpenRecorder: recentRecorder,
+            graphicsCredentialStore: store,
             databasePathProvider: { databaseURL.path },
             graphicsRuntimeManager: runtimeManager,
-            rdpSessionFormPresenter: { _, prefill, completion in
-                capturedPrefill = prefill
-                completion(
-                    RDPSessionFormResult(
-                        user: prefill.user,
-                        password: "runtime-only-secret",
-                        domain: prefill.domain,
-                        security: prefill.security,
-                        ignoreCert: prefill.ignoreCert,
-                        width: 1440,
-                        height: 900,
-                        quality: 8
-                    )
-                )
-            },
+            rdpSessionFormPresenter: { _, _, _ in XCTFail("Saved credentials must bypass the form") },
             graphicsAdapterPathProvider: { _ in "" }
         )
 
@@ -155,22 +164,74 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
         _ = try controller.openSavedSession(session)
 
         XCTAssertTrue(waitUntil { runtimeManager.requests.count == 1 })
-        XCTAssertEqual(
-            capturedPrefill,
-            RDPSessionFormPrefill(
-                user: "Administrator",
-                domain: "CORP",
-                security: .tls,
-                ignoreCert: true
-            )
-        )
-        let arguments = try XCTUnwrap(runtimeManager.requests.first?.arguments)
+        let request = try XCTUnwrap(runtimeManager.requests.first)
+        let arguments = request.arguments
+        XCTAssertNil(controller.window?.attachedSheet)
+        XCTAssertEqual(uploadIntegrationArgumentValue("--user", in: arguments), "Administrator")
+        XCTAssertEqual(uploadIntegrationArgumentValue("--password", in: arguments), "fixture-secret")
+        XCTAssertEqual(uploadIntegrationArgumentValue("--width", in: arguments), "1440")
+        XCTAssertEqual(uploadIntegrationArgumentValue("--height", in: arguments), "900")
+        XCTAssertEqual(uploadIntegrationArgumentValue("--quality", in: arguments), "8")
+        XCTAssertNil(uploadIntegrationArgumentValue("--drive", in: arguments))
+        XCTAssertTrue(request.rdpUSBDevices.isEmpty)
+        XCTAssertFalse(request.parsedArguments.redacted.contains("fixture-secret"))
         XCTAssertEqual(uploadIntegrationArgumentValue("--domain", in: arguments), "CORP")
         XCTAssertEqual(uploadIntegrationArgumentValue("--security", in: arguments), "tls")
         XCTAssertTrue(arguments.contains("--ignore-cert"))
         XCTAssertEqual(recentRecorder.requests.map(\.id), [session.id])
     }
-    #endif
+
+    func testRDPRequestsMissingLoginOnceAndKeepsSavedCredentialsForExplicitOptions() throws {
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: db) }
+        let store = KeychainCredentialStore(backend: InMemoryKeychainBackend())
+        let saver = KeychainSessionSidebarCredentialSaver(databasePath: db.path, keychainStore: store)
+        let credential = try saver.saveCredential(kind: "password", label: "test", account: "admin@desktop.example.com", secret: "  fixture  ")
+        func makeRecord(user: String?, credentialID: String?) throws -> SessionRecord {
+            try CoreBridge.createSessionRecord(databasePath: db.path, draft: SessionDraft(
+                folderId: nil, name: UUID().uuidString, protocol: "rdp", host: "desktop.example.com", port: 3389,
+                username: user, privateKeyPath: nil, credentialId: credentialID, tags: [],
+                configJson: #"{"rdpDomain":"CORP","rdpQuality":8}"#))
+        }
+        let saved = try makeRecord(user: "admin", credentialID: credential.id)
+        let missing = try makeRecord(user: nil, credentialID: nil)
+        let stale = try saver.saveCredential(kind: "password", label: "stale", account: "test@desktop.example.com", secret: "fixture")
+        let unavailable = try makeRecord(user: "test", credentialID: stale.id)
+        try store.delete(id: stale.id, account: stale.keychainAccount)
+        let vnc = try Self.savedDesktop("vnc", db)
+        let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let recorder = UploadIntegrationSavedSessionOpenRecorder()
+        var forms: [RDPSessionFormPrefill] = []
+        let controller = WorkbenchWindowController(workspaceViewController: workspace,
+            savedSessionOpenRecorder: recorder, savedSessionAuthenticationPromptPresenter: UnexpectedDesktopPrompt(),
+            graphicsCredentialStore: store, databasePathProvider: { db.path },
+            rdpSessionFormPresenter: { _, prefill, completion in
+                forms.append(prefill)
+                completion(nil)
+            })
+        controller.loadWindow()
+        let sidebar = try XCTUnwrap(controller.contentSplitViewController.splitViewItems.first?.viewController as? SessionSidebarViewController)
+        sidebar.reloadSessions()
+        XCTAssertTrue(sidebar.contextMenuTitlesForTesting(id: saved.id).contains("连接选项…"))
+        XCTAssertFalse(sidebar.contextMenuTitlesForTesting(id: vnc.id).contains("连接选项…"))
+        sidebar.performContextMenuActionForTesting(.rdpOptions, id: saved.id)
+        XCTAssertTrue(waitUntil { forms.count == 1 && workspace.openTerminalPaneCount == 0 })
+        let manual = try XCTUnwrap(forms.first)
+        XCTAssertTrue(manual.showsOptions)
+        XCTAssertEqual(manual.password, "  fixture  ")
+        XCTAssertFalse(String(reflecting: manual).contains("fixture"))
+        XCTAssertEqual(manual.display.quality, 8)
+        for record in [missing, unavailable] {
+            let expectedCount = forms.count + 1
+            _ = try controller.openSavedSession(record)
+            XCTAssertTrue(waitUntil { forms.count == expectedCount && workspace.openTerminalPaneCount == 0 })
+            XCTAssertEqual(forms.last?.user, record.username ?? "")
+            XCTAssertEqual(forms.last?.password, "")
+            XCTAssertEqual(forms.last?.showsOptions, false)
+            XCTAssertEqual(forms.last?.domain, "CORP")
+        }
+        XCTAssertTrue(recorder.requests.isEmpty)
+    }
 
     func testVNCFailureRetryReusesRequestStopsOldRuntimeAndAttachesReplacement() throws {
         let replacementSession = UploadIntegrationEmbeddedGraphicsSession()
@@ -196,8 +257,11 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
         )
         defer { runtimeManager.releaseStartGate() }
         let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let databaseURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
         let controller = WorkbenchWindowController(
             workspaceViewController: workspace,
+            databasePathProvider: { databaseURL.path },
             graphicsRuntimeManager: runtimeManager,
             graphicsAdapterPathProvider: { _ in
                 "/Applications/Stacio.app/Contents/Adapters/vnc"
@@ -205,11 +269,10 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
         )
 
         controller.loadWindow()
-        _ = try controller.openSavedSession(Self.vncSession())
+        _ = try controller.openSavedSession(Self.savedDesktop("vnc", databaseURL))
         let pane = try XCTUnwrap(
             workspace.currentTerminalPane as? GraphicsSessionPaneViewController
         )
-        let pendingRuntimeID = pane.runtimeID
 
         XCTAssertTrue(waitUntil {
             runtimeManager.requests.count == 1
@@ -232,7 +295,7 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
             pane.visibleTextSnapshotForTesting,
             "\(L10n.TerminalLifecycle.connecting)\nVNC · desktop.example.com:5900"
         )
-        XCTAssertEqual(runtimeManager.stoppedRuntimeIDs, [pendingRuntimeID])
+        XCTAssertTrue(runtimeManager.stoppedRuntimeIDs.isEmpty)
         XCTAssertEqual(runtimeManager.requests[0], runtimeManager.requests[1])
 
         runtimeManager.releaseStartGate()
@@ -247,11 +310,10 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
 
         XCTAssertEqual(
             runtimeManager.stoppedRuntimeIDs,
-            [pendingRuntimeID, "graphics_vnc_retry_replacement"]
+            ["graphics_vnc_retry_replacement"]
         )
     }
 
-    #if STACIO_RDP
     func testRDPFailureRetryReusesInMemoryCredentialsWithoutPresentingFormAgain() throws {
         let runtimeManager = SequencedUploadIntegrationGraphicsRuntimeManager(
             outcomes: [
@@ -268,8 +330,11 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
         )
         var formPresentationCount = 0
         let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let databaseURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
         let controller = WorkbenchWindowController(
             workspaceViewController: workspace,
+            databasePathProvider: { databaseURL.path },
             graphicsRuntimeManager: runtimeManager,
             rdpSessionFormPresenter: { _, prefill, completion in
                 formPresentationCount += 1
@@ -291,11 +356,10 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
         )
 
         controller.loadWindow()
-        _ = try controller.openSavedSession(Self.rdpSession())
+        _ = try controller.openSavedSession(Self.savedDesktop("rdp", databaseURL))
         let pane = try XCTUnwrap(
             workspace.currentTerminalPane as? GraphicsSessionPaneViewController
         )
-        let pendingRuntimeID = pane.runtimeID
 
         XCTAssertTrue(waitUntil {
             formPresentationCount == 1
@@ -323,9 +387,41 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
         XCTAssertFalse(pane.diagnostic.launchArguments.contains("rdp-secret"))
         XCTAssertTrue(pane.diagnostic.launchArguments.contains("<redacted>"))
         XCTAssertFalse(pane.visibleTextSnapshotForTesting.contains("rdp-secret"))
-        XCTAssertEqual(runtimeManager.stoppedRuntimeIDs, [pendingRuntimeID])
+        XCTAssertTrue(runtimeManager.stoppedRuntimeIDs.isEmpty)
     }
-    #endif
+
+    func testDeletedGatewayBlocksBothDesktopClientsAndRetryReadsCurrentRoute() throws {
+        for kind in ["rdp", "vnc"] {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let record = try Self.savedDesktop(kind, url, config: #"{"desktopGatewayID":"missing"}"#)
+            let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+            let manager = SequencedUploadIntegrationGraphicsRuntimeManager(outcomes: [
+                .success(GraphicsRuntimeStatus(runtimeID: "updated_desktop_\(kind)", status: "running", diagnostic: "running"))
+            ])
+            let controller = WorkbenchWindowController(
+                workspaceViewController: workspace, licenseAccess: UnrestrictedLicenseFeatureAccessProvider(),
+                databasePathProvider: { url.path }, graphicsRuntimeManager: manager,
+                rdpSessionFormPresenter: { _, _, reply in reply(RDPSessionFormResult(
+                    user: "test", password: "example", domain: nil, security: .nla, ignoreCert: false,
+                    width: 800, height: 600, quality: 7)) },
+                graphicsAdapterPathProvider: { _ in "/Applications/Stacio.app/Contents/Adapters/vnc" }
+            )
+            controller.loadWindow()
+            _ = try controller.openSavedSession(record)
+            let pane = try XCTUnwrap(workspace.currentTerminalPane as? GraphicsSessionPaneViewController)
+            XCTAssertTrue(waitUntil { pane.visibleTextSnapshotForTesting.contains("找不到此桌面会话指定的 SSH 网关") })
+            XCTAssertTrue(manager.requests.isEmpty)
+            let retry = try XCTUnwrap(uploadIntegrationSubview(in: pane.view, identifier: "Stacio.ConnectionState.retry") as? NSButton)
+            _ = try CoreBridge.updateSessionRecord(databasePath: url.path, id: record.id, update: SessionUpdate(
+                name: nil, protocol: nil, folderId: nil, host: nil, port: nil, username: nil, privateKeyPath: nil,
+                credentialId: nil, tags: nil, configJson: "{}"))
+            retry.performClick(nil)
+            XCTAssertTrue(waitUntil { manager.requests.count == 1 && pane.runtimeID == "updated_desktop_\(kind)" })
+            XCTAssertNil(manager.requests.first?.desktopForwardID, "Retry should use newly selected direct connection")
+            workspace.closeCurrentTerminal()
+        }
+    }
 
     func testLateSuccessfulRuntimeIsStoppedWhenPendingGraphicsPaneWasClosed() throws {
         let lateSession = UploadIntegrationEmbeddedGraphicsSession()
@@ -350,8 +446,11 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
         )
         defer { runtimeManager.releaseStartGate() }
         let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let databaseURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: databaseURL) }
         let controller = WorkbenchWindowController(
             workspaceViewController: workspace,
+            databasePathProvider: { databaseURL.path },
             graphicsRuntimeManager: runtimeManager,
             graphicsAdapterPathProvider: { _ in
                 "/Applications/Stacio.app/Contents/Adapters/vnc"
@@ -359,7 +458,7 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
         )
 
         controller.loadWindow()
-        _ = try controller.openSavedSession(Self.vncSession())
+        _ = try controller.openSavedSession(Self.savedDesktop("vnc", databaseURL))
         let pane = try XCTUnwrap(
             workspace.currentTerminalPane as? GraphicsSessionPaneViewController
         )
@@ -425,36 +524,20 @@ final class GraphicsWorkbenchUploadIntegrationTests: XCTestCase {
         XCTAssertNil(pane.statusToastTextForTesting)
     }
 
-    private static func vncSession() -> SessionRecord {
-        SessionRecord(
-            id: "session_vnc_retry_integration",
-            folderId: nil,
-            name: "VNC Desktop",
-            protocol: "vnc",
-            host: "desktop.example.com",
-            port: 5900,
-            username: "admin",
-            privateKeyPath: nil,
-            credentialId: nil,
-            tags: [],
-            lastOpenedAt: nil
-        )
+    private static func savedDesktop(_ kind: String, _ url: URL, config: String? = nil) throws -> SessionRecord {
+        try CoreBridge.createSessionRecord(databasePath: url.path, draft: SessionDraft(
+            folderId: nil, name: "Desktop", protocol: kind, host: "desktop.example.com",
+            port: kind == "rdp" ? 3389 : 5900, username: "admin", privateKeyPath: nil,
+            credentialId: nil, tags: [], configJson: config
+        ))
     }
 
-    private static func rdpSession() -> SessionRecord {
-        SessionRecord(
-            id: "session_rdp_retry_integration",
-            folderId: nil,
-            name: "RDP Desktop",
-            protocol: "rdp",
-            host: "windows.example.com",
-            port: 3389,
-            username: "admin",
-            privateKeyPath: nil,
-            credentialId: nil,
-            tags: [],
-            lastOpenedAt: nil
-        )
+}
+
+private struct UnexpectedDesktopPrompt: SavedSessionAuthenticationPrompting {
+    func promptForSavedSessionAuthentication(host: String, initialUsername: String?, parentWindow: NSWindow?) -> SavedSessionAuthenticationInput? {
+        XCTFail("The generic credential dialog must not appear before the RDP sheet")
+        return nil
     }
 }
 

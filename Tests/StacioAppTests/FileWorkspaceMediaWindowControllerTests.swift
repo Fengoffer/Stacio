@@ -296,6 +296,48 @@ final class FileWorkspaceMediaWindowControllerTests: XCTestCase {
         XCTAssertEqual(result.height, 1)
     }
 
+    func testLocalPreviewStreamsTheTargetOfARelativeSymbolicLink() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = directory.appendingPathComponent("origin.png")
+        let link = directory.appendingPathComponent("linked.png")
+        try Self.onePixelPNG.write(to: image)
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: image.lastPathComponent)
+
+        let controller = showMediaWindow(document: FileWorkspaceMediaDocument(localURL: link))
+        defer { controller.close() }
+        let playback = controller.mediaViewController.document
+        XCTAssertEqual(playback.fileName, link.lastPathComponent)
+        XCTAssertEqual(playback.byteCount, UInt64(Self.onePixelPNG.count))
+        let (data, response) = try await URLSession.shared.data(from: playback.sourceURL)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(data, Self.onePixelPNG)
+    }
+
+    func testDirectLocalPreviewRevokesOnlyItsOwnPlaybackURLOnClose() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("图 #1.png")
+        try Self.onePixelPNG.write(to: file)
+        let document = FileWorkspaceMediaDocument(localURL: file)
+        let first = showMediaWindow(document: document)
+        let second = showMediaWindow(document: document)
+        defer { second.close() }
+        let firstURL = first.mediaViewController.document.sourceURL
+        let secondURL = second.mediaViewController.document.sourceURL
+        XCTAssertEqual(firstURL.host, "127.0.0.1")
+        XCTAssertNotEqual(firstURL, secondURL)
+        first.close()
+
+        let (_, revoked) = try await URLSession.shared.data(from: firstURL)
+        XCTAssertEqual((revoked as? HTTPURLResponse)?.statusCode, 404)
+        let (data, active) = try await URLSession.shared.data(from: secondURL)
+        XCTAssertEqual((active as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(data, Self.onePixelPNG)
+    }
+
     func testRemoteImageResourceActuallyLoadsThroughCustomScheme() throws {
         let reader = FileWorkspaceMediaRecordingReader(data: Self.onePixelPNG)
         let sourceURL = RemoteFileOnlineMediaRegistry.shared.register(

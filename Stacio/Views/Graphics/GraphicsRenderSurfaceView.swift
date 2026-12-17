@@ -1,7 +1,11 @@
 import AppKit
+import QuartzCore
+import CoreVideo
+import IOSurface
 
 final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
     private static let resizeCoordinateMappingGracePeriod: TimeInterval = 0.75
+    var preserveInitialDesktopSize = false
 
     var inputHandler: ((GraphicsInputEvent) -> Void)? {
         didSet {
@@ -16,17 +20,13 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
     /// 真实拖拽文件时的回调。非 nil 时 performDragOperation 走此回调（用于 FilesCoordinator 上传）；
     /// 为 nil 时回退到 inputHandler 的 .fileDrop 事件（保持测试兼容）。
     var onFileDrop: (([String]) -> Void)?
+    var onPasteFiles: (([String]) -> Void)?
+    var filePasteboardProvider: () -> NSPasteboard = { .general }
+    private(set) var pasteGeneration: UInt64 = 0
     private let toastLayer = CATextLayer()
     private var toastHideWorkItem: DispatchWorkItem?
-    private let statusBarLayer = CATextLayer()
-    private var frameCount: Int = 0
-    private var currentFps: Int = 0
-    private var fpsTimer: DispatchSourceTimer?
-    private var currentRttMs: Int = 0
-    private var currentNetworkMode: String = "normal"
-    private var isStatusBarVisible = false
     private(set) var renderedFrameSizeForTesting: CGSize?
-    private(set) var remotePointerPositionForTesting: CGPoint?
+    var remotePointerPositionForTesting: CGPoint? { pointerPosition }
     private(set) var remotePointerBitmapSizeForTesting: CGSize?
     private(set) var remotePointerAnchorPointForTesting: CGPoint?
     var isRemotePointerVisibleForTesting: Bool {
@@ -36,7 +36,7 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
         remotePointerPresentation == .localDefault
     }
     var isSystemCursorHiddenForTesting: Bool {
-        remotePointerPresentation != .localDefault
+        remotePointerPresentation == .hidden
     }
     var statusToastTextForTesting: String? {
         toastLayer.string as? String
@@ -48,13 +48,54 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
         layer?.contents != nil
     }
 
+    var hasRenderedImage: Bool { latestFrameSize != nil }
     private var latestFrameSize: CGSize?
+    var onDisplayRefreshRateChanged: ((Int) -> Void)?
+    private var refreshRate: Int?
+    private var presentationLink: CADisplayLink?
+    private var detachedFromWindow = false
+    private weak var presentationScreen: NSScreen?
+    private var queuedFrame: GraphicsFrame?
+    private var readPendingUpdate: (() -> DesktopFrameUpdate?)?
+    private struct FrameBuffer {
+        let surface: IOSurface
+        // Union of every update since this particular buffer was last used.
+        var damage: CGRect
+    }
+    private var frameBuffers: [FrameBuffer] = []
+
+    // CADisplayLink retains its target. The run loop must not own a desktop tab.
+    private final class DisplayTarget: NSObject {
+        weak var surface: GraphicsRenderSurfaceView?
+
+        @objc func refresh(_ sender: CADisplayLink) {
+            guard let surface, surface.presentationLink === sender else { sender.invalidate(); return }
+            surface.presentQueuedFrame()
+        }
+    }
+    // AppKit changes the view's window, backing scale and bounds *inside* enter/exit.
+    // These are local presentation changes, never a remote monitor hot-plug.
+    private var presentingDesktopFullScreen = false
+    private var fullScreenExitButton: NSButton?
+    private var fullScreenDidEnd: (() -> Void)?
     private var latestMousePosition = CGPoint.zero
+    private var pointerPosition: CGPoint?
+    private weak var mouseEventWindow: NSWindow?
+    // Multiple split panes can share a window. The last visible desktop
+    // restores its original setting when the user returns to a terminal.
+    private static let mouseEventWindows = NSMapTable<NSWindow, MouseEventRegistration>.weakToStrongObjects()
+    private final class MouseEventRegistration {
+        var count = 0
+        var previouslyEnabled = false
+    }
     private var remotePointerPresentation: RemotePointerPresentation = .localDefault
     private var suppressedKeyUpKeyCodes = Set<UInt16>()
     private var activeMouseButtonRawValues = Set<UInt8>()
     private var activeKeyScancodes = Set<ModifierScancode>()
     private var activeModifierScancodes = Set<ModifierScancode>()
+    // Defer the Windows key while a local file paste is possible. Releasing a
+    // lone Windows key before Ctrl+V would open Start on the remote desktop.
+    private var pendingCommand: ModifierScancode?
     private var scrollRemainderX: CGFloat = 0
     private var scrollRemainderY: CGFloat = 0
     private var markedTextStorage = NSMutableAttributedString(string: "")
@@ -68,8 +109,9 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
     private var resizeDeliveryWorkItem: DispatchWorkItem?
     private var optimisticRemoteFrameSize: CGSize?
     private var resizeCoordinateMappingFallbackWorkItem: DispatchWorkItem?
-    private var mouseTrackingArea: NSTrackingArea?
-    private let remotePointerLayer = CAShapeLayer()
+    // The window server owns the only cursor. Drawing a second copy on the
+    // desktop leaves a ghost when AppKit changes cursor rects or key windows.
+    private(set) var desktopCursor: NSCursor = .arrow
     private lazy var transparentCursor: NSCursor = {
         let image = NSImage(size: NSSize(width: 1, height: 1))
         image.lockFocus()
@@ -81,10 +123,12 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
 
     override func resignFirstResponder() -> Bool {
         let didResign = super.resignFirstResponder()
         if didResign {
+            pasteGeneration &+= 1
             releaseActiveMouseButtons()
             releaseActiveKeys()
             releaseActiveModifiers()
@@ -100,13 +144,18 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
         layer?.backgroundColor = NSColor.black.cgColor
         layer?.contentsGravity = .resize
         updateBackingScaleForRendering()
-        configureRemotePointerLayer()
+        // The pane can replace a certificate prompt in an already-key window.
+        // Track immediately, including before the first AppKit layout pass.
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited, .cursorUpdate],
+            owner: self,
+            userInfo: nil
+        ))
         setAccessibilityIdentifier("Stacio.Graphics.renderSurface")
         setAccessibilityRole(.image)
         registerForDraggedTypes([.fileURL])
         configureToastLayer()
-        configureStatusBar()
-        startFpsTimer()
     }
 
     @available(*, unavailable)
@@ -114,15 +163,104 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
         nil
     }
 
-    func display(_ frame: GraphicsFrame) {
-        guard let image = makeImage(from: frame) else { return }
-        latestFrameSize = CGSize(width: frame.width, height: frame.height)
+    deinit {
+        presentationLink?.invalidate()
+    }
+
+    // Never hold the first picture or a dimension change behind a display tick.
+    // All patches are composed by the session before reaching this mailbox.
+    @discardableResult
+    func submit(_ frame: GraphicsFrame) -> Bool {
+        guard canPresent(frame) else { return false }
+        guard latestFrameSize == CGSize(width: frame.width, height: frame.height) else {
+            queuedFrame = nil
+            readPendingUpdate = nil
+            return display(frame)
+        }
+        queuedFrame = frame
+        schedulePresentation()
+        return true
+    }
+
+    // The canvas can be read lazily. All patches up to the actual refresh
+    // then contribute to one snapshot, without a second frame-rate timer.
+    func requestPresentation(_ read: @escaping () -> DesktopFrameUpdate?) {
+        readPendingUpdate = read
+        schedulePresentation()
+    }
+
+    private func schedulePresentation() {
+        guard let window, window.isVisible, !window.isMiniaturized, let screen = window.screen,
+              !isHiddenOrHasHiddenAncestor, let refreshRate else {
+            presentQueuedFrame()
+            return
+        }
+        if presentationLink == nil {
+            let target = DisplayTarget()
+            target.surface = self
+            let link = screen.displayLink(target: target, selector: #selector(DisplayTarget.refresh(_:)))
+            let rate = Float(refreshRate)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(30, rate), maximum: rate, preferred: rate)
+            link.add(to: .main, forMode: .common)
+            presentationLink = link
+        }
+        if presentationLink?.isPaused == true { presentationLink?.isPaused = false }
+    }
+
+    private func presentQueuedFrame() {
+        let frame = queuedFrame
+        let read = readPendingUpdate
+        queuedFrame = nil
+        readPendingUpdate = nil
+        if let update = read?() {
+            display(update.frame, damage: update.changedRegion)
+        } else if let frame {
+            display(frame)
+        } else {
+            presentationLink?.isPaused = true
+        }
+    }
+
+    private func resetPresentationLink() {
+        presentationLink?.invalidate()
+        presentationLink = nil
+        presentQueuedFrame()
+    }
+
+    @objc private func displayEnvironmentChanged(_ notification: Notification) {
+        updateDisplayRate()
+    }
+
+    private func updateDisplayRate() {
+        guard let screen = window?.screen else { return }
+        let fps = DesktopRefreshRate.limit(screen.maximumFramesPerSecond)
+        let visible = !isHiddenOrHasHiddenAncestor && window?.isMiniaturized == false
+        if !visible { frameBuffers.removeAll() }
+        let target = visible ? fps : min(fps, 15)
+        guard target != refreshRate || presentationScreen !== screen else { return }
+        resetPresentationLink()
+        presentationScreen = screen
+        guard target != refreshRate else { return }
+        refreshRate = target
+        onDisplayRefreshRateChanged?(target)
+    }
+
+    @discardableResult
+    func display(_ frame: GraphicsFrame, damage: CGRect? = nil) -> Bool {
+        guard let image = makeLayerContents(from: frame, damage: damage) else { return false }
+        let size = CGSize(width: frame.width, height: frame.height)
+        if latestFrameSize != size {
+            latestFrameSize = size
+            if isInFullScreenMode { window?.invalidateCursorRects(for: self) }
+        }
         clearOptimisticRemoteFrameSize()
         renderedFrameSizeForTesting = latestFrameSize
-        frameCount += 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         layer?.contents = image
-        needsDisplay = true
+        CATransaction.commit()
         sendResizeEventIfNeeded()
+        return true
     }
 
     func sendInputForTesting(_ event: GraphicsInputEvent) {
@@ -144,35 +282,14 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
     }
 
     func updateRemotePointerPosition(x: Int, y: Int) {
-        let localPoint = localPoint(remoteX: x, remoteY: y)
-        remotePointerPositionForTesting = localPoint
-        if remotePointerPresentation == .bitmap,
-           remotePointerLayer.superlayer == nil {
-            layer?.addSublayer(remotePointerLayer)
-        }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        remotePointerLayer.position = localPoint
-        remotePointerLayer.isHidden = remotePointerPresentation != .bitmap
-        CATransaction.commit()
-        setNeedsDisplay(bounds)
+        pointerPosition = localPoint(remoteX: x, remoteY: y)
     }
 
     func setRemotePointerVisible(_ isVisible: Bool) {
-        if isVisible {
-            remotePointerPresentation = .localDefault
-            configureRemotePointerLayer()
-            remotePointerBitmapSizeForTesting = nil
-            remotePointerAnchorPointForTesting = nil
-        } else {
-            remotePointerPresentation = .hidden
-        }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        remotePointerLayer.isHidden = true
-        CATransaction.commit()
-        resetCursorRects()
-        setNeedsDisplay(bounds)
+        remotePointerBitmapSizeForTesting = nil
+        remotePointerAnchorPointForTesting = nil
+        remotePointerPresentation = isVisible ? .localDefault : .hidden
+        setDesktopCursor(isVisible ? .arrow : transparentCursor)
     }
 
     func setRemotePointerBitmap(_ bitmap: GraphicsPointerBitmap) {
@@ -182,6 +299,7 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
               bitmap.hotspotY >= 0,
               bitmap.hotspotX < bitmap.width,
               bitmap.hotspotY < bitmap.height,
+              bitmap.width <= bitmap.rgbaPixels.count / 4 / bitmap.height,
               bitmap.rgbaPixels.count == bitmap.width * bitmap.height * 4,
               let image = makePointerImage(from: bitmap)
         else {
@@ -192,26 +310,100 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
             x: CGFloat(bitmap.hotspotX) / CGFloat(bitmap.width),
             y: CGFloat(bitmap.hotspotY) / CGFloat(bitmap.height)
         )
-        if remotePointerLayer.superlayer == nil {
-            layer?.addSublayer(remotePointerLayer)
-        }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        remotePointerLayer.path = nil
-        remotePointerLayer.contents = image
-        remotePointerLayer.bounds = CGRect(x: 0, y: 0, width: bitmap.width, height: bitmap.height)
-        remotePointerLayer.anchorPoint = remotePointerAnchorPointForTesting ?? .zero
-        remotePointerLayer.fillColor = nil
-        remotePointerLayer.strokeColor = nil
-        remotePointerLayer.shadowOpacity = 0
-        remotePointerLayer.isHidden = false
-        CATransaction.commit()
+        // Bitmap pixels and hotspot use the same top-left origin. Keep the
+        // natural point size, limiting oversized cursors with one uniform scale.
+        let scale = min(1, 128 / CGFloat(max(bitmap.width, bitmap.height)))
+        let size = NSSize(width: CGFloat(bitmap.width) * scale, height: CGFloat(bitmap.height) * scale)
+        let hotspot = NSPoint(x: CGFloat(bitmap.hotspotX) * scale, y: CGFloat(bitmap.hotspotY) * scale)
         remotePointerPresentation = .bitmap
-        resetCursorRects()
-        setNeedsDisplay(bounds)
+        setDesktopCursor(NSCursor(image: NSImage(cgImage: image, size: size), hotSpot: hotspot))
+    }
+
+    private func setDesktopCursor(_ cursor: NSCursor) {
+        desktopCursor = cursor
+        guard let window, !isHiddenOrHasHiddenAncestor else { return }
+        window.invalidateCursorRects(for: self)
+        // A server-side shape change can arrive without any mouse motion.
+        // Only replace the current cursor if this surface is still under it.
+        guard window.isKeyWindow, window.attachedSheet == nil, let content = window.contentView else { return }
+        let location = window.mouseLocationOutsideOfEventStream
+        guard content.hitTest(content.superview?.convert(location, from: nil) ?? location) === self else { return }
+        self.cursor(at: convert(location, from: nil)).set()
+    }
+
+    // Use AppKit's view-level full screen so only the active desktop moves.
+    // The existing session and its input/clipboard callbacks stay attached.
+    func presentDesktopFullScreen(on screen: NSScreen, didEnd: @escaping () -> Void) {
+        guard !presentingDesktopFullScreen, !isInFullScreenMode, let hostWindow = window else { return }
+        presentingDesktopFullScreen = true
+        cancelPendingResizeDelivery()
+        clearOptimisticRemoteFrameSize()
+        let presentation: NSApplication.PresentationOptions = [.autoHideMenuBar, .autoHideDock]
+        releaseActiveInputForFocusLoss()
+        guard enterFullScreenMode(screen, withOptions: [
+            .fullScreenModeAllScreens: false,
+            .fullScreenModeApplicationPresentationOptions: presentation.rawValue,
+            .fullScreenModeWindowLevel: NSWindow.Level.normal.rawValue
+        ]) else {
+            presentingDesktopFullScreen = false
+            sendResizeEventIfNeeded()
+            showStatusToast("暂时无法进入全屏。")
+            return
+        }
+        fullScreenDidEnd = didEnd
+        layer?.contentsGravity = .resizeAspect
+        window?.invalidateCursorRects(for: self)
+        NotificationCenter.default.addObserver(self, selector: #selector(hostWindowWillClose(_:)),
+                                               name: NSWindow.willCloseNotification, object: hostWindow)
+        let button = NSButton(title: "退出全屏", target: self, action: #selector(dismissDesktopFullScreen))
+        button.identifier = NSUserInterfaceItemIdentifier("Stacio.Graphics.tools.exitFullScreen")
+        button.toolTip = "退出全屏 (⌃⌘F)"
+        button.bezelStyle = .rounded
+        button.controlSize = .large
+        button.image = NSImage(systemSymbolName: "arrow.down.right.and.arrow.up.left", accessibilityDescription: nil)
+        button.imagePosition = .imageLeading
+        button.refusesFirstResponder = true
+        button.sizeToFit()
+        button.setFrameOrigin(NSPoint(x: floor((bounds.width - button.frame.width) / 2), y: 12))
+        button.autoresizingMask = [.minXMargin, .maxXMargin, .maxYMargin]
+        button.isHidden = true
+        addSubview(button)
+        fullScreenExitButton = button
+        window?.makeFirstResponder(self)
+    }
+
+    @objc private func hostWindowWillClose(_ notification: Notification) {
+        dismissDesktopFullScreen()
+    }
+
+    @objc func dismissDesktopFullScreen() {
+        guard let didEnd = fullScreenDidEnd else { return }
+        fullScreenDidEnd = nil
+        NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+        fullScreenExitButton?.removeFromSuperview()
+        fullScreenExitButton = nil
+        releaseActiveInputForFocusLoss()
+        if isInFullScreenMode { exitFullScreenMode(options: nil) }
+        layer?.contentsGravity = .resize
+        if let superview { frame = superview.bounds }
+        presentingDesktopFullScreen = false
+        sendResizeEventIfNeeded()
+        if !isHiddenOrHasHiddenAncestor { window?.makeFirstResponder(self) }
+        didEnd()
+    }
+
+    private func handleFullScreenShortcut(_ event: NSEvent) -> Bool {
+        guard fullScreenExitButton != nil, event.type == .keyDown, event.keyCode == 3,
+              event.modifierFlags.intersection([.command, .control, .shift, .option]) == [.control, .command]
+        else { return false }
+        dismissDesktopFullScreen()
+        suppressedKeyUpKeyCodes.insert(event.keyCode)
+        return true
     }
 
     func releaseActiveInputForFocusLoss() {
+        fullScreenExitButton?.isHidden = true
+        pasteGeneration &+= 1
         releaseActiveMouseButtons()
         releaseActiveKeys()
         releaseActiveModifiers()
@@ -223,41 +415,129 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
         sendResizeEventIfNeeded()
     }
 
+    private static let displayNotifications = [NSWindow.didChangeScreenNotification,
+                                               NSWindow.didMiniaturizeNotification,
+                                               NSWindow.didDeminiaturizeNotification]
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let window {
+            let center = NotificationCenter.default
+            for name in Self.displayNotifications { center.removeObserver(self, name: name, object: window) }
+            center.removeObserver(self, name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        }
+        detachedFromWindow = newWindow == nil
+        if detachedFromWindow { cancelPendingResizeDelivery() }
+        resetPresentationLink()
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if let window {
+            let center = NotificationCenter.default
+            for name in Self.displayNotifications {
+                center.addObserver(self, selector: #selector(displayEnvironmentChanged(_:)), name: name, object: window)
+            }
+            center.addObserver(self, selector: #selector(displayEnvironmentChanged(_:)),
+                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
+            updateDisplayRate()
+        } else if !presentingDesktopFullScreen, let rate = refreshRate {
+            frameBuffers.removeAll()
+            presentationScreen = nil
+            if rate > 15 {
+                refreshRate = 15
+                onDisplayRefreshRateChanged?(15)
+            }
+        }
+        updateMouseEventWindow()
         updateBackingScaleForRendering()
-        window?.makeFirstResponder(self)
+        if !isHiddenOrHasHiddenAncestor { window?.makeFirstResponder(self) }
         sendResizeEventIfNeeded()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        updateDisplayRate()
+        updateMouseEventWindow()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        updateDisplayRate()
+        updateMouseEventWindow()
+    }
+
+    private func updateMouseEventWindow() {
+        let visibleWindow = isHiddenOrHasHiddenAncestor ? nil : window
+        guard visibleWindow !== mouseEventWindow else { return }
+        if let previous = mouseEventWindow, let registration = Self.mouseEventWindows.object(forKey: previous) {
+            registration.count -= 1
+            if registration.count == 0 {
+                previous.acceptsMouseMovedEvents = registration.previouslyEnabled
+                Self.mouseEventWindows.removeObject(forKey: previous)
+            }
+        }
+        mouseEventWindow = visibleWindow
+        guard let visibleWindow else { return }
+        let registration = Self.mouseEventWindows.object(forKey: visibleWindow) ?? MouseEventRegistration()
+        if registration.count == 0 {
+            registration.previouslyEnabled = visibleWindow.acceptsMouseMovedEvents
+            Self.mouseEventWindows.setObject(registration, forKey: visibleWindow)
+        }
+        registration.count += 1
+        visibleWindow.acceptsMouseMovedEvents = true
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        updateDisplayRate()
         updateBackingScaleForRendering()
         sendResizeEventIfNeeded()
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let mouseTrackingArea {
-            removeTrackingArea(mouseTrackingArea)
-        }
-        let trackingArea = NSTrackingArea(
-            rect: bounds,
-            options: [.activeInKeyWindow, .mouseMoved, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(trackingArea)
-        mouseTrackingArea = trackingArea
+    override func mouseEntered(with event: NSEvent) {
+        mouseMoved(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        pointerPosition = nil
+    }
+
+    // A fixed-size VNC desktop or an outstanding RDP resize can leave black
+    // bars in full screen. Draw and hit-test against the same aspect-fit rect.
+    var desktopRect: NSRect {
+        guard isInFullScreenMode, let size = latestFrameSize else { return bounds }
+        let scale = min(bounds.width / size.width, bounds.height / size.height)
+        let width = size.width * scale, height = size.height * scale
+        return NSRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+    }
+
+    private func cursor(at point: NSPoint) -> NSCursor {
+        if let button = fullScreenExitButton, !button.isHidden, button.frame.contains(point) { return .arrow }
+        return desktopRect.contains(point) ? desktopCursor : .arrow
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        cursor(at: convert(event.locationInWindow, from: nil)).set()
     }
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        let cursor: NSCursor = remotePointerPresentation == .localDefault ? .arrow : transparentCursor
-        addCursorRect(bounds, cursor: cursor)
+        let rect = visibleRect.intersection(desktopRect)
+        if !rect.isEmpty { addCursorRect(rect, cursor: desktopCursor) }
     }
 
     override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard !isHiddenOrHasHiddenAncestor, visibleRect.contains(point) else { return }
+        if let button = fullScreenExitButton {
+            button.isHidden = point.y > (button.isHidden ? 10 : button.frame.maxY + 10)
+            if window?.isKeyWindow == true {
+                let desired = cursor(at: point)
+                if NSCursor.current !== desired { desired.set() }
+            }
+            guard desktopRect.contains(point), button.isHidden || !button.frame.contains(point) else { return }
+        }
         sendMouseMove(event)
     }
 
@@ -301,6 +581,7 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        guard !isInFullScreenMode || desktopRect.contains(convert(event.locationInWindow, from: nil)) else { return }
         let point = remotePoint(for: event)
         let (deltaX, deltaY) = accumulateScrollDeltas(
             deltaX: event.scrollingDeltaX,
@@ -327,7 +608,46 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
         return (integralX, integralY)
     }
 
+    @objc func paste(_ sender: Any?) {
+        if let onPasteFiles {
+            let paths = Self.fileDropPaths(from: filePasteboardProvider())
+            if !paths.isEmpty {
+                onPasteFiles(paths)
+                return
+            }
+        }
+        if let text = pasteboardStringProvider(), !text.isEmpty {
+            inputHandler?(.clipboardTextPaste(text))
+        }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self, handleFullScreenShortcut(event) || handleFilePasteShortcut(event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    private func handleFilePasteShortcut(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown, event.keyCode == 9, let onPasteFiles else { return false }
+        let flags = event.modifierFlags.intersection([.command, .control, .shift, .option])
+        guard flags == .command || flags == .control else { return false }
+        let paths = Self.fileDropPaths(from: filePasteboardProvider())
+        guard !paths.isEmpty else { return false }
+        if !event.isARepeat {
+            suppressedKeyUpKeyCodes.insert(event.keyCode)
+            onPasteFiles(paths)
+        }
+        return true
+    }
+
+    func beginFilePaste() -> UInt64 {
+        pasteGeneration &+= 1
+        releaseActiveModifiers()
+        return pasteGeneration
+    }
+
     override func keyDown(with event: NSEvent) {
+        if handleFullScreenShortcut(event) || handleFilePasteShortcut(event) { return }
+        flushPendingCommand()
         if isPasteShortcut(event) {
             guard suppressedKeyUpKeyCodes.insert(event.keyCode).inserted else {
                 return
@@ -368,6 +688,7 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
     override func flagsChanged(with event: NSEvent) {
         guard let modifier = Self.modifierScancode(forMacKeyCode: event.keyCode) else { return }
         let scancode = ModifierScancode(scancode: modifier.scancode, isExtended: modifier.isExtended)
+        flushPendingCommand()
         if event.keyCode == 57 {
             inputHandler?(.key(scancode: scancode.scancode, isExtended: scancode.isExtended, isPressed: true))
             inputHandler?(.key(scancode: scancode.scancode, isExtended: scancode.isExtended, isPressed: false))
@@ -384,6 +705,10 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
             .intersection(.deviceIndependentFlagsMask)
             .contains(modifier.flag)
         else { return }
+        if modifier.flag == .command && onPasteFiles != nil && filePasteboardProvider().types?.contains(.fileURL) == true {
+            pendingCommand = scancode
+            return
+        }
         activeModifierScancodes.insert(scancode)
         inputHandler?(.key(scancode: scancode.scancode, isExtended: scancode.isExtended, isPressed: true))
     }
@@ -508,15 +833,62 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
         return true
     }
 
-    private func makeImage(from frame: GraphicsFrame) -> CGImage? {
-        guard frame.pixelFormat == .bgra8Unorm,
-              frame.width > 0,
-              frame.height > 0,
-              frame.bytesPerRow > 0,
-              let provider = CGDataProvider(data: frame.pixels as CFData)
-        else {
-            return nil
+    // CALayer can present BGRA IOSurfaces directly. Never overwrite either the
+    // current layer contents or a previous frame still used by WindowServer.
+    private func copyIntoFrameBuffer(_ frame: GraphicsFrame, damage: CGRect?) -> IOSurface? {
+        if let first = frameBuffers.first?.surface, first.width != frame.width || first.height != frame.height {
+            frameBuffers.removeAll()
         }
+        let bounds = CGRect(x: 0, y: 0, width: frame.width, height: frame.height)
+        let changed = damage.flatMap { bounds.contains($0) && !$0.isEmpty ? $0.integral : nil } ?? bounds
+        for index in frameBuffers.indices {
+            frameBuffers[index].damage = frameBuffers[index].damage.union(changed)
+        }
+        let current = layer?.contents as? IOSurface
+        let index: Int
+        if let available = frameBuffers.firstIndex(where: { $0.surface !== current && !$0.surface.isInUse }) {
+            index = available
+        } else {
+            guard frameBuffers.count < 3, frame.width * frame.height <= 4096 * 2560,
+                  let created = IOSurface(properties: [.width: frame.width, .height: frame.height,
+                      .bytesPerElement: 4, .pixelFormat: kCVPixelFormatType_32BGRA]) else { return nil }
+            index = frameBuffers.count
+            frameBuffers.append(FrameBuffer(surface: created, damage: bounds))
+        }
+        let buffer = frameBuffers[index].surface
+        let region = frameBuffers[index].damage
+        let stride = buffer.bytesPerRow
+        let rowBytes = Int(region.width) * 4
+        let offset = Int(region.minX) * 4
+        guard stride >= frame.width * 4, buffer.lock(options: [], seed: nil) == KERN_SUCCESS else { return nil }
+        let destination = buffer.baseAddress
+        frame.pixels.withUnsafeBytes { bytes in
+            guard let source = bytes.baseAddress else { return }
+            if stride == rowBytes && frame.bytesPerRow == rowBytes && region == bounds {
+                destination.copyMemory(from: source, byteCount: rowBytes * frame.height)
+            } else {
+                for row in Int(region.minY)..<Int(region.maxY) {
+                    destination.advanced(by: row * stride + offset).copyMemory(
+                        from: source.advanced(by: row * frame.bytesPerRow + offset), byteCount: rowBytes)
+                }
+            }
+        }
+        guard buffer.unlock(options: [], seed: nil) == KERN_SUCCESS else { return nil }
+        frameBuffers[index].damage = .null
+        return buffer
+    }
+
+    private func canPresent(_ frame: GraphicsFrame) -> Bool {
+        frame.pixelFormat == .bgra8Unorm &&
+            (1...8192).contains(frame.width) && (1...8192).contains(frame.height) &&
+            frame.bytesPerRow >= frame.width * 4 && frame.pixels.count / frame.bytesPerRow >= frame.height
+    }
+
+    private func makeLayerContents(from frame: GraphicsFrame, damage: CGRect?) -> AnyObject? {
+        guard canPresent(frame) else { return nil }
+        if !detachedFromWindow, !isHiddenOrHasHiddenAncestor, window?.isMiniaturized != true,
+           let buffer = copyIntoFrameBuffer(frame, damage: damage) { return buffer }
+        guard let provider = CGDataProvider(data: frame.pixels as CFData) else { return nil }
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.union(
             CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue)
         )
@@ -553,31 +925,6 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
             shouldInterpolate: false,
             intent: .defaultIntent
         )
-    }
-
-    private func configureRemotePointerLayer() {
-        updateBackingScaleForRendering()
-        remotePointerLayer.contents = nil
-        remotePointerLayer.bounds = CGRect(x: 0, y: 0, width: 12, height: 18)
-        remotePointerLayer.anchorPoint = CGPoint(x: 0, y: 0)
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: 0, y: 0))
-        path.addLine(to: CGPoint(x: 0, y: 16))
-        path.addLine(to: CGPoint(x: 4, y: 12))
-        path.addLine(to: CGPoint(x: 7, y: 18))
-        path.addLine(to: CGPoint(x: 9, y: 17))
-        path.addLine(to: CGPoint(x: 6, y: 11))
-        path.addLine(to: CGPoint(x: 12, y: 11))
-        path.closeSubpath()
-        remotePointerLayer.path = path
-        remotePointerLayer.fillColor = NSColor.white.cgColor
-        remotePointerLayer.strokeColor = NSColor.black.withAlphaComponent(0.85).cgColor
-        remotePointerLayer.lineWidth = 1
-        remotePointerLayer.shadowColor = NSColor.black.cgColor
-        remotePointerLayer.shadowOpacity = 0.45
-        remotePointerLayer.shadowRadius = 1
-        remotePointerLayer.shadowOffset = CGSize(width: 0, height: 1)
-        remotePointerLayer.isHidden = true
     }
 
     private func configureToastLayer() {
@@ -625,107 +972,26 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
         CATransaction.commit()
     }
 
-    // MARK: - 状态栏覆盖层（FPS / 网络 / 分辨率 / RTT）
-
-    private func configureStatusBar() {
-        statusBarLayer.fontSize = 11
-        statusBarLayer.foregroundColor = NSColor.white.cgColor
-        statusBarLayer.backgroundColor = NSColor.black.withAlphaComponent(0.6).cgColor
-        statusBarLayer.cornerRadius = 4
-        statusBarLayer.alignmentMode = .left
-        statusBarLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        statusBarLayer.isHidden = true
-        statusBarLayer.truncationMode = .end
-        statusBarLayer.isWrapped = false
-    }
-
-    private func startFpsTimer() {
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.currentFps = self.frameCount
-            self.frameCount = 0
-            self.updateStatusBar()
-        }
-        timer.resume()
-        fpsTimer = timer
-    }
-
-    /// 更新网络状态（由 GraphicsSessionPaneViewController 从 onNetworkStatus 回调转发）。
-    func updateNetworkStatus(rttMs: Int, mode: String) {
-        currentRttMs = rttMs
-        currentNetworkMode = mode
-        updateStatusBar()
-    }
-
-    /// 显示或隐藏状态栏。
-    func setStatusBarVisible(_ visible: Bool) {
-        isStatusBarVisible = visible
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if visible {
-            if statusBarLayer.superlayer == nil {
-                layer?.addSublayer(statusBarLayer)
-            }
-            statusBarLayer.isHidden = false
-            updateStatusBar()
-        } else {
-            statusBarLayer.isHidden = true
-        }
-        CATransaction.commit()
-    }
-
-    private func updateStatusBar() {
-        guard isStatusBarVisible else { return }
-        let resolutionText: String
-        if let size = latestFrameSize {
-            resolutionText = "\(Int(size.width))×\(Int(size.height))"
-        } else {
-            resolutionText = "—"
-        }
-        let signalIcon = Self.networkSignalIcon(for: currentNetworkMode)
-        let fpsText = currentFps > 0 ? "\(currentFps)fps" : "—"
-        let rttText = currentRttMs > 0 ? "RTT:\(currentRttMs)ms" : ""
-        let statusText = "\(fpsText)  \(signalIcon)  \(resolutionText)  \(rttText)".trimmingCharacters(in: .whitespaces)
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        ]
-        let textSize = (statusText as NSString).size(withAttributes: attributes)
-        let padding: CGFloat = 8
-        let barWidth = textSize.width + padding * 2
-        let barHeight = textSize.height + 6
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        statusBarLayer.frame = CGRect(x: 8, y: 8, width: barWidth, height: barHeight)
-        statusBarLayer.string = statusText
-        statusBarLayer.fontSize = 11
-        CATransaction.commit()
-    }
-
-    private static func networkSignalIcon(for mode: String) -> String {
-        switch mode {
-        case "normal": return "▌▌▌"
-        case "poor": return "▌▌▏"
-        case "very_poor": return "▌▏▏"
-        default: return "▌▌▌"
-        }
-    }
-
-    override func layout() {
-        super.layout()
-        // 状态栏固定在左下角，无需重新定位
-    }
-
     private func sendResizeEventIfNeeded() {
-        guard bounds.width >= 1, bounds.height >= 1 else { return }
-        guard let inputHandler else { return }
+        guard !presentingDesktopFullScreen, !detachedFromWindow, bounds.width >= 1, bounds.height >= 1,
+              let inputHandler else {
+            cancelPendingResizeDelivery()
+            return
+        }
         let scale = backingScaleForRendering()
         let resize = ResizeSignature(
             width: Int((bounds.width * scale).rounded()),
             height: Int((bounds.height * scale).rounded()),
             scalePercent: Int((scale * 100).rounded())
         )
+        // Repeated video frames must not keep restarting the layout debounce.
+        guard pendingResize != resize else { return }
+        // RDP already negotiated the saved size. Initial pane layout (including
+        // Retina backing changes) is not a request to resize the Windows desktop.
+        if preserveInitialDesktopSize && (latestFrameSize == nil || lastSentResize == nil) {
+            lastSentResize = resize
+            return
+        }
         guard latestFrameSize != nil else {
             guard resize != lastSentResize else {
                 cancelPendingResizeDelivery()
@@ -797,7 +1063,7 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
     }
 
     private func beginOptimisticCoordinateMapping(for resize: ResizeSignature) {
-        guard latestFrameSize != nil else { return }
+        guard !preserveInitialDesktopSize, latestFrameSize != nil else { return }
         let requestedSize = CGSize(width: resize.width, height: resize.height)
         optimisticRemoteFrameSize = requestedSize
         resizeCoordinateMappingFallbackWorkItem?.cancel()
@@ -823,7 +1089,7 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
     private func updateBackingScaleForRendering() {
         let scale = backingScaleForRendering()
         layer?.contentsScale = scale
-        remotePointerLayer.contentsScale = scale
+        toastLayer.contentsScale = scale
     }
 
     private func backingScaleForRendering() -> CGFloat {
@@ -831,11 +1097,19 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
     }
 
     private func sendMouseMove(_ event: NSEvent) {
+        if isInFullScreenMode, activeMouseButtonRawValues.isEmpty,
+           [.leftMouseDragged, .rightMouseDragged, .otherMouseDragged].contains(event.type) { return }
         let point = remotePoint(for: event)
         inputHandler?(.mouseMoved(x: point.x, y: point.y))
     }
 
     private func sendMouseButton(_ button: GraphicsMouseButton, isPressed: Bool, event: NSEvent) {
+        if isInFullScreenMode {
+            if isPressed {
+                guard desktopRect.contains(convert(event.locationInWindow, from: nil)) else { return }
+            } else if !activeMouseButtonRawValues.contains(button.rawValue) { return }
+        }
+        flushPendingCommand()
         let point = remotePoint(for: event)
         if isPressed {
             activeMouseButtonRawValues.insert(button.rawValue)
@@ -848,15 +1122,18 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
     private func remotePoint(for event: NSEvent) -> (x: Int, y: Int) {
         let point = convert(event.locationInWindow, from: nil)
         latestMousePosition = point
+        pointerPosition = point
         return remotePoint(forLocalPoint: point)
     }
 
     private func remotePoint(forLocalPoint point: CGPoint) -> (x: Int, y: Int) {
-        let frameSize = remoteFrameSizeForCoordinateMapping()
-        let width = max(1, bounds.width)
-        let height = max(1, bounds.height)
-        let x = Int((point.x / width * frameSize.width).rounded())
-        let y = Int((point.y / height * frameSize.height).rounded())
+        coordinates(for: point, in: remoteFrameSizeForPointerMapping())
+    }
+
+    private func coordinates(for point: CGPoint, in frameSize: CGSize) -> (x: Int, y: Int) {
+        let rect = desktopRect
+        let x = Int(((point.x - rect.minX) / max(1, rect.width) * frameSize.width).rounded())
+        let y = Int(((point.y - rect.minY) / max(1, rect.height) * frameSize.height).rounded())
         return (
             x: max(0, min(max(0, Int(frameSize.width) - 1), x)),
             y: max(0, min(max(0, Int(frameSize.height) - 1), y))
@@ -885,11 +1162,10 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
         let frameSize = remoteFrameSizeForPointerMapping()
         let frameWidth = max(1, frameSize.width)
         let frameHeight = max(1, frameSize.height)
-        let x = CGFloat(remoteX) / frameWidth * max(1, bounds.width)
-        let y = CGFloat(remoteY) / frameHeight * max(1, bounds.height)
+        let rect = desktopRect
         return CGPoint(
-            x: max(0, min(bounds.width, x)),
-            y: max(0, min(bounds.height, y))
+            x: rect.minX + min(1, max(0, CGFloat(remoteX) / frameWidth)) * rect.width,
+            y: rect.minY + min(1, max(0, CGFloat(remoteY) / frameHeight)) * rect.height
         )
     }
 
@@ -930,7 +1206,15 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
         }
     }
 
+    private func flushPendingCommand() {
+        guard let command = pendingCommand else { return }
+        pendingCommand = nil
+        activeModifierScancodes.insert(command)
+        inputHandler?(.key(scancode: command.scancode, isExtended: command.isExtended, isPressed: true))
+    }
+
     private func releaseActiveModifiers() {
+        pendingCommand = nil
         let modifiers = activeModifierScancodes.sorted {
             ($0.scancode, $0.isExtended ? 1 : 0) < ($1.scancode, $1.isExtended ? 1 : 0)
         }
@@ -946,18 +1230,8 @@ final class GraphicsRenderSurfaceView: NSView, NSTextInputClient {
 
     private func sendFileDrop(paths: [String], point: NSPoint) {
         guard paths.isEmpty == false else { return }
-        let frameSize = remoteFrameSizeForCoordinateMapping()
-        let width = max(1, bounds.width)
-        let height = max(1, bounds.height)
-        let x = Int((point.x / width * frameSize.width).rounded())
-        let y = Int((point.y / height * frameSize.height).rounded())
-        inputHandler?(
-            .fileDrop(
-                paths: paths,
-                x: max(0, min(max(0, Int(frameSize.width) - 1), x)),
-                y: max(0, min(max(0, Int(frameSize.height) - 1), y))
-            )
-        )
+        let location = coordinates(for: point, in: remoteFrameSizeForCoordinateMapping())
+        inputHandler?(.fileDrop(paths: paths, x: location.x, y: location.y))
     }
 
     private func remoteFrameSizeForCoordinateMapping() -> CGSize {

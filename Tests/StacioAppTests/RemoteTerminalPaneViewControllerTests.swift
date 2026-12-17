@@ -453,6 +453,36 @@ final class RemoteTerminalPaneViewControllerTests: XCTestCase {
         XCTAssertTrue(controller.terminalOutputTranscript.contains("\r\nroot@host:~# "))
     }
 
+    func testIdlePollReleasesSlotAndEmptyProtectionChangesStillReachTheUI() {
+        let empty = TerminalOutputBatch(runtimeId: "quiet", bytes: Data(), droppedByteCount: 0)
+        let protected = TerminalOutputBatch(
+            runtimeId: "quiet", bytes: Data(), droppedByteCount: 1,
+            protectionActive: true, bufferedByteCount: 4
+        )
+        let bridge = RecordingRemoteTerminalBridge(
+            statuses: [], outputBatches: [
+                empty, protected, empty,
+                TerminalOutputBatch(
+                    runtimeId: "quiet", bytes: Data("ready".utf8), droppedByteCount: 0,
+                    protectionActive: false, bufferedByteCount: 0
+                )
+            ]
+        )
+        let controller = RemoteTerminalPaneViewController(
+            runtimeID: "quiet", title: "quiet", eventSink: RecordingRemoteTerminalEventSink(),
+            bridge: bridge, startsPollingAutomatically: false
+        )
+        controller.loadView()
+        defer { controller.closeTerminal() }
+        controller.setAgentInteractionLocked(true)
+        for visible in [false, true, false, false] {
+            controller.refreshAgentTerminalOutput()
+            XCTAssertTrue(waitForRemoteTerminalCondition { !controller.isPollingRemoteOutputForTesting })
+            XCTAssertEqual(controller.outputProtectionStatusVisibleForTesting, visible)
+        }
+        XCTAssertTrue(waitForRemoteTerminalCondition { controller.terminalOutputTranscript.contains("ready") })
+    }
+
     func testImmediateOutputDrainPollsBridgeOffMainThread() {
         let bridge = ThreadRecordingRemoteTerminalBridge()
         let controller = RemoteTerminalPaneViewController(
@@ -1222,6 +1252,28 @@ final class RemoteTerminalPaneViewControllerTests: XCTestCase {
         XCTAssertEqual(changedDirectories, ["/srv/releases/current"])
     }
 
+    func testRemoteTerminalPreservesRepeatedOSC7ReportsAndResumesPromptFallback() {
+        let controller = RemoteTerminalPaneViewController(
+            runtimeID: "term_remote",
+            title: "deploy@example.com",
+            eventSink: RecordingRemoteTerminalEventSink()
+        )
+        var completions = 0
+        controller.onCommandFinished = { _ in completions += 1 }
+        controller.loadView()
+        let report = "\u{1B}]7;file://api.example.com/srv/app\u{07}"
+        let log = String(repeating: "log\r\n", count: 1_000)
+        controller.feedRemoteOutput(Array((log + report + report + "\u{1B}]7;file://api.example.com/srv").utf8))
+        XCTAssertEqual(completions, 2)
+        XCTAssertEqual(controller.currentRemoteDirectory, "/srv/app")
+        controller.feedRemoteOutput(Array("/next\u{07}".utf8))
+        XCTAssertEqual(completions, 3)
+        XCTAssertEqual(controller.currentRemoteDirectory, "/srv/next")
+        controller.feedRemoteOutput(Array("\r\n\u{1B}[32mdeploy@host:/tmp$ \u{1B}[0m".utf8))
+        XCTAssertEqual(completions, 4)
+        XCTAssertEqual(controller.currentRemoteDirectory, "/tmp")
+    }
+
     func testRemoteTerminalOSC7DirectoryUpdateHandlesVariableCdResult() {
         let sink = RecordingRemoteTerminalEventSink()
         let controller = RemoteTerminalPaneViewController(
@@ -1906,6 +1958,62 @@ final class RemoteTerminalPaneViewControllerTests: XCTestCase {
         XCTAssertEqual(sink.inputEvents.map(\.bytes), [[0x1B, 0x5B, 0x31, 0x3B, 0x31, 0x52]])
     }
 
+    func testAllRemoteConnectionKindsHighlightPromptsAfterTablesAndRedrawWithoutDuplicates() {
+        let table = "+--------------------------------------+\r\n| No running processes found            |\r\n+--------------------------------------+\r\n"
+        let redraw = TerminalPromptPresentation.redrawMarker + "\u{1b}]7;file://fixture/root\u{1b}\\"
+        for kind: RemoteTerminalConnectionKind in [.ssh, .telnet, .serial, .console] {
+            for level: TerminalHighlightLevelPreference in [.ansiOnly, .commandLineEnhanced] {
+                for prompt in ["root@fixture:~# ", "[root@fixture ~]# "] {
+                    for chunks in [
+                        [table + prompt],
+                        [table, prompt],
+                        [table + prompt + redraw + prompt],
+                        [table, prompt, redraw, prompt]
+                    ] {
+                        let suiteName = "StacioAllTransportPrompts-\(UUID().uuidString)"
+                        let defaults = UserDefaults(suiteName: suiteName)!
+                        defer { defaults.removePersistentDomain(forName: suiteName) }
+                        let settingsStore = AppSettingsStore(defaults: defaults)
+                        settingsStore.update { settings in
+                            settings.terminalHighlightLevel = level
+                            settings.terminalRichHighlightingEnabled = true
+                        }
+                        let sink = RecordingRemoteTerminalEventSink()
+                        let controller = RemoteTerminalPaneViewController(
+                            runtimeID: "term_prompt_regression", title: "Fixture",
+                            connectionKind: kind, eventSink: sink, settingsStore: settingsStore,
+                            startsPollingAutomatically: false
+                        )
+                        controller.loadView()
+                        let terminal = controller.terminalView.getTerminal()
+                        terminal.resize(cols: 80, rows: 24)
+                        for chunk in chunks { controller.feedRemoteOutput(Array(chunk.utf8)) }
+                        let context = "\(kind), \(level), \(chunks.count) chunks"
+                        let visibleText = String(decoding: terminal.getBufferAsData(kind: .active, encoding: .utf8), as: UTF8.self)
+                        XCTAssertEqual(visibleText.components(separatedBy: prompt).count - 1, 1, context)
+                        XCTAssertTrue(visibleText.contains("No running processes found"), context)
+                        for (column, character) in prompt.enumerated() {
+                            let cell = terminal.getCharData(col: column, row: 3)
+                            XCTAssertEqual(cell.map { terminal.getCharacter(for: $0) }, character, context)
+                            XCTAssertEqual(cell?.attribute.bg, .trueColor(red: 213, green: 236, blue: 255), context)
+                        }
+                        XCTAssertEqual(terminal.buffer.x, prompt.count, context)
+                        XCTAssertEqual(terminal.buffer.y, 3, context)
+                        XCTAssertEqual(controller.terminalOutputTranscript, chunks.joined(), context)
+                        XCTAssertTrue(sink.userInputEvents.isEmpty, context)
+
+                        // Real Enter presses remain separate prompt rows.
+                        controller.feedRemoteOutput(Array(("\r\n" + prompt + "\r\n" + prompt).utf8))
+                        let afterEnter = String(decoding: terminal.getBufferAsData(kind: .active, encoding: .utf8), as: UTF8.self)
+                        XCTAssertEqual(afterEnter.components(separatedBy: prompt).count - 1, 3, context)
+                        XCTAssertEqual(terminal.buffer.x, prompt.count, context)
+                        XCTAssertEqual(terminal.buffer.y, 5, context)
+                    }
+                }
+            }
+        }
+    }
+
     func testSerialAndBluetoothConsoleUseDedicatedNetworkProfileAndConfiguredTheme() {
         for (runtimeID, kind) in [
             ("term_serial_network_profile", RemoteTerminalConnectionKind.serial),
@@ -2191,7 +2299,7 @@ final class RemoteTerminalPaneViewControllerTests: XCTestCase {
         ])
     }
 
-    func testRemoteTerminalEnterDoesNotAcceptHistoryCompletionForCdRoot() {
+    func testRemoteTerminalDoesNotSuggestHistoricalPathForCdRoot() {
         let sink = RecordingRemoteTerminalEventSink()
         let controller = RemoteTerminalPaneViewController(
             runtimeID: "term_remote",
@@ -2204,8 +2312,8 @@ final class RemoteTerminalPaneViewControllerTests: XCTestCase {
         controller.sendInput(Array("cd /home/\n".utf8))
         controller.sendInput(Array("cd /".utf8))
 
-        XCTAssertTrue(controller.commandHintVisibleTextForTesting.contains("历史记录"))
-        XCTAssertTrue(controller.commandHintVisibleTextForTesting.contains("cd /home/"))
+        XCTAssertFalse(controller.commandHintVisibleTextForTesting.contains("历史记录"))
+        XCTAssertFalse(controller.commandHintVisibleTextForTesting.contains("cd /home/"))
 
         controller.sendInput([13])
 
@@ -2216,7 +2324,7 @@ final class RemoteTerminalPaneViewControllerTests: XCTestCase {
         ])
     }
 
-    func testRemoteTerminalShowsHistoryCommandCompletionBeforeBuiltIns() {
+    func testRemoteTerminalUsesBuiltInSubcommandInsteadOfHistoricalArguments() {
         let sink = RecordingRemoteTerminalEventSink()
         let controller = RemoteTerminalPaneViewController(
             runtimeID: "term_remote",
@@ -2229,15 +2337,15 @@ final class RemoteTerminalPaneViewControllerTests: XCTestCase {
         controller.sendInput(Array("docker compose ps\n".utf8))
         controller.sendInput(Array("docker c".utf8))
 
-        XCTAssertTrue(controller.commandHintVisibleTextForTesting.contains("历史记录"))
-        XCTAssertTrue(controller.commandHintVisibleTextForTesting.contains("docker compose ps"))
+        XCTAssertFalse(controller.commandHintVisibleTextForTesting.contains("历史记录"))
+        XCTAssertTrue(controller.commandHintVisibleTextForTesting.contains("docker compose"))
 
         controller.sendInput([9])
 
         XCTAssertEqual(sink.userInputEvents.map { String(decoding: $0.bytes, as: UTF8.self) }, [
             "docker compose ps\n",
             "docker c",
-            "ompose ps"
+            "ompose "
         ])
         XCTAssertFalse(sink.userInputEvents.contains { $0.bytes == [9] })
     }

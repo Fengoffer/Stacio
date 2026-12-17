@@ -42,7 +42,7 @@ use domain::{
     },
     serial::{validate_serial_config as validate_serial_config_target, SerialConnectionConfig},
     session::{
-        parse_quick_connect as parse_quick_connect_target, QuickConnectTarget, SessionDraft,
+        parse_quick_connect as parse_quick_connect_target, DesktopRouteSession, QuickConnectTarget, SessionDraft,
         SessionError, SessionFolder, SessionRecord, SessionSidebarOrderItem,
         SessionSidebarSnapshot, SessionUpdate,
     },
@@ -142,8 +142,9 @@ use services::{
     terminal_service::TerminalRuntimeRegistry,
     tunnel_service::{
         check_tunnel_local_port_available as check_tunnel_local_port_available_target,
-        start_tunnel as start_tunnel_target, stop_tunnel as stop_tunnel_target, MockTunnelChannel,
-        MockTunnelOutcome, TunnelPumpSignal, TunnelRuntimeManager, TunnelRuntimeStatus,
+        local_bind_error, start_tunnel as start_tunnel_target, stop_tunnel as stop_tunnel_target,
+        MockTunnelChannel, MockTunnelOutcome, TunnelPumpSignal, TunnelRuntimeManager,
+        TunnelRuntimeStatus,
     },
 };
 
@@ -429,20 +430,36 @@ fn start_live_tunnel_pump_if_needed() {
 }
 
 fn run_live_tunnel_pump(signal: Arc<TunnelPumpSignal>) {
+    const NORMAL_INTERVAL: Duration = Duration::from_millis(25);
     let mut marker = signal.marker();
+    let mut regular_due = std::time::Instant::now();
     loop {
-        let has_active_workers = pump_live_tunnels_once();
-        marker = signal.wait_for_next_tick(marker, has_active_workers, Duration::from_millis(25));
+        let wait = {
+            let mut manager = recover_global_lock(live_tunnel_manager());
+            if !manager.has_pending_pump_work() {
+                None
+            } else {
+                if std::time::Instant::now() >= regular_due || !manager.desktop_active() {
+                    let _ = manager.poll_all();
+                    manager.reject_pending_desktop_clients();
+                    regular_due = std::time::Instant::now() + NORMAL_INTERVAL;
+                } else {
+                    manager.pump_desktops();
+                }
+                let remaining = regular_due.saturating_duration_since(std::time::Instant::now());
+                Some(if manager.desktop_active() {
+                    remaining.min(Duration::from_millis(1))
+                } else {
+                    remaining
+                })
+            }
+        };
+        let next = signal.wait_for_next_tick(marker, wait.is_some(), wait.unwrap_or(NORMAL_INTERVAL));
+        if next != marker {
+            regular_due = std::time::Instant::now();
+        }
+        marker = next;
     }
-}
-
-fn pump_live_tunnels_once() -> bool {
-    let mut manager = recover_global_lock(live_tunnel_manager());
-    if manager.active_count() == 0 {
-        return false;
-    }
-    let _ = manager.poll_all();
-    manager.active_count() > 0
 }
 
 fn start_live_shell_pump_if_needed() {
@@ -953,6 +970,14 @@ pub fn list_session_records(
 pub fn list_all_session_records(database_path: String) -> Result<Vec<SessionRecord>, SessionError> {
     let repository = session_repository_for_path(database_path)?;
     repository.list_all_sessions()
+}
+
+#[uniffi::export]
+pub fn list_desktop_route_sessions(
+    database_path: String,
+    include_gateways: bool,
+) -> Result<Vec<DesktopRouteSession>, SessionError> {
+    session_repository_for_path(database_path)?.list_desktop_route_sessions(include_gateways)
 }
 
 #[uniffi::export]
@@ -2885,7 +2910,7 @@ fn import_preview_session(
 }
 
 fn is_supported_import_protocol(protocol: &str) -> bool {
-    matches!(protocol, "ssh" | "sftp" | "scp" | "ftp" | "telnet" | "vnc")
+    matches!(protocol, "ssh" | "sftp" | "scp" | "ftp" | "telnet" | "vnc" | "rdp")
 }
 
 fn normalize_import_source_type(source_type: &str) -> Result<String, SessionError> {
@@ -2893,8 +2918,10 @@ fn normalize_import_source_type(source_type: &str) -> Result<String, SessionErro
         "csv" => Ok("csv".to_string()),
         "legacy_ini" => Ok("legacy_ini".to_string()),
         "json" | "stacio_json" => Ok("stacio_json".to_string()),
-        "xshell" | "mobaxterm" | "windterm" | "securecrt" | "finalshell" | "termius"
-        | "electerm" | "bastion_host" => Ok(source_type.trim().to_ascii_lowercase()),
+        "xshell" | "xterminal" | "mobaxterm" | "windterm" | "securecrt" | "finalshell"
+        | "termius" | "electerm" | "bastion_host" => {
+            Ok(source_type.trim().to_ascii_lowercase())
+        }
         _ => Err(SessionError::InvalidQuickConnect),
     }
 }
@@ -3323,6 +3350,17 @@ pub fn save_tunnel_profile_record(
 }
 
 #[uniffi::export]
+pub fn insert_tunnel_profile_record(
+    database_path: String,
+    record: TunnelProfileRecord,
+) -> Result<bool, SshRuntimeError> {
+    validate_tunnel_profile_target(record.profile.clone()).map_err(tunnel_error_to_ssh_runtime)?;
+    tunnel_repository_for_path(database_path)?
+        .insert_profile_record(&record)
+        .map_err(tunnel_db_error_to_ssh_runtime)
+}
+
+#[uniffi::export]
 pub fn list_tunnel_profiles(
     database_path: String,
     session_id: Option<String>,
@@ -3403,6 +3441,153 @@ pub fn start_live_local_tunnel_runtime_with_proxy_jump(
             proxy_jump,
         )
     })?;
+    notify_live_tunnel_pump();
+    Ok(status)
+}
+
+/// A desktop forward keeps the same loopback listener until explicitly closed.
+#[derive(uniffi::Record)]
+pub struct DesktopForward {
+    pub runtime_id: String,
+    pub port: u16,
+}
+
+/// Keeps the original socket bound until a client can no longer dial it.
+#[derive(uniffi::Object)]
+pub struct DesktopForwardLease {
+    runtime_id: String,
+    port: u16,
+    _listener: Arc<std::net::TcpListener>,
+}
+
+#[uniffi::export]
+impl DesktopForwardLease {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn is_ready(&self) -> bool {
+        recover_global_lock(live_tunnel_manager()).has_active_profile(&self.runtime_id)
+    }
+}
+
+#[uniffi::export]
+pub fn acquire_desktop_forward(runtime_id: String) -> Result<Arc<DesktopForwardLease>, TunnelError> {
+    let manager = recover_global_lock(live_tunnel_manager());
+    let (profile, listener) = manager.desktop_listener(&runtime_id).ok_or(TunnelError::InvalidTransition)?;
+    if !manager.has_active_profile(&runtime_id) {
+        return Err(TunnelError::SshFailed);
+    }
+    Ok(Arc::new(DesktopForwardLease {
+        runtime_id,
+        port: profile.local_port,
+        _listener: listener.clone(),
+    }))
+}
+
+#[uniffi::export]
+pub fn reserve_desktop_forward(host: String, port: u16) -> Result<DesktopForward, TunnelError> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(local_bind_error)?;
+    listener.set_nonblocking(true).map_err(local_bind_error)?;
+    let local_port = listener.local_addr().map_err(local_bind_error)?.port();
+    let id = format!("desktop-{}", uuid::Uuid::new_v4());
+    let profile = TunnelProfile {
+        id: id.clone(),
+        kind: TunnelKind::Local,
+        local_host: "127.0.0.1".into(),
+        local_port,
+        remote_host: host,
+        remote_port: port,
+    };
+    validate_tunnel_profile_target(profile.clone())?;
+    recover_global_lock(live_tunnel_manager()).reserve_desktop_listener(profile, listener);
+    start_live_tunnel_pump_if_needed();
+    notify_live_tunnel_pump();
+    Ok(DesktopForward {
+        runtime_id: id,
+        port: local_port,
+    })
+}
+
+/// Every connection (including the first) uses the already-reserved listener.
+#[uniffi::export]
+pub fn connect_desktop_forward(
+    runtime_id: String,
+    config: SshConnectionConfig,
+    secret: SshAuthSecret,
+    expected_fingerprint_sha256: String,
+    proxy_jump: Option<SshProxyJumpRuntimeConfig>,
+) -> Result<TunnelRuntimeStatus, SshRuntimeError> {
+    let generation = {
+        let mut manager = recover_global_lock(live_tunnel_manager());
+        if manager.desktop_listener(&runtime_id).is_none() {
+            return Ok(TunnelRuntimeStatus {
+                profile_id: runtime_id,
+                state: TunnelState::Stopped,
+                message: "start_cancelled".to_string(),
+            });
+        }
+        let Some(generation) = manager.reserve_start(&runtime_id) else {
+            return manager.poll(runtime_id).map_err(tunnel_error_to_ssh_runtime);
+        };
+        generation
+    };
+    let transport = Libssh2Transport::new();
+    let session = (|| {
+        if let Some(jump) = proxy_jump {
+            validate_proxy_jump_runtime_config_target(config.clone(), jump.clone())?;
+            transport.connect_with_proxy_jump_and_expected_session(
+                &config,
+                auth_secret_to_libssh2(secret),
+                jump,
+            )
+        } else {
+            validate_ssh_config_target(config.clone())?;
+            transport.connect_with_secret_and_expected_session(
+                &config,
+                auth_secret_to_libssh2(secret),
+                expected_fingerprint_sha256,
+            )
+        }
+    })();
+    let mut manager = recover_global_lock(live_tunnel_manager());
+    // Do not clone a listener during authentication: Stop can retire it even
+    // if an in-flight SSH handshake has not returned yet.
+    let Some((profile, listener)) = manager.desktop_listener(&runtime_id) else {
+        return Ok(TunnelRuntimeStatus {
+            profile_id: runtime_id,
+            state: TunnelState::Stopped,
+            message: "start_cancelled".to_string(),
+        });
+    };
+    let (profile, acceptor, session) = match session.and_then(|session| {
+        // Discard anything queued before the new SSH worker was ready. The
+        // pump cannot accept from this socket while the manager lock is held.
+        TunnelRuntimeManager::<LiveTunnelWorker>::drain_desktop_backlog(listener).map_err(|error| {
+            SshRuntimeError::Transport { message: format!("SSH_DESKTOP_LISTENER_NOT_READY: {error}") }
+        })?;
+        let listener = listener
+            .try_clone()
+            .map_err(|e| tunnel_error_to_ssh_runtime(local_bind_error(e)))?;
+        let acceptor = TcpTunnelClientAcceptor::from_listener(listener)
+            .map_err(|e| tunnel_error_to_ssh_runtime(local_bind_error(e)))?;
+        Ok((profile.clone(), acceptor, session))
+    }) {
+        Ok(bound) => bound,
+        Err(error) => {
+            manager.cancel_start(&runtime_id, generation);
+            return Err(error);
+        }
+    };
+    session.session().set_blocking(false);
+    let worker = LiveTunnelWorker::Local(LocalTunnelWorker::new(
+        profile.clone(),
+        acceptor,
+        Libssh2DirectTcpIpOpener::new(session),
+    ));
+    let status = manager.complete_start(profile, worker, generation);
+    drop(manager);
+    start_live_tunnel_pump_if_needed();
     notify_live_tunnel_pump();
     Ok(status)
 }
@@ -3489,7 +3674,7 @@ fn live_tunnel_worker_for_connected_session(
             session.session().set_blocking(false);
             let acceptor =
                 TcpTunnelClientAcceptor::bind(&profile.local_host, profile.local_port)
-                    .map_err(|_| LiveTunnelWorkerOpenError::Tunnel(TunnelError::LocalPortInUse))?;
+                    .map_err(|error| LiveTunnelWorkerOpenError::Tunnel(local_bind_error(error)))?;
             let opener = Libssh2DirectTcpIpOpener::new(session);
             Ok(LiveTunnelWorker::Local(LocalTunnelWorker::new(
                 profile.clone(),
@@ -3501,7 +3686,7 @@ fn live_tunnel_worker_for_connected_session(
             session.session().set_blocking(false);
             let acceptor =
                 TcpTunnelClientAcceptor::bind(&profile.local_host, profile.local_port)
-                    .map_err(|_| LiveTunnelWorkerOpenError::Tunnel(TunnelError::LocalPortInUse))?;
+                    .map_err(|error| LiveTunnelWorkerOpenError::Tunnel(local_bind_error(error)))?;
             let opener = Libssh2DirectTcpIpOpener::new(session);
             Ok(LiveTunnelWorker::Dynamic(DynamicSocksTunnelWorker::new(
                 profile.clone(),
@@ -3546,6 +3731,9 @@ pub fn stop_tunnel_runtime(state: TunnelState) -> Result<TunnelState, TunnelErro
 fn tunnel_error_to_ssh_runtime(error: TunnelError) -> SshRuntimeError {
     match error {
         TunnelError::InvalidPort | TunnelError::InvalidTransition => SshRuntimeError::InvalidConfig,
+        TunnelError::LocalBindFailed => SshRuntimeError::Transport {
+            message: "TUNNEL_LOCAL_BIND_FAILED".to_string(),
+        },
         TunnelError::LocalPortInUse => SshRuntimeError::Transport {
             message: "TUNNEL_LOCAL_PORT_IN_USE".to_string(),
         },
@@ -5332,6 +5520,43 @@ mod session_api_tests {
         assert!(all_sessions.contains(&existing));
         assert!(!serialized.contains("do-not-import"));
         assert!(!serialized.contains("secret"));
+    }
+
+    #[test]
+    fn session_import_bridge_accepts_xterminal_source() {
+        let temp = tempfile::NamedTempFile::new().expect("temp database");
+        let database_path = temp.path().to_string_lossy().to_string();
+        let preview = ImportPreview {
+            sessions: vec![ImportSessionPreview {
+                name: "NAS".to_string(),
+                folder: None,
+                protocol: "ssh".to_string(),
+                host: "192.168.124.100".to_string(),
+                port: 22,
+                username: Some("FengLee".to_string()),
+                private_key_path: None,
+                config_json: None,
+                conflict: false,
+            }],
+            warnings: vec![],
+            conflict_count: 0,
+            ignored_secret_field_count: 0,
+        };
+
+        let result = super::apply_session_import(
+            database_path.clone(),
+            "xterminal".to_string(),
+            "XTerminal 剪贴板".to_string(),
+            preview,
+        )
+        .expect("apply XTerminal import");
+        let sessions = super::list_all_session_records(database_path).expect("list sessions");
+
+        assert_eq!(result.report.source_type, "xterminal");
+        assert_eq!(result.report.imported_count, 1);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].host, "192.168.124.100");
+        assert_eq!(sessions[0].username.as_deref(), Some("FengLee"));
     }
 
     #[test]

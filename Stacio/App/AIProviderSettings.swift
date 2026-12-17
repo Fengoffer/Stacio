@@ -59,7 +59,8 @@ public struct AIModelCatalogEntry: Equatable {
 }
 
 public struct AIModelCapabilityConfiguration: Codable, Equatable {
-    public static let defaultContextCharacterLimit = 12_000
+    // Used only when neither the model catalog nor the user supplied a budget.
+    public static let defaultContextCharacterLimit = 32_000
     private static let maximumContextWindowTokens = 10_000_000
     private static let estimatedCharactersPerToken = 4
     public static let maximumContextCharacterLimit = maximumContextWindowTokens * estimatedCharactersPerToken
@@ -94,9 +95,11 @@ public struct AIModelCapabilityConfiguration: Codable, Equatable {
     }
 
     public var effectiveContextCharacterLimit: Int {
-        Self.clampedContextCharacterLimit(
-            contextCharacterLimit ?? Self.defaultContextCharacterLimit
-        )
+        if let contextCharacterLimit { return Self.clampedContextCharacterLimit(contextCharacterLimit) }
+        if let window = Self.normalizedContextWindowTokens(contextWindowTokens) {
+            return Self.recommendedContextCharacterLimit(for: window)
+        }
+        return Self.defaultContextCharacterLimit
     }
 
     public var effectiveReasoningEffort: AIReasoningEffortPreference {

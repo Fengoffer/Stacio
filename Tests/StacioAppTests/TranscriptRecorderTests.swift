@@ -7,6 +7,20 @@ import XCTest
 
 @MainActor
 final class TranscriptRecorderTests: XCTestCase {
+    func testSplitTerminalCharactersKeepOriginalOutputAndByteOffsets() {
+        let text = "目录无权限 ▶ 🌍\r\n"
+        let recorder = TranscriptRecorder()
+        recorder.append(bytes: Array("start\n".utf8))
+        let start = recorder.outputPosition
+        for byte in text.utf8 { recorder.append(bytes: [byte]) }
+        XCTAssertEqual(recorder.output(since: start, limit: 1024), text)
+        XCTAssertEqual(recorder.outputPosition, start + text.utf8.count)
+        recorder.append(bytes: [0xe4])
+        recorder.reset()
+        recorder.append(bytes: Array("next".utf8))
+        XCTAssertEqual(recorder.snapshot, "next")
+    }
+
     func testOutputCursorStillFindsNewBytesWhenHistoryRollsOver() {
         let recorder = TranscriptRecorder(maximumByteCount: 6)
         recorder.append(bytes: Array("abcdef".utf8))

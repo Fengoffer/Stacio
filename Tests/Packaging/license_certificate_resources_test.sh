@@ -32,7 +32,10 @@ MainActor.assumeIsolated {
 }
 SWIFT
 
-"$SWIFT_COMPILER" -sdk "$SDK_PATH" -D SWIFT_PACKAGE \
+# Keep the real wrapper's developer accessor active so the sentinel detects
+# any accidental fallback to the build directory, even with assets missing.
+"$SWIFT_COMPILER" -sdk "$SDK_PATH" -D SWIFT_PACKAGE -D DEBUG \
+  "$ROOT_DIR/Stacio/Support/StacioPackageResources.swift" \
   "$ROOT_DIR/Stacio/Views/Dialogs/LicenseCertificateView.swift" \
   "$TMP_DIR/ResourceBundle.swift" "$TMP_DIR/main.swift" -o "$TMP_DIR/CertificateProbe"
 

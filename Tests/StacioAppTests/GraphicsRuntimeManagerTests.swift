@@ -1,3 +1,4 @@
+import StacioCoreBindings
 import XCTest
 @testable import StacioApp
 
@@ -77,6 +78,57 @@ final class GraphicsRuntimeManagerTests: XCTestCase {
         XCTAssertTrue(launcher.launches.isEmpty)
     }
 
+    func testRoutedDesktopsPassTheForwardIDWithoutReplacingTheTargetIdentity() throws {
+        let vnc = RecordingVNCGraphicsSessionFactory()
+        let rdp = RecordingRDPGraphicsSessionFactory()
+        let manager = DefaultGraphicsRuntimeManager(
+            bundleURL: URL(fileURLWithPath: "/Applications/Stacio.app"), appLog: nil,
+            sessionFactory: vnc, rdpSessionFactory: rdp
+        )
+        for kind in ["VNC", "RDP"] {
+            var request = GraphicsRuntimeStartRequest(protocolName: kind, adapterPath: "/Applications/Stacio.app/Contents/Adapters/vnc",
+                arguments: ["--user", "test"], host: "desktop.internal", port: kind == "RDP" ? 3389 : 5900)
+            request.desktopForwardID = "fixture-forward-id"
+            let status = try manager.start(request: request)
+            XCTAssertEqual(status.status, "running")
+            _ = manager.stop(runtimeID: status.runtimeID)
+        }
+        XCTAssertEqual(vnc.sessions.first?.host, "desktop.internal")
+        XCTAssertEqual(vnc.sessions.first?.port, 5900)
+        XCTAssertEqual(vnc.forwardIDs, ["fixture-forward-id"])
+        XCTAssertEqual(rdp.sessions.first?.options.host, "desktop.internal")
+        XCTAssertEqual(rdp.sessions.first?.options.port, 3389)
+        XCTAssertEqual(rdp.sessions.first?.options.desktopForwardID, "fixture-forward-id")
+        XCTAssertEqual(rdp.sessions.first?.options.ignoreCert, false)
+    }
+
+    func testStoppedForwardCancelsBothDesktopLaunches() throws {
+        let route = try reserveDesktopForward(host: "127.0.0.1", port: 5900)
+        _ = try closeLiveTunnelRuntime(profileId: route.runtimeId)
+
+        let vnc = EmbeddedVNCGraphicsSession(host: "127.0.0.1", port: route.port,
+            password: nil, adapterExecutablePath: "/nonexistent-vnc-adapter", appLog: nil,
+            desktopForwardID: route.runtimeId)
+        XCTAssertThrowsError(try vnc.start()) {
+            // The route must fail before the child is even launched.
+            guard case DesktopRouteError.stopped = $0 else { return XCTFail("Unexpected VNC error: ($0)") }
+        }
+
+        // Verify an invalid route never falls back to the target's direct socket.
+        let rdp = EmbeddedRDPGraphicsSession(options: EmbeddedRDPSessionOptions(
+            host: "127.0.0.1", desktopForwardID: route.runtimeId, port: route.port, user: "fixture", password: "fixture"),
+            adapterExecutablePath: "", appLog: nil)
+        let stopped = expectation(description: "RDP rejects the stopped route")
+        rdp.onDisconnected = { reason in
+            XCTAssertEqual(reason, DesktopRouteError.stopped.errorDescription)
+            stopped.fulfill()
+        }
+        try rdp.start()
+        wait(for: [stopped], timeout: 2)
+        rdp.onDisconnected = nil
+        rdp.stop()
+    }
+
     func testDefaultManagerCreatesEmbeddedVNCSessionAndReturnsRunningStatus() throws {
         let launcher = RecordingGraphicsAdapterLauncher()
         let logStore = RecordingGraphicsRuntimeLogStore()
@@ -112,7 +164,7 @@ final class GraphicsRuntimeManagerTests: XCTestCase {
         XCTAssertEqual(created?.port, 5900)
         XCTAssertEqual(created?.password, "vnc-secret")
         XCTAssertEqual(created?.quality, 7)
-        XCTAssertEqual(created?.maxFps, 30)
+        XCTAssertEqual(created?.maxFps, DesktopRefreshRate.maximum)
         XCTAssertEqual(created?.adapterExecutablePath, "/Applications/Stacio.app/Contents/Adapters/vnc")
         XCTAssertTrue(created?.didStart ?? false)
         // 日志验证
@@ -145,7 +197,7 @@ final class GraphicsRuntimeManagerTests: XCTestCase {
     }
 
     func testDefaultManagerRedactsShortFlagVNCPasswordFromFailureDiagnosticAndLogs() throws {
-        let secret = "short-flag-vnc-secret"
+        let secret = " short-flag-vnc-secret "
         let logStore = RecordingGraphicsRuntimeLogStore()
         let factory = RecordingVNCGraphicsSessionFactory()
         factory.startError = GraphicsRuntimeManagerTestError(
@@ -169,8 +221,8 @@ final class GraphicsRuntimeManagerTests: XCTestCase {
         )
 
         XCTAssertEqual(status.status, "failed")
-        XCTAssertFalse(status.diagnostic.contains(secret))
-        XCTAssertFalse(logStore.lines.joined(separator: "\n").contains(secret))
+        XCTAssertFalse(status.diagnostic.contains("short-flag-vnc-secret"))
+        XCTAssertFalse(logStore.lines.joined(separator: "\n").contains("short-flag-vnc-secret"))
     }
 
     func testDefaultManagerStopsEmbeddedVNCSessionOnStop() throws {
@@ -278,6 +330,24 @@ final class GraphicsRuntimeManagerTests: XCTestCase {
         XCTAssertTrue(created?.options.ignoreCert ?? false)
         XCTAssertTrue(created?.didStart ?? false)
         XCTAssertFalse(logStore.lines.joined(separator: "\n").contains("rdp-secret"))
+    }
+
+    func testRDPValuesCannotBecomeFlagsOrUnmaskPasswordsInLogs() throws {
+        let log = RecordingGraphicsRuntimeLogStore()
+        let factory = RecordingRDPGraphicsSessionFactory()
+        let manager = DefaultGraphicsRuntimeManager(appLog: log, rdpSessionFactory: factory)
+        for (user, password) in [("secretary", "fixture-value"), ("--password", "--ignore-cert"), ("operator", "--drive")] {
+            let form = RDPSessionFormResult(user: user, password: password, domain: "--security",
+                security: .nla, ignoreCert: false, width: 900, height: 600, quality: 7)
+            let request = GraphicsRuntimeStartRequest(protocolName: "RDP", adapterPath: "",
+                arguments: form.makeAdapterArguments(), host: "desktop.invalid", port: 3389)
+            XCTAssertFalse(String(reflecting: request).contains(password))
+            XCTAssertFalse(String(reflecting: form).contains(password))
+            let status = try manager.start(request: request)
+            XCTAssertEqual(factory.sessions.last?.options, form.makeOptions(host: request.host, port: request.port))
+            XCTAssertFalse(log.lines.joined().contains(password))
+            _ = manager.stop(runtimeID: status.runtimeID)
+        }
     }
 
     func testDefaultManagerStartsEmbeddedRDPWithEmptyAdapterPath() throws {
@@ -612,6 +682,7 @@ private final class RecordingVNCGraphicsSession: EmbeddedGraphicsSessionLifecycl
 
 private final class RecordingVNCGraphicsSessionFactory: EmbeddedVNCGraphicsSessionFactory {
     private(set) var sessions: [RecordingVNCGraphicsSession] = []
+    private(set) var forwardIDs: [String?] = []
     var startError: Error?
 
     func makeSession(
@@ -621,7 +692,8 @@ private final class RecordingVNCGraphicsSessionFactory: EmbeddedVNCGraphicsSessi
         quality: Int,
         maxFps: Int,
         adapterExecutablePath: String,
-        appLog: StacioLogWriting?
+        appLog: StacioLogWriting?,
+        desktopForwardID: String?
     ) -> EmbeddedGraphicsSessionLifecycle {
         let session = RecordingVNCGraphicsSession(
             host: host,
@@ -633,6 +705,7 @@ private final class RecordingVNCGraphicsSessionFactory: EmbeddedVNCGraphicsSessi
             startError: startError
         )
         sessions.append(session)
+        forwardIDs.append(desktopForwardID)
         return session
     }
 }

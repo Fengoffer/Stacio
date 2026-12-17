@@ -773,10 +773,7 @@ final class FileTransferDocumentCoordinator {
         switch route {
         case .image, .video, .audio:
             do {
-                presentMedia(try Self.makeLocalMediaDocument(
-                    url: normalizedURL,
-                    kind: route.mediaKind ?? .other
-                ))
+                presentMedia(try FileWorkspaceMediaDocument(localURL: normalizedURL).preparedForPlayback())
             } catch {
                 quickLookCoordinator.present(urls: [normalizedURL])
             }
@@ -850,7 +847,7 @@ final class FileTransferDocumentCoordinator {
                 if kind == .image {
                     sourceURL = try RemoteFileOnlineMediaRegistry.shared.registerForStreaming(
                         fileName: fileName,
-                        mimeType: Self.mimeType(forFileName: fileName, kind: kind),
+                        mimeType: FileWorkspaceMediaDocument.mimeType(forFileName: fileName, kind: kind),
                         byteCount: selection.size,
                         onInvalidate: { remoteReadSession.close() },
                         reader: reader
@@ -858,7 +855,7 @@ final class FileTransferDocumentCoordinator {
                 } else {
                     sourceURL = try RemoteFileOnlineMediaRegistry.shared.registerForPlayback(
                         fileName: fileName,
-                        mimeType: Self.mimeType(forFileName: fileName, kind: kind),
+                        mimeType: FileWorkspaceMediaDocument.mimeType(forFileName: fileName, kind: kind),
                         byteCount: selection.size,
                         onInvalidate: { remoteReadSession.close() },
                         reader: reader
@@ -1668,30 +1665,32 @@ final class FileTransferDocumentCoordinator {
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         return (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
     }
+}
 
-    private nonisolated static func makeLocalMediaDocument(
-        url: URL,
-        kind: RemoteFileContentKind
-    ) throws -> FileWorkspaceMediaDocument {
-        let byteCount = localByteCount(at: url)
-        let readSession = try FileTransferLocalMediaReadSession(url: url)
+extension FileWorkspaceMediaDocument {
+    // WebKit cannot open a file just because the HTML base URL is its parent.
+    // Both entry points use the same revocable, single-file playback session.
+    func preparedForPlayback() throws -> Self {
+        guard sourceURL.isFileURL, [.image, .audio, .video].contains(contentKind) else { return self }
+        let readSession = try FileTransferLocalMediaReadSession(url: self.sourceURL)
+        let byteCount = readSession.byteCount
         let reader: @Sendable (UInt64, UInt64?) throws -> Data = { offset, length in
             try readSession.read(offset: offset, length: length)
         }
         let sourceURL: URL
         do {
-            if kind == .image {
+            if contentKind == .image {
                 sourceURL = try RemoteFileOnlineMediaRegistry.shared.registerForStreaming(
-                    fileName: url.lastPathComponent,
-                    mimeType: mimeType(forFileName: url.lastPathComponent, kind: kind),
+                    fileName: fileName,
+                    mimeType: Self.mimeType(forFileName: fileName, kind: contentKind),
                     byteCount: byteCount,
                     onInvalidate: { readSession.close() },
                     reader: reader
                 )
             } else {
                 sourceURL = try RemoteFileOnlineMediaRegistry.shared.registerForPlayback(
-                    fileName: url.lastPathComponent,
-                    mimeType: mimeType(forFileName: url.lastPathComponent, kind: kind),
+                    fileName: fileName,
+                    mimeType: Self.mimeType(forFileName: fileName, kind: contentKind),
                     byteCount: byteCount,
                     onInvalidate: { readSession.close() },
                     reader: reader
@@ -1702,15 +1701,15 @@ final class FileTransferDocumentCoordinator {
             throw error
         }
         return FileWorkspaceMediaDocument(
-            sourceID: url.standardizedFileURL.path,
-            fileName: url.lastPathComponent,
+            sourceID: sourceID,
+            fileName: fileName,
             sourceURL: sourceURL,
-            contentKind: kind,
+            contentKind: contentKind,
             byteCount: byteCount
         )
     }
 
-    private nonisolated static func mimeType(forFileName fileName: String, kind: RemoteFileContentKind) -> String {
+    fileprivate static func mimeType(forFileName fileName: String, kind: RemoteFileContentKind) -> String {
         switch (fileName as NSString).pathExtension.lowercased() {
         case "jpg", "jpeg": return "image/jpeg"
         case "png": return "image/png"
@@ -1745,11 +1744,16 @@ private struct FileWorkspaceUncheckedSendableBox<Value>: @unchecked Sendable {
 }
 
 private final class FileTransferLocalMediaReadSession: @unchecked Sendable {
+    let byteCount: UInt64
     private let lock = NSLock()
     private var handle: FileHandle?
 
     init(url: URL) throws {
-        handle = try FileHandle(forReadingFrom: url)
+        let handle = try FileHandle(forReadingFrom: url)
+        // Path attributes can describe a symlink or an older file. Each read
+        // seeks to its requested offset on this same open file.
+        byteCount = try handle.seekToEnd()
+        self.handle = handle
     }
 
     func read(offset: UInt64, length: UInt64?) throws -> Data {

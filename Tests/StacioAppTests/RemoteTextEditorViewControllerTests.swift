@@ -5,6 +5,12 @@ import XCTest
 
 @MainActor
 final class RemoteTextEditorViewControllerTests: XCTestCase {
+    // A pending file navigation can finish even after stopLoading(). Let each
+    // fixture drive the real web view without a second page racing its messages.
+    private func controlMonacoNavigation(_ editor: RemoteTextEditorViewController) {
+        editor.monacoPageLoader = { _, _ in nil }
+    }
+
     private func waitUntil(
         timeout: TimeInterval = 2,
         condition: @escaping () -> Bool
@@ -1449,6 +1455,7 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testForcedLayoutSurvivesTemporaryZeroSizedContainer() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         controller.view.frame = NSRect(x: 0, y: 0, width: 980, height: 640)
         controller.view.layoutSubtreeIfNeeded()
@@ -1456,7 +1463,6 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
         controller.markEditorReadyForTesting()
         controller.viewDidLayout()
         XCTAssertTrue(waitUntil {
@@ -1515,12 +1521,12 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testEditorBridgeIgnoresReadyFromPreviousPageGeneration() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         let webView = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
         controller.resetEditorFunctionCallsForTesting()
 
         webView.loadHTMLString(
@@ -1548,6 +1554,7 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testEditorRemainsLoadingUntilCurrentWorkspaceAcknowledges() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         controller.view.frame = NSRect(x: 0, y: 0, width: 980, height: 640)
         controller.view.layoutSubtreeIfNeeded()
@@ -1555,7 +1562,6 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
         controller.resetEditorFunctionCallsForTesting()
         XCTAssertTrue(controller.editorHTMLForTesting.contains("post('workspaceReady'"))
 
@@ -1598,6 +1604,42 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
         })
     }
 
+    func testMonacoResourcesStayInsideRuntimeAndIsolateModuleHelpers() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = directory.appendingPathComponent("vs", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let outside = directory.appendingPathComponent("outside.js")
+        try Data().write(to: outside)
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link.js"), withDestinationURL: outside)
+        try Data().write(to: root.appendingPathComponent("notes.txt"))
+        let base = try XCTUnwrap(MonacoResourceHandler.baseURL)
+        for path in ["vs/link.js", "vs/../outside.js", "vs/notes.txt", "outside.js"] {
+            let url = try XCTUnwrap(URL(string: path, relativeTo: base)?.absoluteURL)
+            XCTAssertThrowsError(try MonacoResourceHandler.readResource(url, root: root))
+        }
+
+        func script(_ name: String, _ source: String) throws -> String {
+            try source.write(to: root.appendingPathComponent(name), atomically: true, encoding: .utf8)
+            let url = base.appendingPathComponent("vs").appendingPathComponent(name)
+            let (data, mime) = try MonacoResourceHandler.readResource(url, root: root)
+            XCTAssertEqual(mime, "text/javascript")
+            return String(decoding: data, as: UTF8.self)
+        }
+        let loader = try script("loader.js", "var factories = []; function define(factory) { factories.push(factory); }")
+        let first = try script("first.js", "var m = 1; define(() => m);")
+        let second = try script("second.js", "var m = 2; define(() => m);")
+        let webView = WKWebView()
+        let finished = expectation(description: "Deferred factories retain their own helpers")
+        let code = [loader, first, second, "factories.map(factory => factory())"].joined(separator: "\n")
+        webView.evaluateJavaScript(code) { value, error in
+            XCTAssertNil(error)
+            XCTAssertEqual(value as? [Int], [1, 2])
+            finished.fulfill()
+        }
+        wait(for: [finished], timeout: 2)
+    }
+
     func testActualMonacoRuntimeCompletesWorkspaceHandshakeBeforeBecomingVisible() throws {
         let descriptor = RemoteTextEditorDocumentDescriptor(
             remotePath: "/etc/remote.js",
@@ -1612,8 +1654,6 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
-
         let repositoryURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -1625,28 +1665,13 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
         ) else {
             throw XCTSkip("Monaco runtime is not installed in this source checkout")
         }
-        let testPageDirectory = repositoryURL
-            .appendingPathComponent(".build/stacio-monaco-tests", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: testPageDirectory,
-            withIntermediateDirectories: true
-        )
-        defer { try? FileManager.default.removeItem(at: testPageDirectory) }
-        let html = controller.editorHTMLForTesting.replacingOccurrences(
-            of: "<head>",
-            with: "<head><base href=\"\(monacoBaseURL.absoluteString)\">"
-        )
-        let htmlURL = testPageDirectory.appendingPathComponent("editor.html")
-        try html.write(to: htmlURL, atomically: true, encoding: .utf8)
-        webView.loadFileURL(htmlURL, allowingReadAccessTo: repositoryURL)
-
         XCTAssertTrue(
             waitUntil(timeout: 5) {
                 webView.layer?.backgroundColor == nil
             },
             "The real Monaco runtime never completed its workspace handshake"
         )
+        XCTAssertEqual(controller.monacoPageLoadCountForTesting, 1)
         XCTAssertTrue(controller.editorFunctionCallsForTesting.contains("loadWorkspace"))
         XCTAssertTrue(waitUntil {
             controller.editorFunctionCallsForTesting.contains("layout")
@@ -1655,17 +1680,37 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.retryLoading") as? NSButton
         )
         XCTAssertTrue(retryButton.isHidden)
+
+        let edited = expectation(description: "Monaco edits the active model")
+        webView.evaluateJavaScript("""
+            (() => {
+                const model = monaco.editor.getEditors()[0].getModel();
+                const value = model.getValue();
+                model.setValue("const value = 2\\n");
+                return value;
+            })()
+            """) { value, error in
+                XCTAssertNil(error)
+                XCTAssertEqual(value as? String, descriptor.content)
+                edited.fulfill()
+            }
+        wait(for: [edited], timeout: 2)
+        XCTAssertTrue(waitUntil {
+            controller.currentTextForTesting == "const value = 2\n" && controller.hasUnsavedChangesForTesting
+        })
+        webView.evaluateJavaScript("monaco.editor.getEditors()[0].getModel().setValue('const value = 1\\n')")
+        XCTAssertTrue(waitUntil { !controller.hasUnsavedChangesForTesting })
     }
 
     func testWorkspaceJavaScriptFailureImmediatelyTriggersBoundedRecovery() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         let webView = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
 
         webView.loadHTMLString(
             """
@@ -1692,12 +1737,12 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testLayoutChangesNeverReloadMonacoAndProcessTerminationReloadsExactlyOnce() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         let webView = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
         controller.markEditorReadyForTesting()
 
         XCTAssertEqual(controller.monacoPageLoadCountForTesting, 1)
@@ -1718,12 +1763,12 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testRepeatedWebContentProcessTerminationUsesBoundedAutomaticRecovery() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         let webView = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
         controller.markEditorReadyForTesting()
 
         controller.webViewWebContentProcessDidTerminate(webView)
@@ -1748,17 +1793,16 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             content: "const value = 1\n"
         )
         let controller = RemoteTextEditorViewController(document: descriptor)
+        controlMonacoNavigation(controller)
         controller.loadView()
         let webView = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
         controller.markEditorReadyForTesting()
 
         controller.webViewWebContentProcessDidTerminate(webView)
         XCTAssertEqual(controller.monacoPageLoadCountForTesting, 2)
-        webView.stopLoading()
         webView.loadHTMLString(
             """
             <!doctype html>
@@ -1793,12 +1837,12 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testUnreadyEditorReloadsOnceWhenLiveResizeEnds() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         let webView = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
 
         XCTAssertEqual(controller.monacoPageLoadCountForTesting, 1)
 
@@ -1818,6 +1862,7 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testReadyEditorEndingLiveResizeRequestsLayoutWithoutReloading() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         controller.view.frame = NSRect(x: 0, y: 0, width: 980, height: 640)
         controller.view.layoutSubtreeIfNeeded()
@@ -1825,7 +1870,6 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
         controller.markEditorReadyForTesting()
         controller.resetEditorFunctionCallsForTesting()
 
@@ -1841,6 +1885,7 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testEditorBecomingReadyDuringLiveResizeAvoidsRecoveryReload() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         controller.view.frame = NSRect(x: 0, y: 0, width: 980, height: 640)
         controller.view.layoutSubtreeIfNeeded()
@@ -1848,7 +1893,6 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
 
         controller.view.viewWillStartLiveResize()
         controller.markEditorReadyForTesting()
@@ -1864,12 +1908,12 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testFinishedNavigationWithoutReadyTriggersOneBoundedRecoveryReload() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         let webView = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
         webView.loadHTMLString("<html><body></body></html>", baseURL: nil)
 
         (controller as WKNavigationDelegate).webView?(webView, didFinish: nil)
@@ -1887,13 +1931,13 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testNavigationWithoutAnyDelegateCallbackStillTriggersBoundedRecovery() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         let webView = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
         webView.navigationDelegate = nil
-        webView.stopLoading()
 
         XCTAssertEqual(controller.monacoPageLoadCountForTesting, 1)
         XCTAssertTrue(waitUntil(timeout: 4) {
@@ -1904,12 +1948,12 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testCurrentNavigationFailureImmediatelyTriggersBoundedRecovery() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         let webView = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
 
         let error = NSError(
             domain: NSURLErrorDomain,
@@ -1930,6 +1974,7 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testExhaustedAutomaticRecoveryShowsManualRetryWithoutReloadLoop() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         controller.view.frame = NSRect(x: 0, y: 0, width: 980, height: 640)
         controller.view.layoutSubtreeIfNeeded()
@@ -1938,7 +1983,6 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
         )
         defer { webView.stopLoading() }
         webView.navigationDelegate = nil
-        webView.stopLoading()
 
         XCTAssertTrue(waitUntil(timeout: 4) {
             controller.monacoPageLoadCountForTesting == 2
@@ -1962,12 +2006,12 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testReadinessWatchdogDefersRecoveryUntilLiveResizeEnds() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         controller.loadView()
         let webView = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
         webView.loadHTMLString("<html><body></body></html>", baseURL: nil)
 
         controller.view.viewWillStartLiveResize()
@@ -1985,6 +2029,7 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
     func testWindowLiveResizeEndNotificationRecoversWhenViewCallbackIsMissed() throws {
         let fileURL = try makeTemporaryEditorFile(name: "remote.js", contents: "const value = 1\n")
         let controller = RemoteTextEditorViewController(localURL: fileURL)
+        controlMonacoNavigation(controller)
         let windowController = RemoteTextEditorWindowController(editorViewController: controller)
         defer { windowController.close() }
         let window = try XCTUnwrap(windowController.window)
@@ -1992,7 +2037,6 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
 
         controller.view.viewWillStartLiveResize()
         NotificationCenter.default.post(name: NSWindow.didEndLiveResizeNotification, object: window)
@@ -2017,12 +2061,12 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             window.contentViewController = nil
             windowController.close()
         }
+        controlMonacoNavigation(controller)
         window.contentViewController = controller
         let webView = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
         webView.loadHTMLString("<html><body></body></html>", baseURL: nil)
 
         window.simulatesLiveResize = false
@@ -2048,13 +2092,13 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             window.contentViewController = nil
             windowController.close()
         }
+        controlMonacoNavigation(controller)
         window.contentViewController = controller
         let webView = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
         webView.navigationDelegate = nil
-        webView.stopLoading()
 
         window.contentViewController = nil
         window.simulatesLiveResize = false
@@ -2180,12 +2224,12 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             ),
             onSaveTextAsync: { _, completion in saveCompletion = completion }
         )
+        controlMonacoNavigation(editor)
         editor.loadView()
         let webView = try XCTUnwrap(
             editor.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
         webView.loadHTMLString(
             "<script>window.StacioEditor = {}; window.handshakePageReady = true;</script>",
             baseURL: nil
@@ -2227,12 +2271,12 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             ),
             onSaveTextAsync: { _, completion in saveCompletion = completion }
         )
+        controlMonacoNavigation(editor)
         editor.loadView()
         let webView = try XCTUnwrap(
             editor.view.firstSubview(withIdentifier: "Stacio.Editor.webView") as? WKWebView
         )
         defer { webView.stopLoading() }
-        webView.stopLoading()
         webView.loadHTMLString(
             """
             <script>
@@ -2316,6 +2360,7 @@ final class RemoteTextEditorViewControllerTests: XCTestCase {
             document: descriptor,
             onSaveTextAsync: { _, completion in saveCompletion = completion }
         )
+        controlMonacoNavigation(editor)
         let windowController = RemoteTextEditorWindowController(
             editorViewController: editor,
             closeConfirmer: RecordingRemoteTextEditorCloseConfirmer(decision: .save)

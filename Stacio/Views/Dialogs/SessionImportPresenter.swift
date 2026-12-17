@@ -176,6 +176,9 @@ public struct AppKitSessionImportPreviewPresenter: SessionImportPreviewPresentin
         if let parserError = error as? ExternalSessionImportParserError {
             return parserError.localizedDescription
         }
+        if let clipboardError = error as? SessionImportClipboardError {
+            return clipboardError.localizedDescription
+        }
         if let fallbackError = error as? BastionHostVendorFallbackError {
             return fallbackError.localizedDescription
         }

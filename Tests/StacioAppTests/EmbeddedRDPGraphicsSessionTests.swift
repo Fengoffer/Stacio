@@ -124,6 +124,8 @@ final class EmbeddedRDPGraphicsSessionTests: XCTestCase {
                 width: 1920,
                 height: 1080,
                 quality: 2,
+                scalePercent: 200,
+                fitsWindow: false,
                 ignoreCert: true,
                 security: .tls,
                 drive: "Shared:\(symlink.path)"
@@ -141,11 +143,80 @@ final class EmbeddedRDPGraphicsSessionTests: XCTestCase {
         XCTAssertEqual(client.domain, "CORP")
         XCTAssertEqual(client.width, 1920)
         XCTAssertEqual(client.height, 1080)
+        XCTAssertEqual(client.scalePercent, 200)
+        session.sendInput(.resize(width: 2048, height: 1280, scaleFactor: 2))
+        XCTAssertTrue(client.resizeRequests.isEmpty)
         XCTAssertEqual(client.quality, 2)
         XCTAssertEqual(client.security, .tls)
         XCTAssertTrue(client.ignoreCertificate)
         XCTAssertEqual(client.driveName, "Shared")
         XCTAssertEqual(client.drivePath, sharedDirectory.resolvingSymlinksInPath().path)
+    }
+
+    func testInitialAndLiveDrivePreserveSelectedFolderWithTrailingWhitespace() throws {
+        let fm = FileManager.default
+        let parent = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let sibling = parent.appendingPathComponent("文档", isDirectory: true)
+        let selected = parent.appendingPathComponent("文档 ", isDirectory: true)
+        try fm.createDirectory(at: sibling, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: parent) }
+        try fm.createDirectory(at: selected, withIntermediateDirectories: false)
+        let path = selected.resolvingSymlinksInPath().path
+        let share = "Shared:\(selected.path)"
+        let options = RDPSessionFormResult(user: "user", password: "secret", domain: nil, security: .nla,
+            ignoreCert: false, width: 1440, height: 900, quality: 8, drive: share)
+        XCTAssertEqual(options.makeAdapterArguments().last, share)
+        let client = RecordingRdpSession()
+        let session = makeSession(options: options.makeOptions(host: "rdp.example.test", port: 3389), rdpSessionFactory: { client })
+        defer { session.stop() }
+        try session.start()
+        XCTAssertEqual(client.drivePath, path)
+        try fm.removeItem(at: sibling)
+        let updated = expectation(description: "Live share points at the original selection")
+        session.updateRedirection(.folder, options: options) { result in
+            if case .failure(let error) = result { XCTFail(String(describing: error)) }
+            XCTAssertEqual(client.drivePath, path)
+            updated.fulfill()
+        }
+        wait(for: [updated], timeout: 3)
+    }
+
+    func testReconnectingSkipsAReplacedDriveAndKeepsTheDesktopAvailable() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let selected = root.appendingPathComponent("Shared", isDirectory: true)
+        try fm.createDirectory(at: selected, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let form = RDPSessionFormResult(user: "user", password: "secret", domain: nil, security: .nla,
+            ignoreCert: false, width: 1440, height: 900, quality: 8, drive: "Shared:\(selected.path)")
+        let options = form.makeOptions(host: "rdp.example.test", port: 3389)
+        try fm.moveItem(at: selected, to: root.appendingPathComponent("moved"))
+        try fm.createDirectory(at: selected, withIntermediateDirectories: false)
+        let client = RecordingRdpSession()
+        let session = makeSession(options: options, rdpSessionFactory: { client })
+        defer { session.stop() }
+        try session.start()
+        XCTAssertEqual(client.connectCount, 1)
+        XCTAssertNil(client.drivePath)
+        XCTAssertEqual(session.initialRedirectionIssues(), [.LocalAccess])
+        let update = expectation(description: "Stale live selection cannot grant access")
+        session.updateRedirection(.folder, options: form) { result in
+            if case let .failure(error) = result { XCTAssertEqual(error as? RdpRedirectError, .LocalAccess) }
+            else { XCTFail("A replacement at the same path must require a new selection") }
+            update.fulfill()
+        }
+        wait(for: [update], timeout: 3)
+        XCTAssertNil(client.drivePath)
+        let confirmed = RDPSessionFormResult(user: "user", password: "secret", domain: nil, security: .nla,
+            ignoreCert: false, width: 1440, height: 900, quality: 8, drive: "Shared:\(selected.path)")
+        let reselected = expectation(description: "Explicitly selecting the new directory clears the previous error")
+        session.updateRedirection(.folder, options: confirmed) { result in
+            if case .failure(let error) = result { XCTFail(String(describing: error)) }
+            XCTAssertEqual(client.drivePath, selected.resolvingSymlinksInPath().path)
+            XCTAssertTrue(session.initialRedirectionIssues().isEmpty)
+            reselected.fulfill()
+        }
+        wait(for: [reselected], timeout: 3)
     }
 
     func testClipboardPasteInputUsesRDPClipboardBridge() throws {
@@ -167,15 +238,29 @@ final class EmbeddedRDPGraphicsSessionTests: XCTestCase {
         XCTAssertEqual(client.clipboardTexts, ["Mac → Windows"])
     }
 
+    func testGraphicsPasteboardReadsOnlyChangedTextAndIgnoresFiles() throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let reader = GraphicsPasteboardReader(source: { pasteboard })
+        let initial = reader.changeCount
+        XCTAssertNil(reader.snapshot(ifChangedSince: initial))
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString("clipboard ✓", forType: .string))
+        let text = try XCTUnwrap(reader.snapshot(ifChangedSince: initial))
+        XCTAssertEqual(text.text, "clipboard ✓")
+        XCTAssertNil(reader.snapshot(ifChangedSince: text.changeCount))
+
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString("file:///tmp/test", forType: .fileURL))
+        XCTAssertTrue(pasteboard.setString("/tmp/test", forType: .string))
+        let file = try XCTUnwrap(reader.snapshot(ifChangedSince: text.changeCount))
+        XCTAssertNil(file.text)
+        XCTAssertNil(reader.snapshot(ifChangedSince: file.changeCount))
+    }
+
     func testLocalPasteboardChangeIsAdvertisedAutomatically() throws {
-        let pasteboard = NSPasteboard.general
-        let originalText = pasteboard.string(forType: .string)
-        defer {
-            pasteboard.clearContents()
-            if let originalText {
-                pasteboard.setString(originalText, forType: .string)
-            }
-        }
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
         pasteboard.setString("before RDP session", forType: .string)
 
@@ -195,6 +280,7 @@ final class EmbeddedRDPGraphicsSessionTests: XCTestCase {
             ),
             rdpSessionFactory: { client }
         )
+        session.pasteboardReader.source = { pasteboard }
         try session.start()
         defer { session.stop() }
         session.setClipboardSynchronizationEnabled(true)
@@ -206,14 +292,8 @@ final class EmbeddedRDPGraphicsSessionTests: XCTestCase {
     }
 
     func testInactiveSessionDoesNotAdvertiseLocalPasteboard() throws {
-        let pasteboard = NSPasteboard.general
-        let originalText = pasteboard.string(forType: .string)
-        defer {
-            pasteboard.clearContents()
-            if let originalText {
-                pasteboard.setString(originalText, forType: .string)
-            }
-        }
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
         pasteboard.setString("before inactive RDP session", forType: .string)
 
@@ -234,6 +314,7 @@ final class EmbeddedRDPGraphicsSessionTests: XCTestCase {
             ),
             rdpSessionFactory: { client }
         )
+        session.pasteboardReader.source = { pasteboard }
         try session.start()
         defer { session.stop() }
 
@@ -266,14 +347,8 @@ final class EmbeddedRDPGraphicsSessionTests: XCTestCase {
     }
 
     func testRemoteClipboardWrittenToPasteboardIsNotAdvertisedBack() throws {
-        let pasteboard = NSPasteboard.general
-        let originalText = pasteboard.string(forType: .string)
-        defer {
-            pasteboard.clearContents()
-            if let originalText {
-                pasteboard.setString(originalText, forType: .string)
-            }
-        }
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
         pasteboard.setString("before remote clipboard", forType: .string)
 
@@ -298,6 +373,7 @@ final class EmbeddedRDPGraphicsSessionTests: XCTestCase {
             pasteboard.clearContents()
             pasteboard.setString(text, forType: .string)
         }
+        session.pasteboardReader.source = { pasteboard }
         try session.start()
         defer { session.stop() }
         session.setClipboardSynchronizationEnabled(true)
@@ -502,6 +578,24 @@ final class EmbeddedRDPGraphicsSessionTests: XCTestCase {
             session.lifecycleState,
             .disconnected(reason: "early RDP disconnect")
         )
+        session.stop()
+        session.stop()
+        XCTAssertEqual(client.closeCount, 1, "A disconnected client must still release transport resources once")
+        XCTAssertEqual(session.lifecycleState, .disconnected(reason: "early RDP disconnect"))
+    }
+
+    func testDisconnectRedactsCredentialsBeforePublishingStateAndNotifyingThePane() throws {
+        let client = RecordingRdpSession()
+        let options = EmbeddedRDPSessionOptions(host: "rdp.example.test", port: 3389, user: "test", password: "demo-credential")
+        let session = makeSession(options: options, rdpSessionFactory: { client })
+        var message: String?
+        session.onDisconnected = { message = $0 }
+        try session.start()
+        defer { session.stop() }
+        client.delegate?.onDisconnected(reason: "server rejected demo-credential")
+        XCTAssertEqual(message, "server rejected <redacted>")
+        XCTAssertEqual(session.lifecycleState, .disconnected(reason: "server rejected <redacted>"))
+        XCTAssertFalse(String(reflecting: options).contains(options.password))
     }
 
     func testDelegateForwardsMeasuredRDPNetworkStatus() throws {
@@ -597,6 +691,74 @@ final class EmbeddedRDPGraphicsSessionTests: XCTestCase {
         )
     }
 
+    func testDisplayTickCombinesPatchesAndInvalidatesPendingUpdatesOnResizeOrStop() throws {
+        let session = makeSession(frameClock: { 0 })
+        session.setDisplayRefreshRate(120)
+        var wakes = 0
+        var immediate: [GraphicsFrame] = []
+        session.onFrame = { immediate.append($0) }
+        session.setDisplayUpdateHandler { wakes += 1 }
+        session.handleFrame(width: 4, height: 1, bgra: Data(count: 16))
+        func patch(_ x: Int, _ value: UInt8) {
+            session.handleFrame(desktopWidth: 4, desktopHeight: 1, x: x, y: 0,
+                                width: 1, height: 1, bgra: Data(repeating: value, count: 4))
+        }
+        patch(0, 1)
+        let first = try XCTUnwrap(session.takeDisplayFrame())
+        patch(1, 2)
+        patch(2, 3)
+        XCTAssertEqual(wakes, 2)
+        let next = try XCTUnwrap(session.takeDisplayFrame())
+        XCTAssertEqual(next.changedRegion, CGRect(x: 1, y: 0, width: 2, height: 1))
+        XCTAssertEqual(next.frame.pixels, Data([1,1,1,1, 2,2,2,2, 3,3,3,3, 0,0,0,0]))
+        XCTAssertEqual(first.frame.pixels[4], 0)
+        XCTAssertNil(session.takeDisplayFrame())
+        patch(3, 4)
+        session.handleFrame(width: 2, height: 1, bgra: Data(count: 8))
+        XCTAssertNil(session.takeDisplayFrame())
+        XCTAssertEqual(immediate.map { $0.width }, [4, 2])
+        session.handleFrame(width: 2, height: 1, bgra: Data(repeating: 3, count: 8))
+        session.stop()
+        XCTAssertNil(session.takeDisplayFrame())
+    }
+
+    func testRDPTracksDisplayCadenceAcrossScreensAndPreservesSnapshots() {
+        var now: TimeInterval = 1_000_000
+        let session = makeSession(frameClock: { now })
+        var frames: [GraphicsFrame] = []
+        session.onFrame = { frames.append($0) }
+        session.handleFrame(width: 2, height: 1, bgra: Data(repeating: 0, count: 8))
+        for fps in [60, 120, 144, 240, 60] {
+            session.setDisplayRefreshRate(fps)
+            let before = frames.count
+            for tick in 1...fps {
+                now += 1 / Double(fps)
+                session.handleFrame(desktopWidth: 2, desktopHeight: 1, x: 1, y: 0, width: 1, height: 1,
+                                    bgra: Data(repeating: UInt8(tick), count: 4))
+            }
+            XCTAssertEqual(frames.count - before, fps)
+            XCTAssertEqual(frames[before].pixels, Data([0, 0, 0, 0, 1, 1, 1, 1]))
+        }
+        XCTAssertEqual(frames.first?.pixels, Data(repeating: 0, count: 8))
+    }
+
+    func testRDPRecoversCurrentDisplayRateAfterWeakNetworkOrLowQuality() {
+        var quality = RDPAdaptiveQualityState(desiredQuality: 7, displayFPS: 120)
+        XCTAssertEqual(quality.effectiveMaxFPS, 120)
+        quality.applyNetworkMode("poor")
+        quality.setDisplayRefreshRate(144)
+        XCTAssertEqual(quality.effectiveMaxFPS, 15)
+        quality.applyNetworkMode("very_poor")
+        XCTAssertEqual(quality.effectiveMaxFPS, 8)
+        quality.applyNetworkMode("normal")
+        XCTAssertEqual(quality.effectiveMaxFPS, 144)
+        quality.setDesiredQuality(2)
+        XCTAssertEqual(quality.effectiveMaxFPS, 8)
+        quality.setDisplayRefreshRate(60)
+        quality.setDesiredQuality(10)
+        XCTAssertEqual(quality.effectiveMaxFPS, 60)
+    }
+
     func testFrameThrottleUsesLastDeliveredFrameInsteadOfLastReceivedFrame() {
         var now: TimeInterval = 0
         let session = makeSession(frameClock: { now })
@@ -613,6 +775,30 @@ final class EmbeddedRDPGraphicsSessionTests: XCTestCase {
         now = 1.0 / 30.0
         session.handleFrame(width: 1, height: 1, bgra: Data(repeating: 2, count: 4))
         XCTAssertEqual(deliveredFrames, 2)
+    }
+
+    func testFinalClickUpdateReachesStaticDesktopWithoutAnotherFrame() {
+        let session = makeSession(frameClock: { 0 })
+        let rendered = expectation(description: "Last click patch is visible")
+        let finalPixel = Data([0x10, 0x20, 0x30, 0xFF])
+        session.onFrame = { frame in
+            if frame.pixels == finalPixel { rendered.fulfill() }
+        }
+        session.handleFrame(width: 1, height: 1, bgra: Data(repeating: 0, count: 4))
+        session.handleFrame(width: 1, height: 1, bgra: finalPixel)
+        wait(for: [rendered], timeout: 1)
+        XCTAssertEqual(session.latestFrame?.pixels, finalPixel)
+    }
+
+    func testClosingDesktopCancelsQueuedMouseFeedback() {
+        let session = makeSession(frameClock: { 0 })
+        let lateFrame = expectation(description: "No frame after stop")
+        lateFrame.isInverted = true
+        session.handleFrame(width: 1, height: 1, bgra: Data(repeating: 0, count: 4))
+        session.onFrame = { _ in lateFrame.fulfill() }
+        session.handleFrame(width: 1, height: 1, bgra: Data(repeating: 255, count: 4))
+        session.stop()
+        wait(for: [lateFrame], timeout: 0.15)
     }
 
     func testThrottledDirtyRegionsRemainInNextDeliveredCanvas() {
@@ -830,14 +1016,61 @@ final class EmbeddedRDPGraphicsSessionTests: XCTestCase {
             height: 1,
             bgra: Data([0x00, 0xFF, 0x00, 0xFF])
         )
+        firstDelegate.onCertificateRequired(issue: .unknownIssuer, sha256: Data(repeating: 42, count: 32))
         firstDelegate.onDisconnected(reason: "late disconnect from replaced client")
 
+        XCTAssertNil(session.certificateChallenge)
         XCTAssertEqual(firstClient.closeCount, 1)
         XCTAssertEqual(
             session.lifecycleState,
             .connected(width: 1, height: 1, name: "RDP Desktop")
         )
         XCTAssertEqual(session.latestFrame?.pixels, Data([0x00, 0xFF, 0x00, 0xFF]))
+    }
+
+    @MainActor
+    func testEarlyCertificateDecisionCannotReconnectAfterPaneCloses() throws {
+        let client = RecordingRdpSession()
+        let session = makeSession(options: EmbeddedRDPSessionOptions(
+            host: "desktop.example.test", port: 3389, user: "test", password: "fixture"
+        ), rdpSessionFactory: { client })
+        try session.start()
+        let pin = Data(0..<32)
+        client.delegate?.onCertificateRequired(issue: .unknownIssuer, sha256: pin)
+        let pane = GraphicsSessionPaneViewController(runtimeID: "test", title: "RDP",
+            diagnostic: GraphicsSessionDiagnostic(protocolName: "RDP", host: "desktop.example.test", port: 3389,
+                adapterPath: nil, launchArguments: [], status: "connecting", presentation: .embeddedSurface),
+            attachment: GraphicsRuntimeAttachment(runtimeID: "test", kind: .embeddedGraphics, session: session),
+            onClose: { _ in session.stop() })
+        pane.setRetryAction { XCTFail("A closed pane must not reconnect") }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 400),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = pane.view
+        func findApprove(_ view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.accessibilityIdentifier() == "Stacio.RDP.certificate.trust" { return button }
+            return view.subviews.lazy.compactMap(findApprove).first
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline && findApprove(pane.view) == nil {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        let approve = try XCTUnwrap(findApprove(pane.view))
+        XCTAssertEqual(client.closeCount, 1)
+        XCTAssertNil(pane.certificatePin(host: "desktop.example.test", port: 3389))
+        if let directory = ProcessInfo.processInfo.environment["STACIO_RDP_REVIEW_SNAPSHOTS"] {
+            for width in [660, 340] {
+                window.appearance = NSAppearance(named: width == 660 ? .darkAqua : .aqua)
+                window.setContentSize(NSSize(width: width, height: 400))
+                pane.view.layoutSubtreeIfNeeded()
+                let bitmap = try XCTUnwrap(pane.view.bitmapImageRepForCachingDisplay(in: pane.view.bounds))
+                pane.view.cacheDisplay(in: pane.view.bounds, to: bitmap)
+                try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(
+                    to: URL(fileURLWithPath: directory).appendingPathComponent("rdp-\(width).png"))
+            }
+        }
+        pane.closeGraphicsRuntime()
+        approve.performClick(nil)
+        XCTAssertNil(pane.certificatePin(host: "desktop.example.test", port: 3389))
     }
 
     func testFrameAboveDesktopLimitIsIgnored() {
@@ -940,11 +1173,14 @@ private final class RecordingRdpSession: RdpSessionProtocol, @unchecked Sendable
     private(set) var domain: String?
     private(set) var width: UInt16?
     private(set) var height: UInt16?
+    private(set) var scalePercent: UInt32?
     private(set) var quality: UInt8?
     private(set) var security: RdpSecurityMode?
     private(set) var ignoreCertificate = false
+    private(set) var certificatePin: Data?
     private(set) var driveName: String?
     private(set) var drivePath: String?
+    private(set) var usbDevices: [RdpUsbSelection] = []
     private(set) var delegate: RdpSessionDelegate?
     private(set) var clipboardTexts: [String] = []
     private(set) var resizeRequests: [(width: UInt32, height: UInt32)] = []
@@ -964,11 +1200,14 @@ private final class RecordingRdpSession: RdpSessionProtocol, @unchecked Sendable
         domain: String?,
         width: UInt16,
         height: UInt16,
+        scalePercent: UInt32,
         quality: UInt8,
         security: RdpSecurityMode,
         ignoreCertificate: Bool,
+        certificatePin: Data?,
         driveName: String?,
         drivePath: String?,
+        usbDevices: [RdpUsbSelection],
         delegate: RdpSessionDelegate
     ) {
         connectCount += 1
@@ -979,11 +1218,14 @@ private final class RecordingRdpSession: RdpSessionProtocol, @unchecked Sendable
         self.domain = domain
         self.width = width
         self.height = height
+        self.scalePercent = scalePercent
         self.quality = quality
         self.security = security
         self.ignoreCertificate = ignoreCertificate
+        self.certificatePin = certificatePin
         self.driveName = driveName
         self.drivePath = drivePath
+        self.usbDevices = usbDevices
         self.delegate = delegate
     }
 
@@ -991,9 +1233,15 @@ private final class RecordingRdpSession: RdpSessionProtocol, @unchecked Sendable
         closeCount += 1
     }
 
-    func requestResize(width: UInt32, height: UInt32) {
+    func requestResize(width: UInt32, height: UInt32, scalePercent: UInt32) {
         resizeRequests.append((width, height))
     }
+    func sharedDrive() throws -> String? { driveName.flatMap { name in drivePath.map { name + ":" + $0 } } }
+    func setSharedDrive(name: String?, path: String?) throws { driveName = name; drivePath = path }
+    func setUsbDevices(devices: [RdpUsbSelection]) throws { usbDevices = devices }
+    func redirectedUsbIds() throws -> [String] { [] }
+    func prepareFilePaste(paths: [String]) throws -> UInt64 { throw RdpFilePasteError.Unsupported }
+    func finishFilePaste(offer: UInt64, paste: Bool) -> Bool { false }
     func sendClipboardText(text: String) {
         clipboardTexts.append(text)
         clipboardTextHandler?(text)

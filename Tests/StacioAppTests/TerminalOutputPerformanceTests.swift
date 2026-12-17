@@ -110,7 +110,12 @@ final class TerminalOutputPerformanceTests: XCTestCase {
         pump(for: 0.1)
         let hiddenPolls = bridge.pollCount
         pump(for: 0.3)
-        XCTAssertEqual(bridge.pollCount, hiddenPolls, "Disappeared panes must stop polling")
+        XCTAssertGreaterThan(bridge.pollCount, hiddenPolls, "Hidden live sessions must continue draining output")
+        controllers.forEach { $0.closeTerminal() }
+        pump(for: 0.1)
+        let closedPolls = bridge.pollCount
+        pump(for: 0.3)
+        XCTAssertEqual(bridge.pollCount, closedPolls, "Closed sessions must stop polling")
     }
 
     private func pump(for seconds: TimeInterval) {

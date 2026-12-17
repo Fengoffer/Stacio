@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 import Sparkle
@@ -1764,6 +1765,271 @@ final class ProductOpsSecurityTests: XCTestCase {
     }
 
     @MainActor
+    func testSidebarClickDownloadsTheDisplayedUpdateWithoutAnotherPrompt() throws {
+        let defaults = try makeProductOpsSecurityDefaults()
+        let updater = RecordingSparkleUpdaterDriver()
+        let presenter = RecordingSparkleUpdateConfirmationPresenter(
+            confirmsInstallAndRelaunch: false
+        )
+        let notes = String(repeating: "## 更新内容\n- 一条足以撑高普通确认框的更新说明。\n", count: 120)
+        let update = SparkleUpdatePromptInfo(version: "999.0.0", build: "50", releaseNotes: notes)
+        let store = InstalledUpdateReleaseNotesStore(defaults: defaults)
+        let controller = SparkleUpdateController(
+            configurationStore: ProductOpsConfigurationStore(defaults: defaults, environment: [:], bundleInfo: [:]),
+            releaseNotesStore: store,
+            updaterFactory: { _, _, _ in updater },
+            suppressionStore: SparkleUpdateSuppressionStore(defaults: defaults),
+            confirmationPresenter: presenter
+        )
+        controller.probeForAvailableUpdate()
+        controller.processDiscoveredUpdateForTesting(update)
+        controller.finishUpdateCycleForTesting(updateCheck: .updateInformation, error: nil)
+        XCTAssertEqual(controller.buttonState, .available(update))
+        XCTAssertEqual(updater.installCheckCount, 0)
+
+        controller.installAvailableUpdateFromPrompt()
+        controller.processDiscoveredUpdateForTesting(update)
+        let choice = controller.resolveAvailableUpdateChoiceForTesting(update, stage: .notDownloaded)
+
+        XCTAssertEqual(updater.installCheckCount, 1)
+        XCTAssertEqual(presenter.installConfirmationCount, 0)
+        XCTAssertEqual(choice, .install)
+        XCTAssertEqual(controller.buttonState, .downloading(progress: nil))
+        XCTAssertNil(store.pendingNotesMatching(version: update.version, build: update.build))
+
+        let driver = StacioSparkleUserDriver(controller: controller)
+        driver.showDownloadInitiated(cancellation: {})
+        driver.showDownloadDidReceiveExpectedContentLength(100)
+        driver.showDownloadDidReceiveData(ofLength: 40)
+        XCTAssertEqual(controller.buttonState, .downloading(progress: 0.4))
+        driver.showDownloadDidStartExtractingUpdate()
+        driver.showExtractionReceivedProgress(0.75)
+        XCTAssertEqual(controller.buttonState, .extracting(progress: 0.75))
+        XCTAssertEqual(presenter.installConfirmationCount, 0)
+        driver.showReady { XCTAssertEqual($0, .skip) }
+        XCTAssertEqual(presenter.installConfirmationCount, 1)
+        XCTAssertNil(store.pendingNotesMatching(version: update.version, build: update.build))
+    }
+
+    @MainActor
+    func testScheduledSparkleCheckLeavesOnlyTheSidebarOfferAndRespectsSuppression() throws {
+        let defaults = try makeProductOpsSecurityDefaults()
+        let updater = RecordingSparkleUpdaterDriver()
+        let controller = SparkleUpdateController(
+            configurationStore: ProductOpsConfigurationStore(defaults: defaults, environment: [:], bundleInfo: [:]),
+            releaseNotesStore: InstalledUpdateReleaseNotesStore(defaults: defaults),
+            updaterFactory: { _, _, _ in updater },
+            suppressionStore: SparkleUpdateSuppressionStore(defaults: defaults)
+        )
+        let update = SparkleUpdatePromptInfo(version: "999.0.0", build: "50", releaseNotes: "自动检查")
+        controller.processDiscoveredUpdateForTesting(update)
+        XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(update, stage: .notDownloaded), .dismiss)
+        controller.finishUpdateCycleForTesting(updateCheck: .updatesInBackground, error: nil)
+        XCTAssertEqual(controller.buttonState, .available(update))
+
+        controller.skip(update)
+        controller.processDiscoveredUpdateForTesting(update)
+        XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(update, stage: .downloaded), .dismiss)
+        XCTAssertEqual(controller.buttonState, .hidden)
+        XCTAssertEqual(updater.installCheckCount, 0)
+    }
+
+    @MainActor
+    func testChangedBuildRequiresAnotherClickAndRepeatedClicksDoNotReplaceTheRequest() throws {
+        let defaults = try makeProductOpsSecurityDefaults()
+        let updater = RecordingSparkleUpdaterDriver()
+        let controller = SparkleUpdateController(
+            configurationStore: ProductOpsConfigurationStore(defaults: defaults, environment: [:], bundleInfo: [:]),
+            releaseNotesStore: InstalledUpdateReleaseNotesStore(defaults: defaults),
+            updaterFactory: { _, _, _ in updater },
+            suppressionStore: SparkleUpdateSuppressionStore(defaults: defaults)
+        )
+        let original = SparkleUpdatePromptInfo(version: "999.0.0", build: "50")
+        let replacement = SparkleUpdatePromptInfo(version: "999.0.0", build: "51")
+        controller.processDiscoveredUpdateForTesting(original)
+        controller.installAvailableUpdateFromPrompt()
+        controller.downloadUpdate(replacement)
+        XCTAssertEqual(updater.installCheckCount, 1)
+        controller.processDiscoveredUpdateForTesting(replacement)
+        XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(replacement, stage: .notDownloaded), .dismiss)
+        controller.finishUpdateCycleForTesting(updateCheck: .updates, error: nil)
+        XCTAssertEqual(controller.buttonState, .available(replacement))
+
+        controller.installAvailableUpdateFromPrompt()
+        controller.processDiscoveredUpdateForTesting(replacement)
+        XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(replacement, stage: .notDownloaded), .install)
+        XCTAssertEqual(updater.installCheckCount, 2)
+    }
+
+    @MainActor
+    func testResumedInstallStillNeedsExplicitRelaunchConfirmation() throws {
+        let defaults = try makeProductOpsSecurityDefaults()
+        let presenter = RecordingSparkleUpdateConfirmationPresenter(confirmsInstallAndRelaunch: false)
+        let suppression = SparkleUpdateSuppressionStore(defaults: defaults)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let controller = SparkleUpdateController(
+            configurationStore: ProductOpsConfigurationStore(defaults: defaults, environment: [:], bundleInfo: [:]),
+            releaseNotesStore: InstalledUpdateReleaseNotesStore(defaults: defaults),
+            updaterFactory: { _, _, _ in RecordingSparkleUpdaterDriver() },
+            suppressionStore: suppression,
+            confirmationPresenter: presenter,
+            nowProvider: { now }
+        )
+        let update = SparkleUpdatePromptInfo(version: "999.0.0", build: "50")
+        controller.processDiscoveredUpdateForTesting(update)
+        controller.installAvailableUpdateFromPrompt()
+        XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(update, stage: .installing), .skip)
+        XCTAssertEqual(presenter.installConfirmationCount, 1)
+        XCTAssertEqual(controller.buttonState, .hidden)
+        XCTAssertFalse(controller.prepareForApplicationTermination())
+
+        // Sparkle records a skipped version after processing the reply to showUpdateFound.
+        defaults.set(update.build, forKey: "SUSkippedVersion")
+        controller.finishUpdateCycleForTesting(updateCheck: .updates, error: nil)
+        XCTAssertTrue(controller.prepareForApplicationTermination())
+        XCTAssertNil(defaults.string(forKey: "SUSkippedVersion"))
+        XCTAssertTrue(suppression.shouldSuppress(update, origin: .launch, now: now))
+        XCTAssertFalse(suppression.shouldSuppress(update, origin: .launch, now: now.addingTimeInterval(86_400)))
+    }
+
+    @MainActor
+    func testSidebarClickDuringBackgroundRefreshStartsExactlyOneCheckWhenIdle() throws {
+        let defaults = try makeProductOpsSecurityDefaults()
+        let updater = RecordingSparkleUpdaterDriver()
+        let controller = SparkleUpdateController(
+            configurationStore: ProductOpsConfigurationStore(defaults: defaults, environment: [:], bundleInfo: [:]),
+            releaseNotesStore: InstalledUpdateReleaseNotesStore(defaults: defaults),
+            updaterFactory: { _, _, _ in updater },
+            suppressionStore: SparkleUpdateSuppressionStore(defaults: defaults)
+        )
+        let update = SparkleUpdatePromptInfo(version: "999.0.0", build: "50")
+        controller.processDiscoveredUpdateForTesting(update)
+        updater.sessionInProgress = true
+        updater.canCheckForUpdates = false
+        controller.installAvailableUpdateFromPrompt()
+        controller.installAvailableUpdateFromPrompt()
+        XCTAssertEqual(updater.installCheckCount, 0)
+        XCTAssertEqual(controller.buttonState, .waitingForCheck(update))
+        controller.processDiscoveredUpdateForTesting(update)
+        XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(update, stage: .notDownloaded), .dismiss)
+        updater.sessionInProgress = false
+        updater.canCheckForUpdates = true
+        controller.finishUpdateCycleForTesting(updateCheck: .updatesInBackground, error: nil)
+        XCTAssertEqual(updater.installCheckCount, 1)
+        XCTAssertEqual(controller.buttonState, .downloading(progress: nil))
+        controller.processDiscoveredUpdateForTesting(update)
+        XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(update, stage: .notDownloaded), .install)
+        XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(update, stage: .notDownloaded), .dismiss)
+    }
+
+    @MainActor
+    func testBackgroundRefreshChangingBuildDiscardsQueuedClick() throws {
+        let defaults = try makeProductOpsSecurityDefaults()
+        let updater = RecordingSparkleUpdaterDriver()
+        let controller = SparkleUpdateController(
+            configurationStore: ProductOpsConfigurationStore(defaults: defaults, environment: [:], bundleInfo: [:]),
+            releaseNotesStore: InstalledUpdateReleaseNotesStore(defaults: defaults),
+            updaterFactory: { _, _, _ in updater },
+            suppressionStore: SparkleUpdateSuppressionStore(defaults: defaults)
+        )
+        let original = SparkleUpdatePromptInfo(version: "999.0.0", build: "50")
+        let replacement = SparkleUpdatePromptInfo(version: original.version, build: "51")
+        controller.processDiscoveredUpdateForTesting(original)
+        updater.sessionInProgress = true
+        controller.installAvailableUpdateFromPrompt()
+        controller.processDiscoveredUpdateForTesting(replacement)
+        XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(replacement, stage: .notDownloaded), .dismiss)
+        updater.sessionInProgress = false
+        controller.finishUpdateCycleForTesting(updateCheck: .updatesInBackground, error: nil)
+        XCTAssertEqual(controller.buttonState, .available(replacement))
+        XCTAssertEqual(updater.installCheckCount, 0)
+        controller.installAvailableUpdateFromPrompt()
+        XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(replacement, stage: .notDownloaded), .install)
+    }
+
+    @MainActor
+    func testQueuedDownloadCannotOutliveAnUnavailableUpdateOrNetworkError() throws {
+        let defaults = try makeProductOpsSecurityDefaults()
+        let updater = RecordingSparkleUpdaterDriver()
+        let controller = SparkleUpdateController(
+            configurationStore: ProductOpsConfigurationStore(defaults: defaults, environment: [:], bundleInfo: [:]),
+            releaseNotesStore: InstalledUpdateReleaseNotesStore(defaults: defaults),
+            updaterFactory: { _, _, _ in updater },
+            suppressionStore: SparkleUpdateSuppressionStore(defaults: defaults)
+        )
+        let update = SparkleUpdatePromptInfo(version: "999.0.0", build: "50")
+        let offline = URLError(.notConnectedToInternet)
+        let errors: [(Error, SparkleUpdateButtonState)] = [
+            (makeSparkleNoUpdateError(reason: .onLatestVersion, includesLatestItem: true), .hidden),
+            (makeSparkleNoUpdateError(reason: .onNewerThanLatestVersion, includesLatestItem: true), .hidden),
+            (offline, .failed(offline.localizedDescription))
+        ]
+        for (error, expected) in errors {
+            controller.processDiscoveredUpdateForTesting(update)
+            updater.sessionInProgress = true
+            controller.installAvailableUpdateFromPrompt()
+            updater.sessionInProgress = false
+            controller.finishUpdateCycleForTesting(updateCheck: .updatesInBackground, error: error)
+            XCTAssertEqual(controller.buttonState, expected)
+            controller.processDiscoveredUpdateForTesting(update)
+            XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(update, stage: .notDownloaded), .dismiss)
+            controller.finishUpdateCycleForTesting(updateCheck: .updatesInBackground, error: nil)
+            XCTAssertEqual(updater.installCheckCount, 0)
+        }
+    }
+
+    @MainActor
+    func testOldManualWindowCannotHideNewOfferOrChangeActiveInstallConfirmation() throws {
+        let defaults = try makeProductOpsSecurityDefaults()
+        let presenter = RecordingSparkleUpdateConfirmationPresenter(confirmsInstallAndRelaunch: true)
+        let controller = SparkleUpdateController(
+            configurationStore: ProductOpsConfigurationStore(defaults: defaults, environment: [:], bundleInfo: [:]),
+            releaseNotesStore: InstalledUpdateReleaseNotesStore(defaults: defaults),
+            updaterFactory: { _, _, _ in RecordingSparkleUpdaterDriver() },
+            suppressionStore: SparkleUpdateSuppressionStore(defaults: defaults),
+            confirmationPresenter: presenter
+        )
+        let old = SparkleUpdatePromptInfo(version: "999.0.0", build: "50")
+        let current = SparkleUpdatePromptInfo(version: old.version, build: "51")
+        controller.processDiscoveredUpdateForTesting(current)
+        controller.remindLater(old)
+        XCTAssertEqual(controller.buttonState, .available(current))
+
+        controller.downloadUpdate(current)
+        controller.processDiscoveredUpdateForTesting(current)
+        XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(current, stage: .notDownloaded), .install)
+        controller.skip(old)
+        XCTAssertEqual(controller.buttonState, .downloading(progress: nil))
+        XCTAssertFalse(controller.prepareForApplicationTermination())
+        StacioSparkleUserDriver(controller: controller).showReady { XCTAssertEqual($0, .install) }
+        XCTAssertEqual(presenter.installTarget, current)
+    }
+
+    @MainActor
+    func testResumedInstallationCancellationRestoresOnlyItsOwnSkipPreference() throws {
+        let defaults = try makeProductOpsSecurityDefaults()
+        let store = SparkleUpdateSuppressionStore(defaults: defaults)
+        defaults.set("40", forKey: "SUSkippedVersion")
+        let restore = store.restoreAfterCancellingResumedInstall(build: "50", majorVersion: nil)
+        defaults.set("50", forKey: "SUSkippedVersion")
+        restore()
+        XCTAssertEqual(defaults.string(forKey: "SUSkippedVersion"), "40")
+
+        let restoreMajor = store.restoreAfterCancellingResumedInstall(build: "51", majorVersion: "42")
+        defaults.set("42", forKey: "SUSkippedMajorVersion")
+        defaults.set("51", forKey: "SUSkippedMajorSubreleaseVersion")
+        restoreMajor()
+        XCTAssertNil(defaults.string(forKey: "SUSkippedMajorVersion"))
+        XCTAssertNil(defaults.string(forKey: "SUSkippedMajorSubreleaseVersion"))
+        XCTAssertEqual(defaults.string(forKey: "SUSkippedVersion"), "40")
+
+        let restoreStale = store.restoreAfterCancellingResumedInstall(build: "52", majorVersion: nil)
+        defaults.set("53", forKey: "SUSkippedVersion")
+        restoreStale()
+        XCTAssertEqual(defaults.string(forKey: "SUSkippedVersion"), "53")
+    }
+
+    @MainActor
     func testLaunchProbeHonorsSuppressionWhileManualProbeStillReportsUpdate() throws {
         let defaults = try makeProductOpsSecurityDefaults()
         let updater = RecordingSparkleUpdaterDriver()
@@ -1802,7 +2068,6 @@ final class ProductOpsSecurityTests: XCTestCase {
         let updater = RecordingSparkleUpdaterDriver()
         let suppressionStore = SparkleUpdateSuppressionStore(defaults: defaults)
         let presenter = RecordingSparkleUpdateConfirmationPresenter(
-            availableChoice: .download,
             confirmsInstallAndRelaunch: false
         )
         let update = SparkleUpdatePromptInfo(
@@ -1831,8 +2096,18 @@ final class ProductOpsSecurityTests: XCTestCase {
         XCTAssertEqual(updater.installCheckCount, 1)
         XCTAssertEqual(states, [.checking, .available(update)])
         XCTAssertEqual(sparkleChoice, .dismiss)
-        XCTAssertEqual(presenter.availableChoiceCount, 0)
+        XCTAssertEqual(presenter.installConfirmationCount, 0)
         XCTAssertEqual(controller.buttonState, .hidden)
+
+        controller.finishUpdateCycleForTesting(updateCheck: .updates, error: nil)
+        controller.downloadUpdate(update)
+        var refreshed = update
+        refreshed.releaseNotes = "Updated notes for the same build"
+        refreshed.packageSize = 12_000_000
+        controller.processDiscoveredUpdateForTesting(refreshed)
+        XCTAssertEqual(controller.resolveAvailableUpdateChoiceForTesting(refreshed, stage: .downloaded), .install)
+        XCTAssertEqual(controller.buttonState, .downloading(progress: 1))
+        XCTAssertEqual(presenter.installConfirmationCount, 0)
     }
 
     @MainActor
@@ -1862,11 +2137,10 @@ final class ProductOpsSecurityTests: XCTestCase {
     }
 
     @MainActor
-    func testDownloadStartFailureClearsPreconfirmedUpdateForFuturePrompt() throws {
+    func testDownloadStartFailureDoesNotAuthorizeFutureBackgroundCheck() throws {
         let defaults = try makeProductOpsSecurityDefaults()
         let updater = RecordingSparkleUpdaterDriver()
         let presenter = RecordingSparkleUpdateConfirmationPresenter(
-            availableChoice: .later,
             confirmsInstallAndRelaunch: false
         )
         let update = SparkleUpdatePromptInfo(version: "999.0.0", build: "50")
@@ -1890,8 +2164,8 @@ final class ProductOpsSecurityTests: XCTestCase {
         )
 
         XCTAssertEqual(choice, .dismiss)
-        XCTAssertEqual(presenter.availableChoiceCount, 1)
-        XCTAssertEqual(controller.buttonState, .hidden)
+        XCTAssertEqual(presenter.installConfirmationCount, 0)
+        XCTAssertEqual(controller.buttonState, .failed("Sparkle start failed"))
         XCTAssertEqual(updater.installCheckCount, 0)
     }
 
@@ -2029,7 +2303,6 @@ final class ProductOpsSecurityTests: XCTestCase {
         let updater = RecordingSparkleUpdaterDriver()
         let suppressionStore = SparkleUpdateSuppressionStore(defaults: defaults)
         let presenter = RecordingSparkleUpdateConfirmationPresenter(
-            availableChoice: .download,
             confirmsInstallAndRelaunch: false
         )
         let update = SparkleUpdatePromptInfo(version: "999.0.0", build: "50")
@@ -2050,13 +2323,15 @@ final class ProductOpsSecurityTests: XCTestCase {
         XCTAssertEqual(presenter.installConfirmationCount, 1)
         XCTAssertTrue(suppressionStore.shouldSuppress(update, origin: .launch, now: Date()))
         XCTAssertEqual(controller.buttonState, .hidden)
+        XCTAssertFalse(controller.prepareForApplicationTermination())
+        controller.finishUpdateCycleForTesting(updateCheck: .updates, error: nil)
+        XCTAssertTrue(controller.prepareForApplicationTermination())
     }
 
     @MainActor
     func testInstallingUpdateRetriesTerminationOnlyAfterExplicitConfirmation() throws {
         let defaults = try makeProductOpsSecurityDefaults()
         let presenter = RecordingSparkleUpdateConfirmationPresenter(
-            availableChoice: .later,
             confirmsInstallAndRelaunch: false,
             confirmsTerminationRetry: true
         )
@@ -2073,9 +2348,20 @@ final class ProductOpsSecurityTests: XCTestCase {
             retryTerminatingApplication: { retryCount += 1 }
         )
 
+        XCTAssertEqual(presenter.terminationRetryConfirmationCount, 0)
+        XCTAssertEqual(retryCount, 0)
+        XCTAssertEqual(controller.buttonState, .installing)
+        controller.applicationTerminationWasCancelled()
+        XCTAssertEqual(controller.buttonState, .installationPaused)
+        controller.installAvailableUpdateFromPrompt()
         XCTAssertEqual(presenter.terminationRetryConfirmationCount, 1)
         XCTAssertEqual(retryCount, 1)
         XCTAssertEqual(controller.buttonState, .installing)
+
+        controller.applicationTerminationWasCancelled()
+        controller.installAvailableUpdateFromPrompt()
+        XCTAssertEqual(retryCount, 2)
+        XCTAssertEqual(presenter.terminationRetryConfirmationCount, 2)
     }
 
     @MainActor
@@ -2083,7 +2369,6 @@ final class ProductOpsSecurityTests: XCTestCase {
         let defaults = try makeProductOpsSecurityDefaults()
         let updater = RecordingSparkleUpdaterDriver()
         let presenter = RecordingSparkleUpdateConfirmationPresenter(
-            availableChoice: .later,
             confirmsInstallAndRelaunch: false,
             confirmsTerminationRetry: false,
             terminationRetryConfirmations: [false, true]
@@ -2099,16 +2384,38 @@ final class ProductOpsSecurityTests: XCTestCase {
 
         controller.installAvailableUpdateFromPrompt()
         updater.sessionInProgress = true
+        controller.publish(.installing)
+        // A local veto may arrive before Sparkle hands us the retry callback.
+        controller.applicationTerminationWasCancelled()
         userDriver.showInstallingUpdate(
             withApplicationTerminated: false,
             retryTerminatingApplication: { retryCount += 1 }
         )
 
+        XCTAssertEqual(presenter.terminationRetryConfirmationCount, 0)
+        XCTAssertEqual(retryCount, 0)
+        XCTAssertEqual(controller.buttonState, .installationPaused)
+
+        let workbench = WorkbenchWindowController(
+            workspaceViewController: WorkspaceViewController(autoStartTerminalProcesses: false),
+            sparkleUpdateController: controller
+        )
+        workbench.loadWindow()
+        defer { workbench.close() }
+        let sidebar = try XCTUnwrap(workbench.contentSplitViewController.splitViewItems.first?.viewController as? SessionSidebarViewController)
+        let status = try XCTUnwrap(sidebar.view.subviews.first { $0.accessibilityIdentifier() == "Stacio.Sidebar.updateStatus" })
+        let click = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: workbench.window?.windowNumber ?? 0, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        XCTAssertFalse(status.isHidden)
+        status.mouseDown(with: click)
         XCTAssertEqual(presenter.terminationRetryConfirmationCount, 1)
         XCTAssertEqual(retryCount, 0)
-        XCTAssertEqual(controller.buttonState, .failed("Stacio 未能退出，更新安装已暂停。"))
-
-        controller.installAvailableUpdateFromPrompt()
+        XCTAssertEqual(controller.buttonState, .installationPaused)
+        status.mouseDown(with: click)
+        status.mouseDown(with: click)
 
         XCTAssertEqual(presenter.terminationRetryConfirmationCount, 2)
         XCTAssertEqual(retryCount, 1)
@@ -2121,7 +2428,6 @@ final class ProductOpsSecurityTests: XCTestCase {
         let defaults = try makeProductOpsSecurityDefaults()
         let updater = RecordingSparkleUpdaterDriver()
         let presenter = RecordingSparkleUpdateConfirmationPresenter(
-            availableChoice: .later,
             confirmsInstallAndRelaunch: false,
             confirmsTerminationRetry: false,
             terminationRetryConfirmations: [false, true]
@@ -2140,6 +2446,9 @@ final class ProductOpsSecurityTests: XCTestCase {
             withApplicationTerminated: false,
             retryTerminatingApplication: { staleRetryCount += 1 }
         )
+        controller.applicationTerminationWasCancelled()
+        controller.installAvailableUpdateFromPrompt()
+        XCTAssertEqual(controller.buttonState, .installationPaused)
         controller.handleUpdaterError(NSError(
             domain: "Stacio.ProductOpsTests",
             code: 8,
@@ -2209,7 +2518,6 @@ final class ProductOpsSecurityTests: XCTestCase {
     func testInstalledWithoutRelaunchShowsExplicitCompletionMessage() throws {
         let defaults = try makeProductOpsSecurityDefaults()
         let presenter = RecordingSparkleUpdateConfirmationPresenter(
-            availableChoice: .later,
             confirmsInstallAndRelaunch: false
         )
         let controller = SparkleUpdateController(
@@ -2418,34 +2726,27 @@ private final class RecordingInformationOnlySparkleChecker: SparkleUpdateCheckin
 
 @MainActor
 private final class RecordingSparkleUpdateConfirmationPresenter: SparkleUpdateConfirmationPresenting {
-    let availableChoice: SparkleAvailableUpdateChoice
     let confirmsInstallAndRelaunch: Bool
     let confirmsTerminationRetry: Bool
     private var terminationRetryConfirmations: [Bool]
-    private(set) var availableChoiceCount = 0
     private(set) var installConfirmationCount = 0
+    private(set) var installTarget: SparkleUpdatePromptInfo?
     private(set) var terminationRetryConfirmationCount = 0
     private(set) var installCompletedWithoutRelaunchCount = 0
 
     init(
-        availableChoice: SparkleAvailableUpdateChoice,
         confirmsInstallAndRelaunch: Bool,
         confirmsTerminationRetry: Bool = false,
         terminationRetryConfirmations: [Bool] = []
     ) {
-        self.availableChoice = availableChoice
         self.confirmsInstallAndRelaunch = confirmsInstallAndRelaunch
         self.confirmsTerminationRetry = confirmsTerminationRetry
         self.terminationRetryConfirmations = terminationRetryConfirmations
     }
 
-    func chooseAvailableUpdate(_ update: SparkleUpdatePromptInfo) -> SparkleAvailableUpdateChoice {
-        availableChoiceCount += 1
-        return availableChoice
-    }
-
     func confirmInstallAndRelaunch(_ update: SparkleUpdatePromptInfo) -> Bool {
         installConfirmationCount += 1
+        installTarget = update
         return confirmsInstallAndRelaunch
     }
 

@@ -172,6 +172,7 @@ enum SerialConnectionSupport {
 
 enum SessionSidebarSessionFormMode: Equatable {
     case network
+    case rdp
     case serial
     case console
     case ftp
@@ -187,7 +188,7 @@ enum SessionSidebarSessionFormMode: Equatable {
         switch self {
         case .console, .browser, .file, .shell:
             return true
-        case .network, .serial, .ftp:
+        case .network, .serial, .ftp, .rdp:
             return false
         }
     }
@@ -196,7 +197,7 @@ enum SessionSidebarSessionFormMode: Equatable {
         switch self {
         case .serial, .console, .browser, .file, .shell:
             return true
-        case .network, .ftp:
+        case .network, .ftp, .rdp:
             return false
         }
     }
@@ -206,12 +207,12 @@ enum SessionSidebarSessionFormMode: Equatable {
     }
 
     var forcedAuthMode: SessionSidebarSessionAuthMode? {
-        self == .ftp ? .password : nil
+        self == .ftp || self == .rdp ? .password : nil
     }
 
     var hostLabel: String {
         switch self {
-        case .network, .ftp:
+        case .network, .ftp, .rdp:
             return L10n.SessionSettings.host
         case .serial:
             return L10n.SessionSettings.devicePath
@@ -232,7 +233,7 @@ enum SessionSidebarSessionFormMode: Equatable {
 
     var hostPlaceholder: String {
         switch self {
-        case .network, .ftp:
+        case .network, .ftp, .rdp:
             return "192.168.1.10"
         case .serial:
             return "/dev/cu.usbserial-001"
@@ -253,6 +254,8 @@ enum SessionSidebarSessionFormMode: Equatable {
             return "9600"
         case .console:
             return "0"
+        case .rdp:
+            return "3389"
         case .ftp:
             return "21"
         default:
@@ -268,7 +271,7 @@ enum SessionSidebarSessionFormMode: Equatable {
             return "0"
         case .file, .shell:
             return "1"
-        case .network, .serial, .ftp:
+        case .network, .serial, .ftp, .rdp:
             return nil
         }
     }
@@ -581,6 +584,7 @@ private extension SessionSidebarSessionFormValues {
 public final class AppKitSessionSidebarSessionEditor: SessionSidebarSessionConnectingEditing {
     private let draftFactory: SessionSidebarSessionDraftFactory
     private let errorPresenter: SessionSidebarErrorPresenting
+    private let desktopGatewaysProvider: () -> [TunnelEndpointSession]
     private let sessionConfigJSONProvider: (SessionRecord) -> String?
     private let licenseAccess: any LicenseFeatureAccessProviding
 
@@ -588,11 +592,13 @@ public final class AppKitSessionSidebarSessionEditor: SessionSidebarSessionConne
         credentialSaver: SessionSidebarCredentialSaving? = nil,
         errorPresenter: SessionSidebarErrorPresenting? = nil,
         licenseAccess: any LicenseFeatureAccessProviding = UnrestrictedLicenseFeatureAccessProvider(),
+        desktopGatewaysProvider: @escaping () -> [TunnelEndpointSession] = { [] },
         sessionConfigJSONProvider: @escaping (SessionRecord) -> String? = { _ in nil }
     ) {
         draftFactory = SessionSidebarSessionDraftFactory(credentialSaver: credentialSaver)
         self.errorPresenter = errorPresenter ?? AppKitSessionSidebarErrorPresenter()
         self.licenseAccess = licenseAccess
+        self.desktopGatewaysProvider = desktopGatewaysProvider
         self.sessionConfigJSONProvider = sessionConfigJSONProvider
     }
 
@@ -607,6 +613,7 @@ public final class AppKitSessionSidebarSessionEditor: SessionSidebarSessionConne
             draftFactory: draftFactory,
             errorPresenter: errorPresenter,
             existingSerialConfigJSON: existingSession.flatMap(sessionConfigJSONProvider),
+            desktopGateways: desktopGatewaysProvider().filter { $0.id != existingSession?.id },
             licenseAccess: licenseAccess,
             parentWindowProvider: { parentWindow }
         )
@@ -624,6 +631,7 @@ public final class AppKitSessionSidebarSessionEditor: SessionSidebarSessionConne
             draftFactory: draftFactory,
             errorPresenter: errorPresenter,
             existingSerialConfigJSON: existingSession.flatMap(sessionConfigJSONProvider),
+            desktopGateways: desktopGatewaysProvider().filter { $0.id != existingSession?.id },
             licenseAccess: licenseAccess,
             parentWindowProvider: { parentWindow }
         )
@@ -659,7 +667,9 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
     private let networkHostField = NSTextField(string: "")
     private let serialDevicePathField = NSComboBox()
     private let consoleScanButton = NSButton(title: "扫描设备", target: nil, action: nil)
-    private let portField = NSComboBox()
+    private let networkPortField = NSTextField()
+    private let serialBaudField = NSComboBox()
+    private var portField: NSTextField { mode == .serial ? serialBaudField : networkPortField }
     private let usernameField = NSTextField(string: "")
     private let authPopup = NSPopUpButton()
     private let privateKeyField = NSTextField(string: "")
@@ -688,6 +698,7 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
     private let networkHostTrailingToScanButtonConstraint: NSLayoutConstraint
     private weak var saveButton: NSButton?
     private var mode: SessionSidebarSessionFormMode = .network
+    private var activeProtocol: SessionSettingsProtocol?
     private var shouldShowValidationFeedback = false
     private var lastAutofilledName: String?
     private let serialDevicePathProvider: () -> [String]
@@ -698,6 +709,9 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
 
     var onRequestConsoleScan: (() -> Void)?
     var onValidationStateChanged: (() -> Void)?
+    var matchesSavedRDPDomain = true {
+        didSet { if matchesSavedRDPDomain != oldValue { refreshFormState() } }
+    }
 
     init(
         existingSession: SessionRecord?,
@@ -716,7 +730,8 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
             networkHostField: networkHostField,
             serialDevicePathField: serialDevicePathField,
             consoleScanButton: consoleScanButton,
-            portField: portField,
+            networkPortField: networkPortField,
+            serialBaudField: serialBaudField,
             usernameField: usernameField,
             authPopup: authPopup,
             privateKeyField: privateKeyField,
@@ -771,7 +786,7 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
         // NSComboBox when completion is enabled without a matching data
         // source. Ports are free-form values, so completion is unnecessary
         // and disabling it keeps the field reliably editable.
-        portField.completes = false
+        serialBaudField.completes = false
         usernameField.placeholderString = L10n.SessionSettings.optionalUser
         privateKeyField.placeholderString = "~/.ssh/id_ed25519"
         credentialSecretField.placeholderString = L10n.SessionSettings.passwordOrPassphrase
@@ -779,7 +794,8 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
         nameField.setAccessibilityIdentifier("Stacio.SessionEditor.name")
         networkHostField.setAccessibilityIdentifier("Stacio.SessionEditor.host")
         serialDevicePathField.setAccessibilityIdentifier("Stacio.SessionEditor.serialDevicePath")
-        portField.setAccessibilityIdentifier("Stacio.SessionEditor.port")
+        networkPortField.setAccessibilityIdentifier("Stacio.SessionEditor.port")
+        serialBaudField.setAccessibilityIdentifier("Stacio.SessionEditor.baudRate")
         usernameField.setAccessibilityIdentifier("Stacio.SessionEditor.username")
         privateKeyField.setAccessibilityIdentifier("Stacio.SessionEditor.privateKey")
         credentialSecretField.setAccessibilityIdentifier("Stacio.SessionEditor.secret")
@@ -790,7 +806,8 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
             nameField,
             networkHostField,
             serialDevicePathField,
-            portField,
+            networkPortField,
+            serialBaudField,
             usernameField,
             privateKeyField,
             credentialSecretField,
@@ -804,12 +821,12 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
             field.cell?.usesSingleLineMode = true
             StacioDesignSystem.styleTextField(field)
         }
-        portField.isEditable = true
-        portField.isSelectable = true
-        portField.usesDataSource = false
-        portField.cell?.isEditable = true
-        portField.cell?.isSelectable = true
-        portField.cell?.usesSingleLineMode = true
+        serialBaudField.isEditable = true
+        serialBaudField.isSelectable = true
+        serialBaudField.usesDataSource = false
+        serialBaudField.cell?.isEditable = true
+        serialBaudField.cell?.isSelectable = true
+        serialBaudField.cell?.usesSingleLineMode = true
         StacioDesignSystem.stylePopupButton(authPopup)
         authPopup.target = self
         authPopup.action = #selector(authPopupChanged(_:))
@@ -845,12 +862,32 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
     }
 
     var initialFirstResponder: NSView {
-        existingSession == nil ? activeHostField : nameField
+        guard existingSession == nil, !mode.hidesHost, activeHostField.isEditable else { return nameField }
+        return activeHostField
+    }
+
+    private var sessionForDraft: SessionRecord? {
+        guard var session = existingSession else { return nil }
+        let originalProtocol = SessionSettingsProtocol(storageKey: session.protocol)
+        // Several protocols share the network form, but each owns its saved credential.
+        if let activeProtocol, originalProtocol != activeProtocol {
+            session.credentialId = nil
+            return session
+        }
+        let wasRDP = originalProtocol == .rdp
+        guard wasRDP || mode == .rdp else { return session }
+        if !wasRDP || mode != .rdp || !matchesSavedRDPDomain
+            || session.host != activeHostField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            || session.port != UInt32(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+            || (session.username ?? "") != usernameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) {
+            session.credentialId = nil
+        }
+        return session
     }
 
     func draft(persistCredential: Bool = true) throws -> SessionDraft? {
         try draftFactory.makeValidatedDraft(
-            existingSession: existingSession,
+            existingSession: sessionForDraft,
             selectedFolderID: selectedFolderID,
             values: formValues,
             persistCredential: persistCredential
@@ -859,7 +896,7 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
 
     func connectionDraft(persistCredential: Bool = false) throws -> SessionDraft {
         try draftFactory.makeConnectionDraft(
-            existingSession: existingSession,
+            existingSession: sessionForDraft,
             selectedFolderID: selectedFolderID,
             values: formValues,
             persistCredential: persistCredential
@@ -933,16 +970,24 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
         portLabel.stringValue = mode.portLabel
         networkHostField.isHidden = mode == .serial
         serialDevicePathField.isHidden = mode != .serial
+        networkPortField.isHidden = mode == .serial
+        serialBaudField.isHidden = mode != .serial
         let showsConsoleScan = mode == .console
         consoleScanButton.isHidden = !showsConsoleScan
-        networkHostTrailingToContainerConstraint.isActive = !showsConsoleScan
-        networkHostTrailingToScanButtonConstraint.isActive = showsConsoleScan
+        if showsConsoleScan {
+            networkHostTrailingToContainerConstraint.isActive = false
+            networkHostTrailingToScanButtonConstraint.isActive = true
+        } else {
+            networkHostTrailingToScanButtonConstraint.isActive = false
+            networkHostTrailingToContainerConstraint.isActive = true
+        }
         networkHostField.isEditable = mode != .console
         networkHostField.isSelectable = true
         networkHostField.placeholderString = networkHostPlaceholder(for: mode)
         portField.placeholderString = mode.portPlaceholder
         hostRow.isHidden = mode.hidesHost
         portRow.isHidden = mode.hidesPort
+        usernameField.placeholderString = mode == .rdp ? "留空则在连接时输入" : L10n.SessionSettings.optionalUser
         userRow.isHidden = mode.hidesUserAndAuth
         authRow.isHidden = mode.hidesUserAndAuth || mode.forcedAuthMode != nil
         tagsRow.isHidden = false
@@ -959,7 +1004,12 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
             privateKeyRow.isHidden = true
             credentialSecretRow.isHidden = false
             credentialSecretLabel.stringValue = L10n.SessionSettings.password
-            credentialSecretField.placeholderString = L10n.SessionSettings.optionalPassword
+            if self.mode == .rdp {
+                let saved = !(sessionForDraft?.credentialId?.isEmpty ?? true)
+                credentialSecretField.placeholderString = saved ? "已保存，留空保留原密码" : "留空则在连接时输入"
+            } else {
+                credentialSecretField.placeholderString = L10n.SessionSettings.optionalPassword
+            }
         case .privateKey:
             privateKeyRow.isHidden = false
             credentialSecretRow.isHidden = false
@@ -967,7 +1017,7 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
             credentialSecretField.placeholderString = L10n.SessionSettings.optionalPassphrase
         }
 
-        if let error = draftFactory.validationError(existingSession: existingSession, values: formValues) {
+        if let error = draftFactory.validationError(existingSession: sessionForDraft, values: formValues) {
             validationLabel.stringValue = shouldShowValidationFeedback ? error.localizedDescription : ""
             validationLabel.isHidden = !shouldShowValidationFeedback
             validationRow.isHidden = !shouldShowValidationFeedback
@@ -988,7 +1038,7 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
                 serialDevicePathSuggestions = []
                 serialPortSuggestions = []
                 serialDevicePathField.removeAllItems()
-                portField.removeAllItems()
+                serialBaudField.removeAllItems()
                 portField.stringValue = currentPort
             }
             return
@@ -1005,8 +1055,8 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
         if baudRates != serialPortSuggestions {
             let currentPort = portField.stringValue
             serialPortSuggestions = baudRates
-            portField.removeAllItems()
-            portField.addItems(withObjectValues: baudRates)
+            serialBaudField.removeAllItems()
+            serialBaudField.addItems(withObjectValues: baudRates)
             // NSComboBox on older systems may clear its editor while its
             // popup items are replaced. Restore the text explicitly.
             portField.stringValue = currentPort
@@ -1084,7 +1134,8 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
         networkHostField: NSTextField,
         serialDevicePathField: NSComboBox,
         consoleScanButton: NSButton,
-        portField: NSTextField,
+        networkPortField: NSTextField,
+        serialBaudField: NSComboBox,
         usernameField: NSTextField,
         authPopup: NSPopUpButton,
         privateKeyField: NSTextField,
@@ -1127,7 +1178,18 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
         ])
         let nameRow = row(label: L10n.SessionSettings.name, field: nameField)
         let hostRow = row(label: L10n.SessionSettings.host, field: hostInput)
-        let portRow = row(label: L10n.SessionSettings.port, field: portField)
+        let portInput = NSView()
+        for field in [networkPortField, serialBaudField] {
+            field.translatesAutoresizingMaskIntoConstraints = false
+            portInput.addSubview(field)
+            NSLayoutConstraint.activate([
+                field.leadingAnchor.constraint(equalTo: portInput.leadingAnchor),
+                field.trailingAnchor.constraint(equalTo: portInput.trailingAnchor),
+                field.centerYAnchor.constraint(equalTo: portInput.centerYAnchor),
+                field.heightAnchor.constraint(equalToConstant: 36)
+            ])
+        }
+        let portRow = row(label: L10n.SessionSettings.port, field: portInput)
         let userRow = row(label: L10n.SessionSettings.user, field: usernameField)
         let authRow = row(label: L10n.SessionSettings.auth, field: authPopup)
         let privateKeyRow = row(
@@ -1154,12 +1216,12 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
         let presetStack = NSStackView(views: tagColorButtons)
         presetStack.orientation = .horizontal
         presetStack.alignment = .centerY
-        presetStack.spacing = 7
+        presetStack.spacing = 6
         presetStack.translatesAutoresizingMaskIntoConstraints = false
-        let tagColorInput = NSStackView(views: [presetStack, tagColorWell, tagColorSample, NSView()])
+        let tagColorInput = NSStackView(views: [presetStack, tagColorWell, tagColorSample])
         tagColorInput.orientation = .horizontal
         tagColorInput.alignment = .centerY
-        tagColorInput.spacing = 12
+        tagColorInput.spacing = 10
         tagColorInput.translatesAutoresizingMaskIntoConstraints = false
         let tagColorRow = row(label: L10n.SessionSettings.tagColor, field: tagColorInput)
         let validationLabel = NSTextField(labelWithString: "")
@@ -1175,7 +1237,7 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
         let grid = NSGridView(views: [
             [nameRow.label, nameField],
             [hostRow.label, hostInput],
-            [portRow.label, portField],
+            [portRow.label, portInput],
             [userRow.label, usernameField],
             [authRow.label, authPopup],
             [privateKeyRow.label, privateKeyField],
@@ -1209,7 +1271,7 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
         [
             nameField,
             hostInput,
-            portField,
+            portInput,
             usernameField,
             authPopup,
             privateKeyField,
@@ -1237,7 +1299,7 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
             grid.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             grid.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             grid.topAnchor.constraint(equalTo: container.topAnchor),
-            grid.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor)
+            grid.bottomAnchor.constraint(equalTo: container.bottomAnchor)
         ])
         return FormComponents(
             container: container,
@@ -1258,7 +1320,7 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
             formControls: [
                 nameField,
                 hostInput,
-                portField,
+                portInput,
                 usernameField,
                 authPopup,
                 privateKeyField,
@@ -1337,8 +1399,13 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
         refreshFormState()
     }
 
-    func restoreValues(_ values: SessionSidebarSessionFormValues) {
+    var nameWasAutofilled: Bool {
+        nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == lastAutofilledName
+    }
+
+    func restoreValues(_ values: SessionSidebarSessionFormValues, nameWasAutofilled: Bool = false) {
         shouldShowValidationFeedback = false
+        lastAutofilledName = nameWasAutofilled ? values.name.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         applyValues(values, resetsMissingTagColor: true)
         refreshFormState()
     }
@@ -1423,8 +1490,11 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
         applyMode(mode)
     }
 
-    func applyMode(_ mode: SessionSidebarSessionFormMode) {
+    func applyMode(_ mode: SessionSidebarSessionFormMode, sessionProtocol: SessionSettingsProtocol? = nil) {
+        let previousPort = portField.stringValue
         self.mode = mode
+        activeProtocol = sessionProtocol
+        portField.stringValue = previousPort
         if mode == .console {
             portField.stringValue = "0"
         }
@@ -1454,18 +1524,18 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
     }
 
     var isValidForSaving: Bool {
-        draftFactory.validationError(existingSession: existingSession, values: formValues) == nil
+        draftFactory.validationError(existingSession: sessionForDraft, values: formValues) == nil
     }
 
     var isValidForConnecting: Bool {
-        draftFactory.connectionValidationError(existingSession: existingSession, values: formValues) == nil
+        draftFactory.connectionValidationError(existingSession: sessionForDraft, values: formValues) == nil
     }
 
     var portValueForTesting: String {
         portField.stringValue
     }
 
-    var portControlForTesting: NSComboBox {
+    var portControlForTesting: NSTextField {
         portField
     }
 
@@ -1499,7 +1569,7 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
     }
 
     var portSuggestionsForTesting: [String] {
-        (0..<portField.numberOfItems).compactMap { portField.itemObjectValue(at: $0) as? String }
+        (0..<serialBaudField.numberOfItems).compactMap { serialBaudField.itemObjectValue(at: $0) as? String }
     }
 
     var nameValueForTesting: String {
@@ -1871,7 +1941,7 @@ final class SessionSidebarSessionForm: NSObject, NSTextFieldDelegate {
 
     private func networkHostPlaceholder(for mode: SessionSidebarSessionFormMode) -> String {
         switch mode {
-        case .network, .ftp:
+        case .network, .ftp, .rdp:
             return networkHostPlaceholder
         default:
             return mode.hostPlaceholder

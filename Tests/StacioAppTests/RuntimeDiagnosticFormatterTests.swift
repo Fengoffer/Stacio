@@ -25,6 +25,10 @@ final class RuntimeDiagnosticFormatterTests: XCTestCase {
 
     func testUserMessageTranslatesCommonRuntimeFailuresIntoChinese() {
         let cases: [(String, String)] = [
+            (
+                #"RDP 会话已结束：Other("[Protocol independent error] The display driver in the remote session did not report any status within the time allotted for startup")"#,
+                "Windows 远程显示驱动启动超时，会话已断开。请重连，或尝试降低会话分辨率。"
+            ),
             ("authentication failed", "认证失败"),
             ("host key verification failed", "主机密钥验证失败"),
             ("connection closed", "连接已关闭"),
@@ -41,6 +45,82 @@ final class RuntimeDiagnosticFormatterTests: XCTestCase {
 
         for (input, expected) in cases {
             XCTAssertEqual(RuntimeDiagnosticFormatter.userMessage(input), expected, input)
+        }
+    }
+
+    func testRDPFastPathFailureExplainsDisplayFailureWithoutSourceDetails() {
+        XCTAssertEqual(RuntimeDiagnosticFormatter.userMessage(
+            "RDP 会话错误：[Fast-Path @ Vendor/ironrdp-session/src/fast_path.rs:174] custom error"
+        ), "RDP 画面更新失败，会话已断开。请重新连接远程桌面。")
+    }
+
+    func testRDPConnectFailuresHideIronRDPSourceDetailsAndExplainWhatToCheck() {
+        let cases: [(String, String)] = [
+            (
+                "RDP 连接失败：[TLS upgrade @ Vendor/ironrdp-client/src/rdp.rs:828] custom error",
+                "无法与 RDP 服务器建立 TLS 加密连接。请检查服务器证书和 TLS 配置。"
+            ),
+            (
+                "RDP 连接失败：[TCP connect @ Vendor/ironrdp-client/src/rdp.rs:613] custom error",
+                "无法连接到 RDP 服务器。请检查设备是否在线、已启用远程桌面，并确认目标端口可访问。"
+            ),
+            (
+                "RDP 连接失败：[TCP connect @ Vendor/ironrdp-client/src/rdp.rs:613] Connection refused",
+                "目标设备拒绝了 RDP 连接。请检查远程桌面服务是否已启用，并确认目标端口允许连接。"
+            ),
+            (
+                "RDP 连接失败：[TCP connect @ Vendor/ironrdp-client/src/rdp.rs:613] Connection timed out",
+                "连接 RDP 服务器超时。请检查设备是否在线、防火墙设置和网络连通性。"
+            ),
+            (
+                "RDP 连接失败：[TCP connect @ Vendor/ironrdp-client/src/rdp.rs:613] Network is unreachable",
+                "无法到达 RDP 服务器。请检查设备是否在线以及网络连接。"
+            )
+        ]
+
+        for (input, expected) in cases {
+            let message = RuntimeDiagnosticFormatter.userMessage(input)
+            XCTAssertEqual(message, expected, input)
+            XCTAssertFalse(message.contains("Vendor/"))
+            XCTAssertFalse(message.contains("rdp.rs"))
+            XCTAssertFalse(message.contains("custom error"))
+            XCTAssertFalse(message.contains("TCP connect"))
+        }
+    }
+
+    func testRDPTunneledFailuresHideIronRDPSourceDetailsAndDescribeTunnelChecks() {
+        let cases: [(String, String)] = [
+            (
+                "RDP 连接失败：[SSH desktop tunnel @ Vendor/ironrdp-client/src/rdp.rs:606] custom error",
+                "无法建立 SSH 隧道连接。请检查 SSH 会话、隧道状态，以及网关到目标 RDP 服务的连通性。"
+            ),
+            (
+                "RDP 连接失败：[SSH desktop tunnel TCP connect @ Vendor/ironrdp-client/src/rdp.rs:613] Connection refused",
+                "SSH 隧道本地转发连接失败。请检查隧道是否已就绪，以及网关能否访问目标 RDP 地址和端口。"
+            ),
+            (
+                "RDP 连接失败：[RDP handshake through SSH timed out @ Vendor/ironrdp-client/src/rdp.rs:630] custom error",
+                "通过 SSH 隧道建立 RDP 连接超时。请检查网关到目标设备的网络，以及目标 RDP 服务和端口。"
+            ),
+            (
+                "RDP 连接失败：[SSH desktop tunnel RDP handshake @ Vendor/ironrdp-client/src/rdp.rs:634] [TLS upgrade @ Vendor/ironrdp-client/src/rdp.rs:766] invalid certificate",
+                "无法验证 RDP 服务器证书。请检查证书有效期和服务器地址。"
+            ),
+            (
+                "RDP 连接失败：[SSH desktop tunnel RDP handshake @ Vendor/ironrdp-client/src/rdp.rs:634] custom error",
+                "SSH 隧道已连接，但目标未能完成 RDP 握手。请检查目标 RDP 服务、安全类型和登录认证设置。"
+            )
+        ]
+
+        for (input, expected) in cases {
+            let message = RuntimeDiagnosticFormatter.userMessage(input)
+            XCTAssertEqual(message, expected, input)
+            XCTAssertFalse(message.contains("Vendor/"))
+            XCTAssertFalse(message.contains("rdp.rs"))
+            XCTAssertFalse(message.contains("custom error"))
+            XCTAssertFalse(message.contains("SSH desktop tunnel"))
+            XCTAssertFalse(message.contains("RDP handshake through SSH"))
+            XCTAssertFalse(message.contains("TLS upgrade"))
         }
     }
 

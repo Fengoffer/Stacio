@@ -23,10 +23,9 @@ final class WorkspaceCapabilityPolicyTests: XCTestCase {
         let protocols: [WorkspaceSessionProtocol] = [
             .scp,
             .sftp,
-            .vnc,
             .serial,
             .telnet,
-            .unsupportedRemote("rdp")
+            .unsupportedRemote("unknown")
         ]
 
         for sessionProtocol in protocols {
@@ -36,6 +35,12 @@ final class WorkspaceCapabilityPolicyTests: XCTestCase {
                     "\(sessionProtocol): \(capability)"
                 )
             }
+        }
+    }
+
+    func testDesktopSessionsCanManageTunnelsWithoutTerminalCapabilities() {
+        for kind in [WorkspaceSessionProtocol.vnc, .rdp] {
+            XCTAssertEqual(WorkspaceCapability.allCases.filter { WorkspaceCapabilityPolicy.allows($0, for: kind) }, [.tunnels])
         }
     }
 
@@ -65,7 +70,7 @@ final class WorkspaceCapabilityPolicyTests: XCTestCase {
         XCTAssertEqual(WorkspaceSessionProtocol(remoteProtocolName: "TELNET"), .telnet)
         XCTAssertEqual(
             WorkspaceSessionProtocol(remoteProtocolName: "RDP"),
-            .unsupportedRemote("rdp")
+            .rdp
         )
     }
 }

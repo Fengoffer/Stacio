@@ -307,6 +307,10 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+        // A blink timer or an already queued draw can bypass updateDisplay().
+        // The live buffer contains the unfinished frame until DEC 2026 ends.
+        // Its commit (including timeout) schedules the next full redraw.
+        guard let terminalView, !terminalView.terminal.synchronizedOutputActive else { return }
 #if canImport(os)
         let drawID = OSSignpostID(log: MetalTerminalRenderer.profileLog)
         if MetalTerminalRenderer.profileEnabled {
@@ -320,10 +324,6 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
 #endif
         if frameSemaphore.wait(timeout: .now()) != .success {
             markPendingRedraw()
-            return
-        }
-        guard let terminalView = terminalView else {
-            frameSemaphore.signal()
             return
         }
 #if os(macOS)
@@ -531,9 +531,16 @@ final class MetalTerminalRenderer: NSObject, MTKViewDelegate {
             os_signpost(.begin, log: MetalTerminalRenderer.profileLog, name: "Metal.Commit", signpostID: commitID)
         }
 #endif
-        commandBuffer.present(drawable)
+        // A companion AppKit view (for example a line-number gutter) may need
+        // to appear in the very same Core Animation transaction as the cursor.
+        let synchronized = view.presentsWithTransaction
+        if !synchronized { commandBuffer.present(drawable) }
         bufferPool.commit(commandBuffer: commandBuffer)
         commandBuffer.commit()
+        if synchronized {
+            commandBuffer.waitUntilScheduled()
+            drawable.present()
+        }
 #if canImport(os)
         if MetalTerminalRenderer.profileEnabled {
             os_signpost(.end, log: MetalTerminalRenderer.profileLog, name: "Metal.Commit", signpostID: commitID)

@@ -140,6 +140,31 @@ final class AIProviderSettingsMigrationTests: XCTestCase {
         XCTAssertEqual(persisted, loaded)
     }
 
+    func testMixedLegacyEnvelopeDoesNotOverwriteModelWindowOrAutomaticBudget() throws {
+        var provider = migrationProvider(id: migrationProviderID(31), modelID: "legacy")
+        provider.models.append(.init(id: "small", isEnabled: true, isManual: false, wasReturnedByLatestCatalog: true,
+                                     capabilities: .init(contextWindowTokens: 1024)))
+        provider.models.append(.init(id: "automatic", isEnabled: true, isManual: false, wasReturnedByLatestCatalog: true))
+        let envelope = AIProviderSettingsEnvelope(aiProviders: [provider], defaultAIProviderID: provider.id)
+        let data = try JSONEncoder().encode(envelope)
+        var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var providers = try XCTUnwrap(payload["aiProviders"] as? [[String: Any]])
+        var models = try XCTUnwrap(providers[0]["models"] as? [[String: Any]])
+        models[0].removeValue(forKey: "capabilities")
+        providers[0]["models"] = models
+        payload["aiProviders"] = providers
+        defaults.set(7500, forKey: "Stacio.Settings.aiContextCharacterLimit")
+        defaults.set(try JSONSerialization.data(withJSONObject: payload), forKey: AppSettingsStore.aiProviderSettingsDefaultsKey)
+        let store = AppSettingsStore(defaults: defaults)
+        let migrated = try store.loadAIProviderSettings()
+        let capabilities = migrated.aiProviders[0].models.map(\.capabilities)
+        XCTAssertEqual(capabilities.map(\.effectiveContextCharacterLimit), [7500, 4096, 32_000])
+        XCTAssertEqual(capabilities[1].contextWindowTokens, 1024)
+        XCTAssertNil(capabilities[2].contextCharacterLimit)
+        XCTAssertEqual(try decodedPersistedEnvelope(), migrated)
+        XCTAssertEqual(try store.loadAIProviderSettings(), migrated)
+    }
+
     func testLegacyMigrationDoesNotInventProfileDefaultWhenCurrentModelIsEmpty() throws {
         let migratedID = migrationProviderID(2)
         setLegacyProviderValues(
@@ -498,6 +523,34 @@ final class AIProviderSettingsMigrationTests: XCTestCase {
         XCTAssertEqual(defaults.data(forKey: AppSettingsStore.aiProviderSettingsDefaultsKey), persistedData)
         assertLegacyProviderValuesAreUnchanged()
         XCTAssertEqual(defaults.string(forKey: "Stacio.Settings.aiReasoningEffort"), "minimal")
+    }
+
+    func testRepeatedProviderReadsFollowSameSizeExternalEditsCorruptionAndDeletion() throws {
+        let store = AppSettingsStore(defaults: defaults)
+        let other = AppSettingsStore(defaults: defaults)
+        let id = migrationProviderID(10)
+        func config(_ model: String) -> AIProviderSettingsEnvelope {
+            AIProviderSettingsEnvelope(
+                aiProviders: [migrationProvider(id: id, modelID: model)],
+                defaultAIProviderID: id
+            )
+        }
+        try store.saveAIProviderSettings(config("first"))
+        let first = try store.loadAIProviderSettings()
+        var copy = try store.loadAIProviderSettings()
+        copy.aiProviders[0].models.removeAll()
+        XCTAssertEqual(store.snapshot().aiProviderSettings, first)
+        try other.saveAIProviderSettings(config("other"))
+        let second = try other.loadAIProviderSettings()
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(store.snapshot().aiProviderSettings, second)
+        defaults.set(Data("broken".utf8), forKey: AppSettingsStore.aiProviderSettingsDefaultsKey)
+        XCTAssertThrowsError(try store.loadAIProviderSettings())
+        XCTAssertEqual(store.snapshot().aiProviderSettings, .defaultConfiguration)
+        try store.saveAIProviderSettings(first)
+        XCTAssertEqual(try store.loadAIProviderSettings(), first)
+        defaults.removeObject(forKey: AppSettingsStore.aiProviderSettingsDefaultsKey)
+        XCTAssertEqual(try store.loadAIProviderSettings(), .defaultConfiguration)
     }
 
     func testSnapshotExposesNormalizedProviderEnvelope() throws {

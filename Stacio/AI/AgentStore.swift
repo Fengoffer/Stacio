@@ -80,7 +80,7 @@ final class AgentStore {
  var result: [AgentConversation] = []
  for url in urls where url.pathExtension == "json" {
  guard let data = try? Data(contentsOf: url) else { continue }
- guard let conversation = try? AgentStore.decoder.decode(AgentConversation.self, from: data) else { continue }
+ guard let conversation = Self.decodedConversation(data) else { continue }
  result.append(conversation)
  }
  result.sort { $0.updatedAt > $1.updatedAt }
@@ -90,7 +90,17 @@ final class AgentStore {
  func load(id: String) -> AgentConversation? {
  let url = conversationsDirectory.appendingPathComponent("\(id).json")
  guard let data = try? Data(contentsOf: url) else { return nil }
- return try? AgentStore.decoder.decode(AgentConversation.self, from: data)
+ return Self.decodedConversation(data)
+ }
+
+ private static func decodedConversation(_ data: Data) -> AgentConversation? {
+ guard var conversation = try? decoder.decode(AgentConversation.self, from: data) else { return nil }
+ for index in conversation.items.indices {
+     guard let tool = conversation.items[index].tool, tool.name == AgentToolCatalog.terminalCommand,
+           tool.status == .success, tool.completionState == .unknown || tool.hasUpstreamIssue else { continue }
+     conversation.items[index].tool?.status = .returned
+ }
+ return conversation
  }
 
  private func loadIndex() {
@@ -152,6 +162,9 @@ final class AgentStore {
  let url = conversationsDirectory.appendingPathComponent("\(conversation.id).json")
  var saved = conversation
  for index in saved.items.indices {
+ // Keep the v1 file readable by older builds. The completion and pipeline
+ // fields distinguish a returned terminal from a confirmed command success.
+ if saved.items[index].tool?.status == .returned { saved.items[index].tool?.status = .success }
  guard var tool = saved.items[index].tool, let scope = tool.recordingScope else { continue }
  if scope == "none" { tool.output = "" }
  else {

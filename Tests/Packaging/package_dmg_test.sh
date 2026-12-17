@@ -63,7 +63,7 @@ if [[ "${1:-}" == "detach" ]]; then
   exit 0
 fi
 
-if [[ "${1:-}" == "create" && -n "${STACIO_DMG_EXPECT_BACKGROUND_SIZE:-}" ]]; then
+if [[ "${1:-}" == "create" ]]; then
   srcfolder=""
   previous=""
   for arg in "$@"; do
@@ -72,6 +72,11 @@ if [[ "${1:-}" == "create" && -n "${STACIO_DMG_EXPECT_BACKGROUND_SIZE:-}" ]]; th
     fi
     previous="$arg"
   done
+  test "$(readlink "$srcfolder/应用程序")" = /Applications
+  test ! -L "$srcfolder/Applications"
+fi
+
+if [[ "${1:-}" == "create" && -n "${STACIO_DMG_EXPECT_BACKGROUND_SIZE:-}" ]]; then
   python3 - "$srcfolder/.background/background.png" "$STACIO_DMG_EXPECT_BACKGROUND_SIZE" <<'PY'
 import sys
 from PIL import Image
@@ -109,6 +114,7 @@ chmod +x "$FAKE_BIN_DIR/hdiutil"
 
 cat >"$FAKE_BIN_DIR/osascript" <<'EOF'
 #!/usr/bin/env bash
+set -euo pipefail
 script="$(cat)"
 printf 'osascript args' >>"$STACIO_DMG_TEST_LOG"
 for arg in "$@"; do
@@ -116,24 +122,37 @@ for arg in "$@"; do
 done
 printf '\n' >>"$STACIO_DMG_TEST_LOG"
 printf 'osascript\n%s\n' "$script" >>"$STACIO_DMG_TEST_LOG"
+if [[ "$script" == *'setIcon:'* ]]; then
+  test "$2" = "$STACIO_DMG_TEST_ICON"
+  test -f "$3"
+  test "${STACIO_DMG_TEST_FILE_ICON_FAIL:-0}" != 1
+  exit 0
+fi
 if [[ "${STACIO_DMG_TEST_OSASCRIPT_FAIL:-0}" == "1" ]]; then
   printf 'layout failed\n' >&2
   exit 7
 fi
 [[ "$script" == *'background picture'* ]]
-[[ "$script" == *'open targetFolder'* ]]
+[[ "$script" == *'make new Finder window to targetFolder'* ]]
+[[ "$script" != *'as alias'* ]]
 [[ "$script" == *'Stacio.app'* ]]
-[[ "$script" == *'Applications'* ]]
+[[ "$script" == *'set position of item applicationsName'* ]]
+test "${!#}" = "应用程序"
 printf 'finder layout\n' >"$STACIO_DMG_TEST_MOUNT_DIR/.DS_Store"
 EOF
 chmod +x "$FAKE_BIN_DIR/osascript"
 
 cat >"$FAKE_BIN_DIR/SetFile" <<'EOF'
 #!/usr/bin/env bash
-exit 0
+set -euo pipefail
+if [[ "$2" == C ]]; then
+  cmp "$3/.VolumeIcon.icns" "$STACIO_DMG_TEST_ICON"
+fi
+printf 'SetFile %s\n' "$*" >>"$STACIO_DMG_TEST_LOG"
 EOF
 chmod +x "$FAKE_BIN_DIR/SetFile"
 
+export STACIO_DMG_TEST_ICON="$ROOT_DIR/packaging/dmg-icon.icns"
 PATH="$FAKE_BIN_DIR:$PATH" \
 STACIO_DMG_TEST_LOG="$LOG_FILE" \
 STACIO_DMG_TEST_MOUNT_DIR="$MOUNT_DIR" \
@@ -152,7 +171,9 @@ grep -Fq -- "hdiutil verify $DMG_PATH" "$LOG_FILE"
 grep -Fq -- "background picture" "$LOG_FILE"
 grep -Fq -- "set icon size of theViewOptions to iconSize" "$LOG_FILE"
 grep -Fq -- "osascript args - Stacio" "$LOG_FILE"
-grep -Fq -- " 128 180 415 778 415 background.png" "$LOG_FILE"
+grep -Fq -- " 960 720 128 180 361 778 361 background.png" "$LOG_FILE"
+grep -Fq -- "SetFile -a C $MOUNT_DIR" "$LOG_FILE"
+grep -Fq -- "setIcon:iconImage forFile:" "$LOG_FILE"
 
 EXISTING_LOG_FILE="$TMP_DIR/existing-mounted-tool-calls.log"
 PATH="$FAKE_BIN_DIR:$PATH" \
@@ -220,6 +241,16 @@ if PATH="$FAKE_BIN_DIR:$PATH" \
   exit 1
 fi
 grep -Fq -- "failed to apply Finder DMG layout" "$TMP_DIR/layout-failure.out"
+
+if PATH="$FAKE_BIN_DIR:$PATH" \
+  STACIO_DMG_TEST_LOG="$LOG_FILE" \
+  STACIO_DMG_TEST_MOUNT_DIR="$MOUNT_DIR" \
+  STACIO_DMG_TEST_FILE_ICON_FAIL=1 \
+  "$ROOT_DIR/scripts/package-dmg.sh" "$APP_DIR" "$TMP_DIR/file-icon-failure.dmg" >"$TMP_DIR/file-icon-failure.out" 2>&1; then
+  echo "expected file icon failure to fail packaging" >&2
+  exit 1
+fi
+grep -Fq -- "failed to set DMG file icon" "$TMP_DIR/file-icon-failure.out"
 
 if "$ROOT_DIR/scripts/package-dmg.sh" "$TMP_DIR/missing.app" "$TMP_DIR/missing.dmg" >"$TMP_DIR/missing.out" 2>&1; then
   echo "expected missing app to fail" >&2

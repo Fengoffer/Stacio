@@ -97,6 +97,9 @@ public final class WorkbenchCenterContainerViewController: NSViewController,
         }
 
         addChild(workspaceViewController)
+        // NSSplitView manages this frame. Avoid a required zero-width
+        // autoresizing constraint when the outer split measures its content.
+        workspaceViewController.view.translatesAutoresizingMaskIntoConstraints = false
         workspaceViewController.view.setContentCompressionResistancePriority(
             .defaultLow,
             for: .horizontal
@@ -168,6 +171,14 @@ public final class WorkbenchCenterContainerViewController: NSViewController,
 
         performProgrammaticLayout {
             addChild(controller)
+            // Expand the empty host first. Installing the toolbar at the
+            // collapsed width would force a conflicting layout at width zero.
+            hostedEditorContentViewController = controller
+            editorSidecarCollapsed = false
+            editorHostView.isHidden = false
+            splitView.adjustSubviews()
+            applyEditorTargetWidth()
+
             let contentView = controller.view
             contentView.translatesAutoresizingMaskIntoConstraints = false
             editorHostView.addSubview(contentView)
@@ -177,11 +188,6 @@ public final class WorkbenchCenterContainerViewController: NSViewController,
                 contentView.topAnchor.constraint(equalTo: editorHostView.safeAreaLayoutGuide.topAnchor),
                 contentView.bottomAnchor.constraint(equalTo: editorHostView.bottomAnchor)
             ])
-            hostedEditorContentViewController = controller
-            editorSidecarCollapsed = false
-            editorHostView.isHidden = false
-            splitView.adjustSubviews()
-            applyEditorTargetWidth()
         }
         scheduleEditorLayoutSynchronization()
     }

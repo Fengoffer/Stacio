@@ -157,6 +157,10 @@ final class SessionImportCoordinatorTests: XCTestCase {
             AppKitSessionImportSourcePicker.supportedSources.first { $0.type == .secureCRT }?.hint,
             ".xml / .ini / .zip"
         )
+        XCTAssertEqual(
+            AppKitSessionImportSourcePicker.supportedSources.first { $0.type == .xterminal }?.hint,
+            "剪贴板导入"
+        )
     }
 
     func testImportSourceIconsLoadAtMenuSize() throws {
@@ -735,6 +739,111 @@ final class SessionImportCoordinatorTests: XCTestCase {
         XCTAssertEqual(credentialApplier.appliedSessions.map(\.name), ["Web 01"])
         XCTAssertEqual(credentialApplier.appliedPayload?.sessions[0].credential, .password("plain-secret"))
         XCTAssertEqual(core.events, ["listAll", "apply:mobaxterm:MobaXterm Sessions.mxtsessions"])
+    }
+
+    func testXTerminalPickerReadsClipboardWithoutRequiringFile() throws {
+        let contents = "host=nas.example.com port=22 user=tester authType=password password=example@768=x title=NAS导入测试\r\n" +
+            "host=backup.example.com port=2222 user=backup authType=password password=backup-secret title=备份 NAS\r\n"
+        var reads = 0
+        let picker = AppKitSessionImportFilePicker(clipboardTextProvider: {
+            reads += 1
+            return contents
+        })
+
+        let file = try XCTUnwrap(picker.pickImportFile(sourceType: .xterminal, parentWindow: nil))
+
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(file.sourceType, .xterminal)
+        XCTAssertEqual(file.sourceName, L10n.Import.xterminalClipboardSource)
+        XCTAssertNil(file.sourceURL)
+        XCTAssertEqual(file.contents, contents)
+        let payload = try ExternalSessionImportParser.parseText(
+            file.contents, sourceType: file.sourceType, sourceName: file.sourceName
+        )
+        XCTAssertEqual(payload.sessions.map(\.name), ["NAS导入测试", "备份 NAS"])
+        XCTAssertEqual(payload.sessions.map(\.port), [22, 2222])
+        XCTAssertEqual(payload.sessions.first?.credential, .password("example@768=x"))
+    }
+
+    func testXTerminalPickerRejectsMissingOrBlankClipboardText() {
+        for contents: String? in [nil, "", " \r\n\t"] {
+            let picker = AppKitSessionImportFilePicker(clipboardTextProvider: { contents })
+
+            XCTAssertThrowsError(try picker.pickImportFile(sourceType: .xterminal, parentWindow: nil)) { error in
+                XCTAssertEqual(error as? SessionImportClipboardError, .empty)
+                let message = AppKitSessionImportPreviewPresenter.errorMessageForTesting(error)
+                XCTAssertEqual(message, L10n.Import.clipboardEmpty)
+            }
+        }
+    }
+
+    func testXTerminalPickerRejectsInvalidClipboardWithoutExposingContents() {
+        for contents in [
+            "unrelated text with private-secret",
+            "host=nas.example.com port=0 user=tester authType=password password=private-secret title=NAS",
+            "host=nas.example.com port=22 user=tester authType=privateKey password=private-secret title=NAS"
+        ] {
+            let picker = AppKitSessionImportFilePicker(clipboardTextProvider: { contents })
+
+            XCTAssertThrowsError(try picker.pickImportFile(sourceType: .xterminal, parentWindow: nil)) { error in
+                XCTAssertEqual(error as? SessionImportClipboardError, .invalidXTerminalContent)
+                let message = AppKitSessionImportPreviewPresenter.errorMessageForTesting(error)
+                XCTAssertEqual(message, L10n.Import.xterminalClipboardInvalid)
+                XCTAssertFalse(message.contains("private-secret"))
+                XCTAssertFalse(message.contains("nas.example.com"))
+            }
+        }
+    }
+
+    func testCoordinatorImportsXTerminalClipboardThroughPreviewAndCredentialStorage() throws {
+        let contents = "host=nas.example.com port=22 user=tester authType=password password=example@768=x title=NAS导入测试"
+        let core = RecordingSessionImportCore(
+            applyResult: makeApplyResult(importedNames: ["NAS导入测试"], importedCount: 1, skippedCount: 0)
+        )
+        let presenter = RecordingSessionImportPresenter(confirmImport: true)
+        let credentialApplier = RecordingExternalSessionCredentialApplier()
+        let coordinator = SessionImportCoordinator(
+            databasePath: "/tmp/Stacio.sqlite",
+            filePicker: AppKitSessionImportFilePicker(clipboardTextProvider: { contents }),
+            presenter: presenter,
+            core: core,
+            credentialApplier: credentialApplier
+        )
+
+        let result = try coordinator.runImport(sourceType: .xterminal, parentWindow: nil)
+
+        XCTAssertEqual(result?.report.importedCount, 1)
+        XCTAssertEqual(presenter.previewedSessionNames, ["NAS导入测试"])
+        XCTAssertEqual(core.events, ["listAll", "apply:xterminal:XTerminal 剪贴板"])
+        let session = try XCTUnwrap(credentialApplier.appliedPayload?.sessions.first)
+        XCTAssertEqual(session.host, "nas.example.com")
+        XCTAssertEqual(session.port, 22)
+        XCTAssertEqual(session.username, "tester")
+        XCTAssertEqual(session.credential, .password("example@768=x"))
+        let preview = try XCTUnwrap(core.appliedPreview)
+        XCTAssertFalse(AppKitSessionImportPreviewPresenter.previewTextForTesting(preview).contains("example@768=x"))
+        XCTAssertFalse(presenter.previewedConfigJSON.joined().contains("example@768=x"))
+    }
+
+    func testCoordinatorDoesNotSaveClipboardSessionWhenPreviewIsCancelled() throws {
+        let core = RecordingSessionImportCore()
+        let credentialApplier = RecordingExternalSessionCredentialApplier()
+        let presenter = RecordingSessionImportPresenter(confirmImport: false)
+        let coordinator = SessionImportCoordinator(
+            databasePath: "/tmp/Stacio.sqlite",
+            filePicker: AppKitSessionImportFilePicker(clipboardTextProvider: {
+                "host=nas.example.com port=22 user=tester authType=password password=example-secret title=NAS"
+            }),
+            presenter: presenter,
+            core: core,
+            credentialApplier: credentialApplier
+        )
+
+        XCTAssertNil(try coordinator.runImport(sourceType: .xterminal, parentWindow: nil))
+        XCTAssertEqual(presenter.previewedSessionNames, ["NAS"])
+        XCTAssertEqual(core.events, ["listAll"])
+        XCTAssertNil(credentialApplier.appliedPayload)
+        XCTAssertTrue(presenter.shownResults.isEmpty)
     }
 
     func testCoordinatorAppliesXTerminalPreviewAndCredentials() throws {

@@ -52,6 +52,56 @@ final class SessionSettingsViewControllerTests: XCTestCase {
         XCTAssertEqual(controller.rdpSecurityChoicesForTesting, ["NLA", "TLS"])
     }
 
+    func testRDPDisplayControlsAlignWithAccountAndValidateBeforeSaving() throws {
+        let controller = SessionSettingsViewController(existingSession: makeExistingRDPSession(), selectedFolderID: nil,
+            draftFactory: SessionSidebarSessionDraftFactory(),
+            existingSerialConfigJSON: #"{"rdpWidth":1920,"rdpHeight":1080,"rdpQuality":9,"rdpSecurity":"tls"}"#)
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.setContentSize(NSSize(width: 704, height: 526))
+        let root = controller.view
+        root.layoutSubtreeIfNeeded()
+        let username = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionEditor.username"))
+        let password = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionEditor.secret"))
+        let domain = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.rdp.domain"))
+        let gateway = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.desktopGateway"))
+        let scroll = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.detailScrollView") as? NSScrollView)
+        let doc = try XCTUnwrap(scroll.documentView)
+        XCTAssertFalse(password.isHiddenOrHasHiddenAncestor)
+        for field in [password, domain, gateway] {
+            let frame = field.convert(field.bounds, to: doc)
+            let reference = username.convert(username.bounds, to: doc)
+            XCTAssertEqual(frame.minX, reference.minX, accuracy: 4)
+            XCTAssertEqual(frame.maxX, reference.maxX, accuracy: 4)
+        }
+        let width = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.rdp.width") as? NSTextField)
+        let height = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.rdp.height") as? NSTextField)
+        let quality = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.rdp.quality") as? NSPopUpButton)
+        XCTAssertEqual(width.stringValue, "1920")
+        XCTAssertEqual(height.stringValue, "1080")
+        XCTAssertEqual(quality.indexOfSelectedItem, 8)
+        try captureRDPLayout(window, name: "editor")
+        let gatewayFrame = gateway.convert(gateway.bounds, to: doc)
+        doc.scroll(NSPoint(x: 0, y: gatewayFrame.maxY - scroll.contentView.bounds.height + 14))
+        try captureRDPLayout(window, name: "editor-settings")
+        XCTAssertGreaterThan(quality.visibleRect.height, 18)
+        width.stringValue = "0"
+        NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: width)
+        XCTAssertFalse(controller.saveButtonIsEnabledForTesting)
+        XCTAssertNil(try controller.draft())
+        width.stringValue = "1600"
+        height.stringValue = "900"
+        quality.selectItem(at: 5)
+        NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: width)
+        XCTAssertTrue(controller.saveButtonIsEnabledForTesting)
+        let saved = try XCTUnwrap(controller.draft()?.configJson)
+        let display = RDPSessionFormPrefill(user: "demo", configJSON: saved).display
+        XCTAssertEqual(display.width, 1600)
+        XCTAssertEqual(display.height, 900)
+        XCTAssertEqual(display.quality, 6)
+    }
+
     func testRDPSettingsRestoreSavedValuesAndRemoveClearedDomain() throws {
         let controller = SessionSettingsViewController(
             existingSession: makeExistingRDPSession(),
@@ -80,6 +130,88 @@ final class SessionSettingsViewControllerTests: XCTestCase {
         XCTAssertEqual(config["rdpSecurity"] as? String, "nla")
         XCTAssertEqual(config["rdpIgnoreCert"] as? Bool, false)
         XCTAssertEqual(config["startupCommand"] as? String, "whoami")
+    }
+
+    func testRDPUsesTheSavedPasswordOnlyForTheOriginalDesktopAndAccount() throws {
+        var desktop = makeExistingRDPSession()
+        desktop.credentialId = "saved-rdp"
+        let editor = SessionSettingsViewController(existingSession: desktop, selectedFolderID: nil,
+            draftFactory: SessionSidebarSessionDraftFactory(), existingSerialConfigJSON: #"{"rdpDomain":"CORP"}"#)
+        let root = editor.view
+        let domain = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.rdp.domain") as? NSTextField)
+        let secret = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionEditor.secret") as? NSSecureTextField)
+        XCTAssertEqual(try editor.draft()?.credentialId, desktop.credentialId)
+        let savedHint = secret.placeholderString
+        domain.stringValue = "OTHER"
+        NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: domain)
+        XCTAssertNotEqual(secret.placeholderString, savedHint)
+        var submitted: SessionDraft?
+        editor.onConnect = { draft, _ in submitted = draft }
+        editor.performConnectForTesting()
+        XCTAssertNil(try XCTUnwrap(submitted).credentialId)
+        domain.stringValue = " CORP "
+        NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: domain)
+        XCTAssertEqual(try editor.draft()?.credentialId, desktop.credentialId)
+        for proto in [SessionSettingsProtocol.rdp, .ssh] {
+            editor.selectProtocolForTesting(proto)
+            editor.setSSHValuesForTesting(.init(name: desktop.name, host: desktop.host,
+                port: proto == .rdp ? "3390" : "3389", username: "Administrator", authMode: .password,
+                privateKeyPath: "", credentialSecret: "", tags: ""))
+            XCTAssertNil(try XCTUnwrap(editor.draft()).credentialId)
+        }
+    }
+
+    func testSavedCredentialStaysWithOriginalProtocolWhenHostAndAccountMatch() throws {
+        for source in [SessionSettingsProtocol.ssh, .vnc, .rdp] {
+            var session = makeExistingSSHSession()
+            session.protocol = source.storageKey
+            session.port = UInt32(source.defaultPort)
+            session.credentialId = "original-credential"
+            session.folderId = "original-folder"
+            let controller = SessionSettingsViewController(
+                existingSession: session, selectedFolderID: nil, draftFactory: SessionSidebarSessionDraftFactory()
+            )
+            controller.loadView()
+            for target in [SessionSettingsProtocol.ssh, .sftp, .scp, .vnc, .rdp, .telnet] where target != source {
+                controller.selectProtocolForTesting(target)
+                controller.setSSHValuesForTesting(.init(
+                    name: session.name, host: session.host, port: String(target.defaultPort),
+                    username: session.username ?? "", authMode: .password, privateKeyPath: "", credentialSecret: "", tags: ""
+                ))
+                let switched = try XCTUnwrap(controller.draft())
+                XCTAssertNil(switched.credentialId, "\(source) → \(target)")
+                XCTAssertEqual(switched.folderId, session.folderId)
+                XCTAssertFalse(switched.configJson?.contains("authMode") == true)
+                var connected: SessionDraft?
+                controller.onConnect = { draft, _ in connected = draft }
+                controller.performConnectForTesting()
+                XCTAssertNil(try XCTUnwrap(connected).credentialId, "\(source) → \(target)")
+            }
+            controller.selectProtocolForTesting(source)
+            XCTAssertEqual(try XCTUnwrap(controller.draft()).credentialId, session.credentialId)
+        }
+    }
+
+    func testDesktopGatewaySurvivesProtocolSwitchAndCanBeExplicitlyCleared() throws {
+        let controller = SessionSettingsViewController(
+            existingSession: makeExistingRDPSession(), selectedFolderID: nil,
+            draftFactory: SessionSidebarSessionDraftFactory(defaultUsername: { "local" }),
+            existingSerialConfigJSON: #"{"desktopGatewayID":"removed-gateway"}"#,
+            desktopGateways: [try XCTUnwrap(TunnelEndpointSession(session: makeExistingSSHSession()))]
+        )
+        controller.loadView()
+        let popup = try XCTUnwrap(controller.view.firstSubview(withIdentifier: "Stacio.SessionSettings.desktopGateway") as? NSPopUpButton)
+        XCTAssertEqual(popup.selectedItem?.representedObject as? String, "removed-gateway")
+        controller.selectProtocolForTesting(.vnc)
+        XCTAssertNil(popup.selectedItem?.representedObject)
+        popup.selectItem(at: 1)
+        let vncGateway = try XCTUnwrap(popup.selectedItem?.representedObject as? String)
+        controller.selectProtocolForTesting(.rdp)
+        XCTAssertEqual(try DesktopSessionRoute.gatewayID(from: controller.draft()?.configJson), "removed-gateway")
+        popup.selectItem(at: 0)
+        XCTAssertNil(try DesktopSessionRoute.gatewayID(from: controller.draft()?.configJson))
+        controller.selectProtocolForTesting(.vnc)
+        XCTAssertEqual(popup.selectedItem?.representedObject as? String, vncGateway)
     }
 
     func testRDPSettingsMigrateLegacySecuritySelectionToNLA() {
@@ -504,7 +636,16 @@ final class SessionSettingsViewControllerTests: XCTestCase {
 
     func testSessionSettingsShowsTheEntireNameFieldAtInitialScrollPosition() throws {
         let controller = makeController()
-        controller.loadView()
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        controller.installInitialFirstResponder(in: window)
+
+        // AppKit temporarily shortens the content area while attaching a titled window as a sheet.
+        let size = controller.view.frame.size
+        window.setContentSize(NSSize(width: size.width, height: size.height - 32))
+        controller.view.layoutSubtreeIfNeeded()
+        window.setContentSize(size)
         controller.view.layoutSubtreeIfNeeded()
 
         let scrollView = try XCTUnwrap(
@@ -513,11 +654,141 @@ final class SessionSettingsViewControllerTests: XCTestCase {
         let nameField = try XCTUnwrap(
             controller.view.firstSubview(withIdentifier: "Stacio.SessionEditor.name") as? NSTextField
         )
+        let document = try XCTUnwrap(scrollView.documentView)
         let visibleRect = scrollView.contentView.documentVisibleRect
-        let nameRect = nameField.convert(nameField.bounds, to: scrollView.documentView)
+        let nameRect = nameField.convert(nameField.bounds, to: document)
 
+        XCTAssertGreaterThan(document.bounds.height, visibleRect.height)
         XCTAssertGreaterThanOrEqual(nameRect.minY, visibleRect.minY - 0.5)
         XCTAssertLessThanOrEqual(nameRect.maxY, visibleRect.maxY + 0.5)
+    }
+
+    func testProtocolSwitchReturnsToTopButEditingCurrentProtocolKeepsScrollPosition() throws {
+        let controller = makeController()
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let root = controller.view
+        let list = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.protocolList") as? NSTableView)
+        let scroll = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.detailScrollView") as? NSScrollView)
+        let document = try XCTUnwrap(scroll.documentView)
+        let name = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionEditor.name"))
+
+        for target in [SessionSettingsProtocol.rdp, .console, .sftp] {
+            controller.selectProtocolForTesting(.ssh)
+            root.layoutSubtreeIfNeeded()
+            let bottom = document.bounds.height - scroll.contentView.bounds.height
+            XCTAssertGreaterThan(bottom, 0)
+            document.scroll(NSPoint(x: 0, y: bottom))
+            controller.setConnectionStartupForTesting(command: "pwd", environmentVariables: "")
+            controller.selectProtocolForTesting(.ssh)
+            root.layoutSubtreeIfNeeded()
+            XCTAssertEqual(scroll.documentVisibleRect.minY, bottom, accuracy: 0.5)
+
+            let index = try XCTUnwrap(SessionSettingsProtocol.selectableCases.firstIndex(of: target))
+            list.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            root.layoutSubtreeIfNeeded()
+            XCTAssertEqual(controller.selectedProtocolForTesting, target)
+            XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 0.5, target.label)
+            XCTAssertTrue(scroll.documentVisibleRect.contains(name.convert(name.bounds, to: document)), target.label)
+        }
+    }
+
+    func testReopeningSettingsReturnsToTopAfterScrolling() throws {
+        let controller = makeController()
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let root = controller.view
+        root.layoutSubtreeIfNeeded()
+        let scroll = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.detailScrollView") as? NSScrollView)
+        let document = try XCTUnwrap(scroll.documentView)
+        document.scroll(NSPoint(x: 0, y: 400))
+        XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 0)
+
+        controller.viewDidAppear()
+        root.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 0.5)
+        XCTAssertEqual(window.initialFirstResponder?.accessibilityIdentifier(), "Stacio.SessionEditor.host")
+    }
+
+    func testProtocolSwitchEndsEditingBeforeReusingOffscreenFields() throws {
+        let controller = makeController()
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let root = controller.view
+        root.layoutSubtreeIfNeeded()
+        let field = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.startupCommand") as? NSTextField)
+        field.scrollToVisible(field.bounds)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.insertText("ssh draft", replacementRange: NSRange(location: NSNotFound, length: 0))
+
+        controller.selectProtocolForTesting(.sftp)
+
+        XCTAssertNil(field.currentEditor())
+        XCTAssertEqual(field.stringValue, "")
+        controller.selectProtocolForTesting(.ssh)
+        XCTAssertEqual(field.stringValue, "ssh draft")
+    }
+
+    func testSessionSettingsDocumentEndsAtLastVisibleSection() throws {
+        let controller = makeController()
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let root = controller.view
+        let scroll = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.detailScrollView") as? NSScrollView)
+        let document = try XCTUnwrap(scroll.documentView)
+
+        for kind in SessionSettingsProtocol.selectableCases {
+            controller.selectProtocolForTesting(kind)
+            root.layoutSubtreeIfNeeded()
+            let section: String
+            switch kind {
+            case .ssh, .sftp, .scp: section = "proxyJump"
+            case .rdp: section = "rdpAdvanced"
+            case .console: section = "sshForm"
+            default: section = "startupActions"
+            }
+            let last = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.\(section)"))
+            XCTAssertFalse(last.isHidden, kind.label)
+            XCTAssertFalse(document.hasAmbiguousLayout, kind.label)
+            for view in document.subviews where !view.isHidden {
+                XCTAssertFalse(view.hasAmbiguousLayout, "\(kind.label) – \(view.accessibilityIdentifier() ?? "")")
+            }
+            let bottom = last.convert(last.bounds, to: document).maxY
+            XCTAssertEqual(document.bounds.maxY - bottom, 12, accuracy: 0.5, kind.label)
+            if kind == .console {
+                XCTAssertLessThanOrEqual(document.bounds.height, scroll.contentView.bounds.height)
+            }
+        }
+
+        controller.selectProtocolForTesting(.rsh)
+        root.layoutSubtreeIfNeeded()
+        XCTAssertEqual(document.bounds.height, scroll.contentView.bounds.height, accuracy: 0.5)
+        let message = try XCTUnwrap(root.firstSubview(withIdentifier: "Stacio.SessionSettings.unsupportedMessage"))
+        XCTAssertTrue(scroll.documentVisibleRect.contains(message.convert(message.bounds, to: document)))
+    }
+
+    func testInitialFocusTargetsAnEditableVisibleFieldForEveryProtocol() throws {
+        for kind in SessionSettingsProtocol.selectableCases {
+            let controller = SessionSettingsViewController(
+                existingSession: nil, selectedFolderID: nil,
+                draftFactory: SessionSidebarSessionDraftFactory(), initialProtocol: kind
+            )
+            let window = NSWindow(contentViewController: controller)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            controller.installInitialFirstResponder(in: window)
+            controller.view.layoutSubtreeIfNeeded()
+            let first = try XCTUnwrap(window.initialFirstResponder as? NSTextField, kind.label)
+            XCTAssertTrue(first.isEditable, kind.label)
+            XCTAssertFalse(first.isHiddenOrHasHiddenAncestor, kind.label)
+            XCTAssertGreaterThan(first.visibleRect.height, 0, kind.label)
+        }
     }
 
     func testSessionSettingsDoesNotLeaveLargeBlankGapBetweenFormAndAutomation() throws {
@@ -1499,6 +1770,50 @@ final class SessionSettingsViewControllerTests: XCTestCase {
                 "/dev/cu.Other-Bluetooth"
             ]
         )
+    }
+
+    func testProtocolSwitchRestoresAutofilledAndManualNamesIndependently() throws {
+        let controller = makeController()
+        controller.loadView()
+        controller.typeHostForTesting("first.example.com")
+        controller.selectProtocolForTesting(.rdp)
+        controller.typeHostForTesting("desktop.example.com")
+        controller.selectProtocolForTesting(.ssh)
+        controller.typeHostForTesting("second.example.com")
+        XCTAssertEqual(controller.nameValueForTesting, "second.example.com")
+
+        let name = try XCTUnwrap(controller.view.firstSubview(withIdentifier: "Stacio.SessionEditor.name") as? NSTextField)
+        name.stringValue = "custom"
+        name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+        controller.selectProtocolForTesting(.sftp)
+        controller.typeHostForTesting("custom")
+        controller.selectProtocolForTesting(.ssh)
+        controller.typeHostForTesting("third.example.com")
+        XCTAssertEqual(controller.nameValueForTesting, "custom")
+    }
+
+    func testProtocolSwitchKeepsUnfinishedAdvancedFieldsLocalToTheirDraft() {
+        let controller = makeController()
+        controller.loadView()
+        controller.setProxyJumpManualForTesting(
+            host: "pending.example.com", port: "", username: "", credentialID: "", privateKeyPath: ""
+        )
+        controller.setConnectionAdvancedForTesting(
+            startupCommand: "  pwd  ", environmentVariables: "A=1\n\nB=2\n", connectTimeoutSeconds: ""
+        )
+        controller.setPostConnectScriptForTesting("line one\n\n")
+        let startup = controller.connectionStartupValuesForTesting
+        let proxy = controller.proxyJumpValuesForTesting
+        controller.selectProtocolForTesting(.sftp)
+        XCTAssertEqual(controller.proxyJumpValuesForTesting[L10n.SessionSettings.host], "")
+        XCTAssertEqual(controller.postConnectScriptForTesting, "")
+        controller.setProxyJumpSavedSessionForTesting(id: "sftp-draft")
+        controller.selectProtocolForTesting(.ssh)
+        XCTAssertEqual(controller.connectionStartupValuesForTesting, startup)
+        XCTAssertEqual(controller.proxyJumpValuesForTesting, proxy)
+        controller.selectProtocolForTesting(.sftp)
+        XCTAssertEqual(controller.proxyJumpValuesForTesting[L10n.SessionSettings.proxyJumpSessionID], "sftp-draft")
+        XCTAssertEqual(controller.proxyJumpValuesForTesting[L10n.SessionSettings.host], "")
     }
 
     func testProtocolDraftValuesAreIsolatedWhenSwitchingSessionTypes() throws {

@@ -251,7 +251,7 @@ final class AgentComposerView: NSView, NSTextViewDelegate {
 
 
  func apply(text: String, chips: [AgentContextChip]) {
- hasContextChips = !chips.isEmpty
+ hasContextChips = chips.contains { $0.kind != .terminal }
  if !textView.hasMarkedText(), textView.string != text {
  textView.string = text
  let end = NSRange(location: text.utf16.count, length: 0)
@@ -290,7 +290,8 @@ final class AgentComposerView: NSView, NSTextViewDelegate {
  scopeLabel.textColor = AgentTheme.Color.textSecondary
  }
 
- func apply(model: AgentModelSelection?, permission: AgentPermissionMode, preferences: AppSettings = AppSettings()) {
+ func apply(model: AgentModelSelection?, permission: AgentPermissionMode, preferences: AppSettings = AppSettings(),
+            scope: AgentPermissionScope = .conversation) {
  if let model {
  modelButton.image = model.pickerIcon()
  modelButton.title = model.menuLabel + " · " + model.effortLabel
@@ -302,8 +303,13 @@ final class AgentComposerView: NSView, NSTextViewDelegate {
  }
  permissionButton.title = permission.label
  permissionButton.image = permission.permissionIcon()
- permissionHelp = "当前对话权限：\(permission.label)\n\(permission.shortDescription)\n\(AgentPermissionPolicy.globalConstraintDescription(preferences: preferences))"
- permissionButton.toolTip = permissionHelp
+ permissionHelp = [
+     "当前对话权限：\(permission.label)",
+     permission.approvalSummary(preferences: preferences, scope: scope, detailed: true),
+     "\(L10n.Settings.aiApprovalSummaryPrefix)：\(preferences.agentConfirmationPolicy.displayName)",
+     "更改全局策略不会切换对话权限。终端限制和禁止规则仍生效。"
+ ].joined(separator: "\n")
+ refreshPermissionHelp()
  if permission.isDangerous {
  permissionButton.contentTintColor = .systemRed
  } else {
@@ -314,8 +320,14 @@ final class AgentComposerView: NSView, NSTextViewDelegate {
  func applyRunning(_ running: Bool) {
  isRunning = running
  permissionButton.isEnabled = !running
- permissionButton.toolTip = running ? "\(permissionHelp)\n当前任务结束后可更改权限" : permissionHelp
+ refreshPermissionHelp()
  refreshInputState()
+ }
+
+ private func refreshPermissionHelp() {
+     let help = isRunning ? "\(permissionHelp)\n当前任务结束后可更改权限" : permissionHelp
+     permissionButton.toolTip = help
+     permissionButton.setAccessibilityHelp(help)
  }
 
  func applyApprovalPending(_ pending: Bool) {

@@ -3,7 +3,16 @@ import SwiftTerm
 
 @MainActor
 final class TerminalSearchController {
-    let searchBarView = TerminalSearchBarView()
+    private var loadedSearchBar: TerminalSearchBarView?
+    private var searchBarView: TerminalSearchBarView {
+        if let loadedSearchBar { return loadedSearchBar }
+        let bar = TerminalSearchBarView()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        bar.isHidden = true
+        configureSearchBar(bar)
+        loadedSearchBar = bar
+        return bar
+    }
     let highlightOverlayView = TerminalSearchHighlightOverlayView()
 
     private let terminalView: TerminalView
@@ -19,11 +28,10 @@ final class TerminalSearchController {
     init(terminalView: TerminalView, focusView: NSView) {
         self.terminalView = terminalView
         self.focusView = focusView
-        configureSearchBar()
     }
 
     var isVisible: Bool {
-        searchBarView.isHidden == false
+        loadedSearchBar?.isHidden == false
     }
 
     var summaryText: String {
@@ -39,11 +47,7 @@ final class TerminalSearchController {
         terminalOverlayView = terminalView
         highlightOverlayView.translatesAutoresizingMaskIntoConstraints = false
         highlightOverlayView.isHidden = true
-        searchBarView.translatesAutoresizingMaskIntoConstraints = false
-        searchBarView.isHidden = true
-
         container.addSubview(highlightOverlayView)
-        attachSearchBar(to: container)
 
         NSLayoutConstraint.activate([
             highlightOverlayView.leadingAnchor.constraint(equalTo: terminalView.leadingAnchor),
@@ -54,7 +58,10 @@ final class TerminalSearchController {
     }
 
     func show() {
-        promoteSearchBarAboveWorkspaceOverlaysIfPossible()
+        guard let host = terminalOverlayView?.window?.contentView ?? installedContainer else { return }
+        if searchBarView.superview !== host {
+            attachSearchBar(to: host)
+        }
         if let terminalOverlayView,
            let highlightSuperview = highlightOverlayView.superview
         {
@@ -71,13 +78,15 @@ final class TerminalSearchController {
         query = ""
         currentMatchIndex = 0
         totalMatchCount = 0
-        searchBarView.searchText = ""
-        searchBarView.updateSummary(current: 0, total: 0)
-        searchBarView.isHidden = true
+        loadedSearchBar?.searchText = ""
+        loadedSearchBar?.updateSummary(current: 0, total: 0)
+        loadedSearchBar?.isHidden = true
+        NSLayoutConstraint.deactivate(searchBarConstraints)
+        searchBarConstraints.removeAll()
+        loadedSearchBar?.removeFromSuperview()
         highlightOverlayView.clear()
         highlightOverlayView.isHidden = true
         terminalView.clearSearch()
-        restoreSearchBarToInstalledContainerIfNeeded()
         if let focusView {
             terminalView.window?.makeFirstResponder(focusView)
         }
@@ -122,7 +131,7 @@ final class TerminalSearchController {
         refreshSearch(resetSelection: false)
     }
 
-    private func configureSearchBar() {
+    private func configureSearchBar(_ searchBarView: TerminalSearchBarView) {
         searchBarView.onSearchTextChanged = { [weak self] text in
             self?.setQuery(text)
         }
@@ -135,25 +144,6 @@ final class TerminalSearchController {
         searchBarView.onClose = { [weak self] in
             self?.close()
         }
-    }
-
-    private func promoteSearchBarAboveWorkspaceOverlaysIfPossible() {
-        guard let windowContentView = terminalOverlayView?.window?.contentView else {
-            searchBarView.superview?.addSubview(searchBarView, positioned: .above, relativeTo: nil)
-            return
-        }
-        guard searchBarView.superview !== windowContentView else {
-            windowContentView.addSubview(searchBarView, positioned: .above, relativeTo: nil)
-            return
-        }
-        attachSearchBar(to: windowContentView)
-    }
-
-    private func restoreSearchBarToInstalledContainerIfNeeded() {
-        guard let installedContainer,
-              searchBarView.superview !== installedContainer
-        else { return }
-        attachSearchBar(to: installedContainer)
     }
 
     private func attachSearchBar(to host: NSView) {

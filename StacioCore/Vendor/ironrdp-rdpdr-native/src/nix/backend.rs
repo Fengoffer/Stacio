@@ -84,6 +84,13 @@ pub struct NixRdpdrBackend {
 }
 
 impl NixRdpdrBackend {
+    /// File identity of the root descriptor, not a fresh lookup of its path.
+    pub fn root_identity(&self) -> Option<(u64, u64)> {
+        self.shared_root
+            .as_ref()
+            .map(|root| (root.device, root.inode))
+    }
+
     pub fn new(file_base: String) -> Self {
         let shared_root = std::fs::canonicalize(&file_base)
             .ok()
@@ -344,7 +351,8 @@ impl NixRdpdrBackend {
                     .unwrap_or(pending)
             })
             .collect();
-        self.directory_queries.clear();
+        // Queries hold snapshots of entry metadata, not paths to reopen. A rename
+        // must not cut short a pending enumeration on this or another handle.
     }
 }
 
@@ -1122,6 +1130,8 @@ pub(crate) fn query_directory(
     }
 
     let entry = if req_inner.initial_query > 0 {
+        // A new search supersedes the last one even if its first lookup fails.
+        backend.directory_queries.remove(&request.file_id);
         let mut state = match build_directory_query_state(backend, handle, &req_inner.path) {
             Ok(state) => state,
             Err(error) => {
@@ -1172,18 +1182,34 @@ fn build_directory_query_state(
             .and_then(OsStr::to_str)
             .ok_or_else(|| path_access_denied("RDPDR query pattern is not valid UTF-8"))?
             .to_owned();
-        (
-            normalized
-                .parent()
-                .unwrap_or_else(|| Path::new(""))
-                .to_path_buf(),
-            pattern,
-        )
+        let parent = normalized.parent().unwrap_or_else(|| Path::new(""));
+        // A bare search mask is relative to the opened directory. Preserve
+        // explicit share-relative paths, including a root search such as \*.
+        let parent = if parent.as_os_str().is_empty() && !raw_query_path.starts_with(['\\', '/']) {
+            &handle.relative_path
+        } else {
+            parent
+        };
+        (parent.to_path_buf(), pattern)
     };
-    let parent = backend.open_directory(&parent_path)?;
+    // A local rename can leave a different directory at the same path. Check
+    // the descriptor we will enumerate, without reopening it after the check.
+    let opened = backend.open_directory(&handle.relative_path)?;
+    let expected = handle.file.metadata()?;
+    let actual = opened.metadata()?;
+    if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(path_access_denied("RDPDR directory handle was replaced"));
+    }
+    let parent = if parent_path == handle.relative_path {
+        opened
+    } else {
+        // Explicit share-relative searches still require a live source handle.
+        backend.open_directory(&parent_path)?
+    };
     let mut entries = Vec::new();
 
-    if pattern.contains('*') || pattern.contains('?') {
+    if pattern.contains(['*', '?', '<', '>', '"']) {
+        let pattern = pattern.to_lowercase();
         let directory = Dir::openat(
             &parent,
             Path::new("."),
@@ -1201,8 +1227,13 @@ fn build_directory_query_state(
             if !windows_wildcard_match(&pattern, &name) {
                 continue;
             }
-            let stat = fstatat(&parent, entry.file_name(), AtFlags::AT_SYMLINK_NOFOLLOW)
-                .map_err(errno_to_io)?;
+            let stat = match fstatat(&parent, entry.file_name(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                // A local rename/unlink between readdir and stat only removes
+                // this entry, not the other results in the directory.
+                Err(nix::errno::Errno::ENOENT) => continue,
+                Err(error) => return Err(errno_to_io(error)),
+            };
             entries.push(directory_entry_from_stat(name, &stat));
         }
     } else {
@@ -1217,40 +1248,35 @@ fn build_directory_query_state(
     })
 }
 
+/// Match one Windows directory component, including the DOS_STAR, DOS_QM
+/// and DOS_DOT expressions described in MS-FSA 2.1.4.4. The two rows hold
+/// suffix matches, so a peer-supplied mask cannot grow the call stack.
 fn windows_wildcard_match(pattern: &str, name: &str) -> bool {
-    let normalized_pattern = if pattern == "*.*" { "*" } else { pattern };
-    let pattern_chars: Vec<char> = normalized_pattern.to_lowercase().chars().collect();
-    let name_chars: Vec<char> = name.to_lowercase().chars().collect();
-    let mut memo = vec![vec![None; name_chars.len() + 1]; pattern_chars.len() + 1];
-
-    fn matches(
-        pattern: &[char],
-        name: &[char],
-        pattern_index: usize,
-        name_index: usize,
-        memo: &mut [Vec<Option<bool>>],
-    ) -> bool {
-        if let Some(value) = memo[pattern_index][name_index] {
-            return value;
-        }
-        let value = if pattern_index == pattern.len() {
-            name_index == name.len()
-        } else if pattern[pattern_index] == '*' {
-            matches(pattern, name, pattern_index + 1, name_index, memo)
-                || (name_index < name.len()
-                    && matches(pattern, name, pattern_index, name_index + 1, memo))
-        } else if name_index < name.len()
-            && (pattern[pattern_index] == '?' || pattern[pattern_index] == name[name_index])
-        {
-            matches(pattern, name, pattern_index + 1, name_index + 1, memo)
-        } else {
-            false
-        };
-        memo[pattern_index][name_index] = Some(value);
-        value
+    if matches!(pattern, "*" | "*.*" | "<\"*") {
+        return true;
     }
-
-    matches(&pattern_chars, &name_chars, 0, 0, &mut memo)
+    let pattern = if pattern == "*." { "<" } else { pattern };
+    let name: Vec<char> = name.to_lowercase().chars().collect();
+    let last_dot = name.iter().rposition(|&c| c == '.');
+    let end = name.len();
+    let mut suffix = vec![false; end + 1];
+    let mut row = vec![false; end + 1];
+    suffix[end] = true;
+    for token in pattern.chars().rev() {
+        row[end] = suffix[end] && matches!(token, '*' | '<' | '>' | '"');
+        for i in (0..end).rev() {
+            row[i] = match token {
+                '*' => suffix[i] || row[i + 1],
+                '<' => suffix[i] || (Some(i) != last_dot && row[i + 1]),
+                '>' if name[i] == '.' => suffix[i],
+                '>' | '?' => suffix[i + 1],
+                '"' => name[i] == '.' && suffix[i + 1],
+                c => name[i] == c && suffix[i + 1],
+            };
+        }
+        std::mem::swap(&mut suffix, &mut row);
+    }
+    suffix[0]
 }
 
 fn create_drive_response(
@@ -1360,12 +1386,25 @@ pub(crate) fn create_drive(
     if existing.is_some_and(|entry| entry.kind == PathKind::Symlink) {
         return create_drive_response(request, NtStatus::ACCESS_DENIED, 0, Information::empty());
     }
-    if wants_directory {
+    if wants_directory && forbids_directory {
+        return create_drive_response(
+            request,
+            NtStatus::from(STATUS_INVALID_PARAMETER),
+            0,
+            Information::empty(),
+        );
+    }
+    let existing_directory = existing.is_some_and(|entry| entry.kind == PathKind::Directory);
+    let open_existing_directory = existing_directory
+        && !forbids_directory
+        && matches!(
+            req_inner.create_disposition,
+            CreateDisposition::FILE_OPEN | CreateDisposition::FILE_OPEN_IF
+        );
+    if wants_directory || open_existing_directory {
         create_directory_handle(backend, request, path, existing, req_inner)
     } else {
-        if existing.is_some_and(|entry| entry.kind == PathKind::Directory)
-            || (!forbids_directory && path.as_os_str().is_empty())
-        {
+        if existing_directory {
             return create_drive_response(
                 request,
                 NtStatus::from(STATUS_FILE_IS_A_DIRECTORY),

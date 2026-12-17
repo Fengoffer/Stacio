@@ -28,12 +28,27 @@ impl TunnelRepository {
         &self,
         record: &TunnelProfileRecord,
     ) -> Result<(), rusqlite::Error> {
+        self.write_profile_record(record, true).map(|_| ())
+    }
+
+    pub fn insert_profile_record(
+        &self,
+        record: &TunnelProfileRecord,
+    ) -> Result<bool, rusqlite::Error> {
+        self.write_profile_record(record, false)
+    }
+
+    fn write_profile_record(
+        &self,
+        record: &TunnelProfileRecord,
+        update_existing: bool,
+    ) -> Result<bool, rusqlite::Error> {
         let now = Utc::now().to_rfc3339();
-        self.connection.execute(
-            "INSERT INTO tunnels
+        let insert = "INSERT INTO tunnels
              (id, session_id, kind, local_host, local_port, remote_host, remote_port, endpoint_session_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
-             ON CONFLICT(id) DO UPDATE SET
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)";
+        let conflict = if update_existing {
+            "ON CONFLICT(id) DO UPDATE SET
                session_id = excluded.session_id,
                kind = excluded.kind,
                local_host = excluded.local_host,
@@ -41,7 +56,12 @@ impl TunnelRepository {
                remote_host = excluded.remote_host,
                remote_port = excluded.remote_port,
                endpoint_session_id = excluded.endpoint_session_id,
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at"
+        } else {
+            "ON CONFLICT(id) DO NOTHING"
+        };
+        let inserted = self.connection.execute(
+            &format!("{insert} {conflict}"),
             params![
                 &record.profile.id,
                 record.session_id.as_deref(),
@@ -55,7 +75,7 @@ impl TunnelRepository {
             ],
         )?;
 
-        Ok(())
+        Ok(inserted != 0)
     }
 
     pub fn list_profiles(

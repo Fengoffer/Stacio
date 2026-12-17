@@ -11,7 +11,7 @@ use crate::domain::{
     console::{parse_console_config, serialize_console_config},
     serial::{validate_serial_config, SerialConnectionConfig},
     session::{
-        SessionDraft, SessionError, SessionFolder, SessionIconAssignment, SessionRecord,
+        DesktopRouteSession, SessionDraft, SessionError, SessionFolder, SessionIconAssignment, SessionRecord,
         SessionSidebarOrderItem, SessionSidebarSnapshot, SessionUpdate,
     },
 };
@@ -213,6 +213,28 @@ impl SessionRepository {
             &format!("SELECT {SESSION_COLUMNS} FROM sessions ORDER BY name COLLATE NOCASE, id"),
             [],
         )
+    }
+
+    // Read addresses and their routing settings in the same SQLite snapshot.
+    // A missing configuration on a legacy row carries no gateway or jump.
+    pub fn list_desktop_route_sessions(
+        &self,
+        include_gateways: bool,
+    ) -> Result<Vec<DesktopRouteSession>, SessionError> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {SESSION_COLUMNS}, config_json FROM sessions
+             WHERE lower(trim(protocol)) IN ('vnc','rdp')
+                OR (?1 AND lower(trim(protocol)) IN ('ssh','sftp','scp'))
+             ORDER BY name COLLATE NOCASE, id"
+        ))?;
+        let rows = statement.query_map([include_gateways], |row| {
+            Ok(DesktopRouteSession {
+                session: read_session(row)?,
+                config_json: row.get::<_, Option<String>>("config_json")?
+                    .filter(|json| !json.trim().is_empty()),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(SessionError::from)
     }
 
     pub fn list_session_sidebar_order(&self) -> Result<Vec<SessionSidebarOrderItem>, SessionError> {
@@ -903,6 +925,7 @@ fn protocol_config_json_for_session_with_override(
             tag_style: tag_style_for_session(config_json_override)?,
             automation: automation_metadata_for_session(config_json_override)?,
             bastion: bastion_metadata_for_session(config_json_override)?,
+            proxy_jump: proxy_jump_for_session(config_json_override)?,
         })?,
         "telnet" => serialize_protocol_config(NetworkSessionConfig {
             kind: "telnet",
@@ -938,6 +961,7 @@ fn protocol_config_json_for_session_with_override(
             serialize_console_config(config).map_err(console_session_error)?
         }
         "vnc" => serialize_protocol_config(GraphicsSessionConfig {
+            desktop_gateway_id: desktop_gateway_id(config_json_override)?,
             kind: &protocol,
             host: &session.host,
             port: session.port,
@@ -1002,6 +1026,28 @@ fn session_icon_id_for_session(
         .map(str::to_string))
 }
 
+fn desktop_gateway_id(raw: Option<&str>) -> Result<Option<String>, SessionError> {
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let object: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| SessionError::Database {
+            message: e.to_string(),
+        })?;
+    object
+        .get("desktopGatewayID")
+        .map(|id| {
+            id.as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && id.len() <= 256)
+                .map(str::to_owned)
+                .ok_or_else(|| SessionError::Database {
+                    message: "桌面 SSH 网关无效".into(),
+                })
+        })
+        .transpose()
+}
+
 fn export_safe_config_json(
     session: &SessionRecord,
     config_json: Option<&str>,
@@ -1029,6 +1075,11 @@ fn export_safe_config_json(
         return serialize_protocol_config(config).map(Some);
     }
 
+    if session.protocol.eq_ignore_ascii_case("vnc") {
+        if let Some(id) = desktop_gateway_id(config_json)? {
+            return Ok(Some(serde_json::json!({"desktopGatewayID":id}).to_string()));
+        }
+    }
     let Some(icon_id) = safe_session_icon_id(config_json) else {
         return Ok(None);
     };
@@ -1044,6 +1095,7 @@ fn rdp_session_config_for_session<'a>(
     let mut domain = None;
     let mut security = "nla".to_string();
     let mut ignore_cert = false;
+    let mut display = serde_json::Map::new();
 
     if let Some(config_json) = config_json_override
         .map(str::trim)
@@ -1075,9 +1127,13 @@ fn rdp_session_config_for_session<'a>(
             .get("rdpIgnoreCert")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        if let Some(fields) = object.as_object() {
+            display = crate::domain::session::rdp_display_preferences(fields);
+        }
     }
 
     Ok(RdpSessionConfig {
+        desktop_gateway_id: desktop_gateway_id(config_json_override)?,
         kind: "rdp",
         host: &session.host,
         port: session.port,
@@ -1085,6 +1141,7 @@ fn rdp_session_config_for_session<'a>(
         domain,
         security,
         ignore_cert,
+        display,
         tag_style,
         automation,
     })
@@ -1396,6 +1453,54 @@ fn serialize_protocol_config<T: Serialize>(config: T) -> Result<String, SessionE
     })
 }
 
+// Store references and connection settings only. In particular, never
+// round-trip arbitrary keys (passwords, tokens, or key material) from JSON.
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "mode",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum SavedProxyJump {
+    Disabled,
+    Session {
+        session_id: String,
+    },
+    Manual {
+        host: String,
+        port: u16,
+        username: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        credential_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        private_key_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        connect_timeout_ms: Option<u32>,
+    },
+}
+
+fn proxy_jump_for_session(raw: Option<&str>) -> Result<Option<SavedProxyJump>, SessionError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Options {
+        proxy_jump: Option<SavedProxyJump>,
+    }
+    raw.filter(|raw| !raw.trim().is_empty())
+        .map(|raw| {
+            serde_json::from_str::<Options>(raw)
+                .map(|options| {
+                    options
+                        .proxy_jump
+                        .filter(|route| !matches!(route, SavedProxyJump::Disabled))
+                })
+                .map_err(|_| SessionError::Database {
+                    message: "Invalid SSH jump host configuration".into(),
+                })
+        })
+        .transpose()
+        .map(Option::flatten)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NetworkAuthSessionConfig<'a> {
@@ -1413,6 +1518,8 @@ struct NetworkAuthSessionConfig<'a> {
     automation: Option<SessionAutomationMetadata>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     bastion: Option<BastionSessionMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_jump: Option<SavedProxyJump>,
 }
 
 #[derive(Serialize)]
@@ -1551,6 +1658,8 @@ struct SerialSessionConfig {
 
 #[derive(Serialize)]
 struct GraphicsSessionConfig<'a> {
+    #[serde(rename = "desktopGatewayID", skip_serializing_if = "Option::is_none")]
+    desktop_gateway_id: Option<String>,
     kind: &'a str,
     host: &'a str,
     port: u32,
@@ -1562,6 +1671,8 @@ struct GraphicsSessionConfig<'a> {
 
 #[derive(Serialize)]
 struct RdpSessionConfig<'a> {
+    #[serde(rename = "desktopGatewayID", skip_serializing_if = "Option::is_none")]
+    desktop_gateway_id: Option<String>,
     kind: &'static str,
     host: &'a str,
     port: u32,
@@ -1573,6 +1684,8 @@ struct RdpSessionConfig<'a> {
     security: String,
     #[serde(rename = "rdpIgnoreCert")]
     ignore_cert: bool,
+    #[serde(flatten)]
+    display: serde_json::Map<String, serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tag_style: Option<TagStyleConfig>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
@@ -1654,6 +1767,78 @@ mod session_repository_tests {
             tags: vec!["network".to_string()],
             config_json,
         }
+    }
+
+    #[test]
+    fn desktop_sessions_preserve_gateway_without_persisting_inline_secrets() {
+        let db = Connection::open_in_memory().unwrap();
+        apply_migrations(&db).unwrap();
+        let repository = SessionRepository::new(db);
+
+        for (kind, port) in [("vnc", 5900), ("rdp", 3389)] {
+            let session = repository
+                .create_session(SessionDraft {
+                    folder_id: None,
+                    name: kind.into(),
+                    protocol: kind.into(),
+                    host: "desktop.test".into(),
+                    port,
+                    username: None,
+                    private_key_path: None,
+                    credential_id: None,
+                    tags: vec![],
+                    config_json: Some(
+                        r#"{"desktopGatewayID":"gateway-1","password":"discard"}"#.into(),
+                    ),
+                })
+                .unwrap();
+            let copy = repository
+                .duplicate_session(session.id.clone(), None)
+                .unwrap();
+            for id in [&session.id, &copy.id] {
+                let config = repository.get_session_config_json(id).unwrap().unwrap();
+                assert_eq!(
+                    super::desktop_gateway_id(Some(&config)).unwrap().as_deref(),
+                    Some("gateway-1")
+                );
+                assert!(!config.contains("discard"));
+            }
+            repository
+                .update_session(
+                    session.id.clone(),
+                    SessionUpdate {
+                        name: None,
+                        protocol: None,
+                        folder_id: None,
+                        host: None,
+                        port: None,
+                        username: None,
+                        private_key_path: None,
+                        credential_id: None,
+                        tags: None,
+                        config_json: Some("{}".into()),
+                    },
+                )
+                .unwrap();
+            let config = repository
+                .get_session_config_json(&session.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(super::desktop_gateway_id(Some(&config)).unwrap(), None);
+        }
+        assert!(super::desktop_gateway_id(Some(r#"{"desktopGatewayID":false}"#)).is_err());
+    }
+
+    #[test]
+    fn saved_manual_proxy_jump_excludes_inline_secrets() {
+        let raw = r#"{"proxyJump":{"mode":"manual","host":"gateway","port":2222,"username":"ops","credentialId":"ref","password":"discard","privateKey":"discard"}}"#;
+        let stored =
+            serde_json::to_value(super::proxy_jump_for_session(Some(raw)).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({"mode":"manual","host":"gateway","port":2222,"username":"ops","credentialId":"ref"})
+        );
     }
 
     #[test]
@@ -2007,7 +2192,7 @@ mod session_repository_tests {
                 credential_id: None,
                 tags: vec![],
                 config_json: Some(
-                    r#"{"rdpDomain":" CORP ","rdpSecurity":"RDP","rdpIgnoreCert":true,"password":"secret"}"#
+                    r#"{"rdpDomain":" CORP ","rdpSecurity":"RDP","rdpIgnoreCert":true,"rdpWidth":1440,"rdpHeight":900,"rdpQuality":8,"rdpFitsWindow":true,"drive":"share:/tmp","usbDevices":["local"],"password":"secret"}"#
                         .to_string(),
                 ),
             })
@@ -2025,6 +2210,12 @@ mod session_repository_tests {
         assert_eq!(object["rdpDomain"], "CORP");
         assert_eq!(object["rdpSecurity"], "nla");
         assert_eq!(object["rdpIgnoreCert"], true);
+        assert_eq!(object["rdpWidth"], 1440);
+        assert_eq!(object["rdpHeight"], 900);
+        assert_eq!(object["rdpQuality"], 8);
+        assert_eq!(object["rdpFitsWindow"], true);
+        assert!(object.get("drive").is_none());
+        assert!(object.get("usbDevices").is_none());
         assert!(object.get("password").is_none());
         assert!(!config.contains("secret"));
     }

@@ -228,6 +228,12 @@ public final class SessionConnectionStateView: NSView {
         let endpointPreferredWidth = endpointLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 0)
         endpointPreferredWidth.priority = .defaultHigh
         endpointPreferredWidthConstraint = endpointPreferredWidth
+        // A newly attached split pane can be narrower than the spinner or
+        // retry button until the tab receives its first nonzero frame.
+        let leadingInset = contentStack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 24)
+        let trailingInset = contentStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -24)
+        leadingInset.priority = NSLayoutConstraint.Priority(999)
+        trailingInset.priority = NSLayoutConstraint.Priority(999)
         NSLayoutConstraint.activate([
             progressIndicator.widthAnchor.constraint(equalToConstant: 32),
             progressIndicator.heightAnchor.constraint(equalToConstant: 32),
@@ -238,8 +244,7 @@ public final class SessionConnectionStateView: NSView {
             retryButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 88),
             retryButton.heightAnchor.constraint(equalToConstant: 32),
             endpointPreferredWidth,
-            contentStack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 24),
-            contentStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -24),
+            leadingInset, trailingInset,
             contentStack.centerXAnchor.constraint(equalTo: centerXAnchor),
             contentStack.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])

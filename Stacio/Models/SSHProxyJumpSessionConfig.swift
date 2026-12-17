@@ -3,6 +3,8 @@ import StacioCoreBindings
 
 public enum SSHProxyJumpConfigError: Error, Equatable {
     case referencedSessionNotFound(String)
+    case unsupportedRoute
+    case invalidSavedConfiguration
     case invalidManualHost
     case invalidManualPort
     case invalidManualUsername
@@ -52,20 +54,24 @@ struct SSHProxyJumpSessionConfig: Codable, Equatable {
 
 enum SSHProxyJumpConfigCodec {
     static func selection(from configJSON: String?) -> SSHProxyJumpSelection {
-        guard let configJSON,
-              let data = configJSON.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let proxyObject = object["proxyJump"] as? [String: Any],
-              let proxyData = try? JSONSerialization.data(withJSONObject: proxyObject),
-              let decoded = try? JSONDecoder().decode(SSHProxyJumpSessionConfig.self, from: proxyData)
-        else {
+        (try? validatedSelection(from: configJSON)) ?? .disabled
+    }
+
+    /// Connection paths must distinguish an absent route from a corrupt one.
+    static func validatedSelection(from configJSON: String?) throws -> SSHProxyJumpSelection {
+        guard let configJSON, !configJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .disabled
         }
+        struct Settings: Decodable { let proxyJump: SSHProxyJumpSessionConfig? }
+        guard let settings = try? JSONDecoder().decode(Settings.self, from: Data(configJSON.utf8)) else {
+            throw SSHProxyJumpConfigError.invalidSavedConfiguration
+        }
+        guard let decoded = settings.proxyJump else { return .disabled }
 
         switch decoded.mode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "session":
             guard let id = optionalTrimmed(decoded.sessionId) else {
-                return .disabled
+                throw SSHProxyJumpConfigError.invalidSavedConfiguration
             }
             return .session(id: id)
         case "manual":
@@ -74,7 +80,7 @@ enum SSHProxyJumpConfigCodec {
                   let port = decoded.port,
                   port > 0
             else {
-                return .disabled
+                throw SSHProxyJumpConfigError.invalidSavedConfiguration
             }
             return .manual(
                 ManualSSHProxyJumpConfig(
@@ -86,8 +92,9 @@ enum SSHProxyJumpConfigCodec {
                     connectTimeoutMs: decoded.connectTimeoutMs
                 )
             )
+        case "disabled": return .disabled
         default:
-            return .disabled
+            throw SSHProxyJumpConfigError.invalidSavedConfiguration
         }
     }
 

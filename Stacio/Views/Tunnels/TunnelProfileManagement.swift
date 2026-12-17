@@ -2,14 +2,18 @@ import AppKit
 import StacioCoreBindings
 
 public protocol TunnelProfileStoring {
+    var databaseIdentity: String? { get }
     func listProfiles() throws -> [TunnelProfile]
     func saveProfile(_ profile: TunnelProfile) throws
     func listProfileRecords() throws -> [TunnelProfileRecord]
     func saveProfileRecord(_ record: TunnelProfileRecord) throws
+    func insertProfileRecordIfAbsent(_ record: TunnelProfileRecord) throws -> Bool
     func deleteProfile(id: String) throws
 }
 
 public extension TunnelProfileStoring {
+    var databaseIdentity: String? { nil }
+
     /// 便利默认实现：从 record 列表提取 profile。
     /// 遵循类型应实现 listProfileRecords()，此方法自动可用。
     func listProfiles() throws -> [TunnelProfile] {
@@ -39,6 +43,7 @@ public enum TunnelEndpointSessionResolutionError: Error, Equatable {
 
 public protocol TunnelEndpointSessionResolving {
     func resolveEndpointSession(id: String) throws -> SessionRecord
+    func configJSON(id: String, databasePath: String) throws -> String?
 }
 
 public final class StoredTunnelEndpointSessionResolver: TunnelEndpointSessionResolving {
@@ -46,6 +51,15 @@ public final class StoredTunnelEndpointSessionResolver: TunnelEndpointSessionRes
 
     public init(store: TunnelEndpointSessionStoring) {
         self.store = store
+    }
+
+    func desktopSnapshot(databasePath: String) throws -> TunnelEndpointSessionResolving {
+        guard store is CoreBridgeSessionSidebarStore else { return self }
+        return try DesktopRouteCatalog(databasePath: databasePath)
+    }
+
+    public func configJSON(id: String, databasePath: String) throws -> String? {
+        try CoreBridge.getSessionConfigJSON(databasePath: databasePath, id: id)
     }
 
     public func resolveEndpointSession(id: String) throws -> SessionRecord {
@@ -142,8 +156,12 @@ public final class CoreBridgeTunnelProfileStore: TunnelProfileStoring {
         self.sessionID = sessionID
     }
 
+    public var databaseIdentity: String? { URL(fileURLWithPath: databasePath).standardizedFileURL.path }
+
     public func listProfileRecords() throws -> [TunnelProfileRecord] {
-        try CoreBridge.listTunnelProfileRecords(databasePath: databasePath, sessionID: sessionID)
+        let profiles = try CoreBridge.listTunnelProfileRecords(databasePath: databasePath, sessionID: sessionID)
+        let desktops = try DesktopSessionRoute.records(databasePath: databasePath).filter { sessionID == nil || $0.sessionId == sessionID }
+        return profiles + desktops
     }
 
     public func listProfiles() throws -> [TunnelProfile] {
@@ -153,13 +171,19 @@ public final class CoreBridgeTunnelProfileStore: TunnelProfileStoring {
     public func saveProfileRecord(_ record: TunnelProfileRecord) throws {
         let storedRecord = TunnelProfileRecord(
             profile: record.profile,
-            sessionId: sessionID,
+            sessionId: sessionID ?? record.sessionId,
             endpointSessionId: record.endpointSessionId
         )
         try CoreBridge.saveTunnelProfileRecord(
             databasePath: databasePath,
             record: storedRecord
         )
+    }
+
+    public func insertProfileRecordIfAbsent(_ record: TunnelProfileRecord) throws -> Bool {
+        let stored = TunnelProfileRecord(profile: record.profile, sessionId: sessionID ?? record.sessionId,
+                                        endpointSessionId: record.endpointSessionId)
+        return try StacioCoreBindings.insertTunnelProfileRecord(databasePath: databasePath, record: stored)
     }
 
     public func saveProfile(_ profile: TunnelProfile) throws {
@@ -245,7 +269,7 @@ enum TunnelQuickAddProfileBuilder {
         existingProfiles: [TunnelProfile]
     ) -> TunnelProfileEditResult? {
         let localPortText = localPortText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let localPort = UInt16(localPortText) else {
+        guard let localPort = UInt16(localPortText), localPort > 0 else {
             return nil
         }
 
@@ -306,7 +330,7 @@ enum TunnelQuickAddProfileBuilder {
             let host = String(text[text.index(after: text.startIndex)..<closingBracket])
             let suffix = text[text.index(after: closingBracket)...]
             guard suffix.hasPrefix(":"),
-                  let port = UInt16(suffix.dropFirst()),
+                  let port = UInt16(suffix.dropFirst()), port > 0,
                   !host.isEmpty
             else {
                 return nil
@@ -319,7 +343,7 @@ enum TunnelQuickAddProfileBuilder {
         }
         let host = String(text[..<separator]).trimmingCharacters(in: .whitespacesAndNewlines)
         let portText = String(text[text.index(after: separator)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty, let port = UInt16(portText) else {
+        guard !host.isEmpty, let port = UInt16(portText), port > 0 else {
             return nil
         }
         return (host, port)
@@ -379,17 +403,28 @@ final class TunnelQuickAddViewController: NSViewController {
     }
 
     private let existingProfiles: [TunnelProfile]
+    private let desktop: SessionRecord?
+    private let gateways: [TunnelEndpointSession]
+    private let preferredGatewayID: String?
     private let kindPopup = NSPopUpButton()
+    private let gatewayPopup = NSPopUpButton()
+    private var displayedKind: TunnelKind = .local
+    private var targetsByKind: [TunnelKind: String] = [:]
     private let localPortField = NSTextField(string: "")
     private let targetField = NSTextField(string: "")
+    private var targetCaption: NSTextField?
     private let remarkField = NSTextField(string: "")
     private let validationLabel = NSTextField(labelWithString: "请填写有效的端口和目标。")
     private let createButton = NSButton(title: "创建并启动", target: nil, action: nil)
 
     var onCreate: ((TunnelProfileEditResult) -> Void)?
 
-    init(existingProfiles: [TunnelProfile]) {
+    init(existingProfiles: [TunnelProfile], desktop: SessionRecord? = nil,
+         gateways: [TunnelEndpointSession] = [], preferredGatewayID: String? = nil) {
         self.existingProfiles = existingProfiles
+        self.desktop = desktop
+        self.gateways = gateways
+        self.preferredGatewayID = preferredGatewayID
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -399,7 +434,8 @@ final class TunnelQuickAddViewController: NSViewController {
     }
 
     override func loadView() {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: Layout.width, height: Layout.height))
+        let height = Layout.height + (desktop == nil ? 0 : 30)
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: Layout.width, height: height))
         container.translatesAutoresizingMaskIntoConstraints = false
         container.wantsLayer = true
         StacioDesignSystem.setLayerBackgroundColor(container, color: StacioDesignSystem.theme.windowBackgroundColor)
@@ -411,12 +447,16 @@ final class TunnelQuickAddViewController: NSViewController {
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         configureControls()
-        let grid = NSGridView(views: [
+        let targetRow = Self.gridViews(label: "目标", control: targetField)
+        targetCaption = targetRow.first as? NSTextField
+        var fields = [
             Self.gridViews(label: "类型", control: kindPopup),
             Self.gridViews(label: "本地端口", control: localPortField),
-            Self.gridViews(label: "目标", control: targetField),
+            targetRow,
             Self.gridViews(label: "备注", control: remarkField)
-        ])
+        ]
+        if desktop != nil { fields.insert(Self.gridViews(label: "SSH 网关", control: gatewayPopup), at: 1) }
+        let grid = NSGridView(views: fields)
         grid.rowSpacing = 8
         grid.columnSpacing = 10
         grid.xPlacement = .fill
@@ -432,6 +472,7 @@ final class TunnelQuickAddViewController: NSViewController {
 
         createButton.target = self
         createButton.action = #selector(createPressed(_:))
+        createButton.setAccessibilityIdentifier("Stacio.Tunnels.quickAdd.create")
         createButton.translatesAutoresizingMaskIntoConstraints = false
         StacioDesignSystem.styleSheetButton(createButton, isDefault: true)
 
@@ -442,7 +483,7 @@ final class TunnelQuickAddViewController: NSViewController {
 
         NSLayoutConstraint.activate([
             container.widthAnchor.constraint(equalToConstant: Layout.width),
-            container.heightAnchor.constraint(equalToConstant: Layout.height),
+            container.heightAnchor.constraint(equalToConstant: height),
 
             titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: Layout.inset),
             titleLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -Layout.inset),
@@ -465,6 +506,10 @@ final class TunnelQuickAddViewController: NSViewController {
 
         view = container
         updateTargetPlaceholder()
+        if let desktop {
+            let host = desktop.host.contains(":") && !desktop.host.hasPrefix("[") ? "[\(desktop.host)]" : desktop.host
+            targetField.stringValue = "\(host):\(desktop.port)"
+        }
     }
 
     private func configureControls() {
@@ -473,6 +518,20 @@ final class TunnelQuickAddViewController: NSViewController {
         kindPopup.action = #selector(kindChanged(_:))
         kindPopup.setAccessibilityIdentifier("Stacio.Tunnels.quickAdd.kind")
         StacioDesignSystem.stylePopupButton(kindPopup)
+        if desktop != nil {
+            gatewayPopup.addItem(withTitle: "请选择已保存的 SSH 网关")
+            for gateway in gateways {
+                let item = NSMenuItem(title: gateway.title, action: nil, keyEquivalent: "")
+                item.representedObject = gateway.id
+                gatewayPopup.menu?.addItem(item)
+            }
+            if let preferredGatewayID, gatewayPopup.indexOfItem(withRepresentedObject: preferredGatewayID) >= 0 {
+                gatewayPopup.selectItem(at: gatewayPopup.indexOfItem(withRepresentedObject: preferredGatewayID))
+            }
+            gatewayPopup.cell?.lineBreakMode = .byTruncatingMiddle
+            gatewayPopup.setAccessibilityIdentifier("Stacio.Tunnels.quickAdd.gateway")
+            StacioDesignSystem.stylePopupButton(gatewayPopup)
+        }
 
         localPortField.placeholderString = "18080"
         targetField.placeholderString = "db.internal:5432"
@@ -489,10 +548,20 @@ final class TunnelQuickAddViewController: NSViewController {
     }
 
     @objc private func kindChanged(_ sender: NSPopUpButton) {
+        guard displayedKind != selectedKind else { return }
+        if displayedKind != .dynamic { targetsByKind[displayedKind] = targetField.stringValue }
+        displayedKind = selectedKind
+        targetField.stringValue = targetsByKind[displayedKind] ?? ""
         updateTargetPlaceholder()
     }
 
     @objc private func createPressed(_ sender: NSButton) {
+        let gateway = gatewayPopup.selectedItem?.representedObject as? String
+        if desktop != nil, gateway == nil {
+            validationLabel.stringValue = gateways.isEmpty ? "请先保存一个 SSH 网关会话。" : "请选择 SSH 网关。"
+            validationLabel.isHidden = false
+            return
+        }
         guard let result = TunnelQuickAddProfileBuilder.makeResult(
             kind: selectedKind,
             localPortText: localPortField.stringValue,
@@ -500,11 +569,12 @@ final class TunnelQuickAddViewController: NSViewController {
             remarkText: remarkField.stringValue,
             existingProfiles: existingProfiles
         ) else {
+            validationLabel.stringValue = "请填写有效的端口和目标。"
             validationLabel.isHidden = false
             return
         }
         validationLabel.isHidden = true
-        onCreate?(result)
+        onCreate?(TunnelProfileEditResult(profile: result.profile, endpointSessionID: gateway))
     }
 
     private var selectedKind: TunnelKind {
@@ -518,12 +588,15 @@ final class TunnelQuickAddViewController: NSViewController {
     private func updateTargetPlaceholder() {
         switch selectedKind {
         case .local:
+            targetCaption?.stringValue = "目标"
             targetField.isEnabled = true
             targetField.placeholderString = "db.internal:5432"
         case .remote:
+            targetCaption?.stringValue = "远端监听"
             targetField.isEnabled = true
             targetField.placeholderString = "0.0.0.0:19000"
         case .dynamic:
+            targetCaption?.stringValue = "目标"
             targetField.isEnabled = false
             targetField.stringValue = ""
             targetField.placeholderString = "SOCKS5 动态转发不需要目标"
@@ -813,6 +886,7 @@ private final class TunnelProfileForm: NSObject {
             bindWarningLabel: bindWarningLabel
         )
         super.init()
+        idField.isEditable = existingRecord == nil
         kindControl.target = self
         kindControl.action = #selector(kindControlChanged(_:))
         localHostField.target = self
@@ -843,8 +917,8 @@ private final class TunnelProfileForm: NSObject {
               !localHost.isEmpty,
               !remoteHost.isEmpty,
               !duplicatesExistingProfile,
-              let localPort = UInt16(localPortText),
-              let remotePort = UInt16(remotePortText)
+              let localPort = UInt16(localPortText), localPort > 0,
+              let remotePort = UInt16(remotePortText), remotePort > 0
         else {
             return nil
         }
@@ -969,20 +1043,12 @@ private final class TunnelProfileForm: NSObject {
         grid.column(at: 0).xPlacement = .trailing
         grid.column(at: 0).width = 96
         grid.column(at: 1).xPlacement = .fill
-        grid.column(at: 1).width = 390
         container.addSubview(grid)
         container.addSubview(bindWarningLabel)
 
         NSLayoutConstraint.activate([
             container.widthAnchor.constraint(equalToConstant: 512),
             container.heightAnchor.constraint(equalToConstant: 282),
-            endpointPopup.widthAnchor.constraint(equalToConstant: 390),
-            idField.widthAnchor.constraint(equalToConstant: 390),
-            kindControl.widthAnchor.constraint(equalToConstant: 390),
-            localHostField.widthAnchor.constraint(equalToConstant: 390),
-            localPortField.widthAnchor.constraint(equalToConstant: 390),
-            remoteHostField.widthAnchor.constraint(equalToConstant: 390),
-            remotePortField.widthAnchor.constraint(equalToConstant: 390),
             grid.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             grid.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             grid.topAnchor.constraint(equalTo: container.topAnchor),

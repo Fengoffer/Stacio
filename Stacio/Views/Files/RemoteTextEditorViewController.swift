@@ -302,6 +302,12 @@ public final class RemoteTextEditorViewController: NSViewController, WKNavigatio
     private let localTextIO: FileTransferLocalTextIO
     private var webView: WKWebView?
     private var monacoNavigation: WKNavigation?
+    var monacoPageLoader: (WKWebView, Int) -> WKNavigation? = { webView, generation in
+        webView.loadHTMLString(
+            RemoteTextEditorViewController.editorHTML(pageLoadGeneration: generation),
+            baseURL: MonacoResourceHandler.baseURL
+        )
+    }
     private let editorLoadingOverlay = NSView()
     private let editorLoadingIndicator = NSProgressIndicator()
     private let editorLoadingStatusLabel = NSTextField(labelWithString: "")
@@ -1782,6 +1788,7 @@ public final class RemoteTextEditorViewController: NSViewController, WKNavigatio
             RemoteFileOnlineMediaSchemeHandler.shared,
             forURLScheme: RemoteFileOnlineMediaRegistry.scheme
         )
+        configuration.setURLSchemeHandler(MonacoResourceHandler(), forURLScheme: MonacoResourceHandler.scheme)
         let scriptHandler = RemoteTextEditorScriptMessageHandler(editor: self)
         configuration.userContentController.add(scriptHandler, name: "stacioEditor")
         scriptMessageHandler = scriptHandler
@@ -2186,11 +2193,7 @@ public final class RemoteTextEditorViewController: NSViewController, WKNavigatio
         forcePendingEditorLayoutRequest = false
         updateWebViewVisibilityForEditorReadiness()
         showMonacoLoading()
-        let baseURL = MonacoEditorResourceLocator.monacoBaseURL()
-        monacoNavigation = webView?.loadHTMLString(
-            Self.editorHTML(pageLoadGeneration: monacoPageLoadGeneration),
-            baseURL: baseURL
-        )
+        monacoNavigation = webView.flatMap { monacoPageLoader($0, monacoPageLoadGeneration) }
         scheduleMonacoReadinessWatchdog()
     }
 
@@ -2929,7 +2932,7 @@ public final class RemoteTextEditorViewController: NSViewController, WKNavigatio
 <html>
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file: blob: data: stacio-remote-media: 'unsafe-inline' 'unsafe-eval'; worker-src blob: file:; img-src 'self' file: data: blob: stacio-remote-media:; media-src 'self' file: data: blob: stacio-remote-media:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file: blob: data: stacio-remote-media: 'unsafe-inline' 'unsafe-eval'; worker-src 'self' blob: file:; img-src 'self' file: data: blob: stacio-remote-media:; media-src 'self' file: data: blob: stacio-remote-media:;">
   <link rel="preload" href="vs/nls.messages.zh-cn.js" as="script">
   <style>
     html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; background: #0e1014; color: #d7dde8; }
@@ -4469,14 +4472,65 @@ private final class RemoteTextEditorScriptMessageHandler: NSObject, WKScriptMess
     }
 }
 
-private enum MonacoEditorResourceLocator {
-    static func monacoBaseURL() -> URL {
-        for candidate in candidateBaseURLs() {
-            if FileManager.default.fileExists(atPath: candidate.appendingPathComponent("vs/loader.js").path) {
-                return candidate
+// loadHTMLString does not grant the web process read access to a local base URL.
+// Serve only the editor runtime assets, without exposing the rest of the bundle.
+@MainActor
+final class MonacoResourceHandler: NSObject, WKURLSchemeHandler {
+    nonisolated static let scheme = "stacio-monaco"
+    static let baseURL = URL(string: "\(scheme)://editor/")
+    private var pending = Set<ObjectIdentifier>()
+    private let root: URL? = candidateBaseURLs()
+        .map { $0.appendingPathComponent("vs", isDirectory: true) }
+        .first { FileManager.default.fileExists(atPath: $0.appendingPathComponent("loader.js").path) }
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let url = task.request.url, let root else {
+            task.didFailWithError(URLError(.fileDoesNotExist))
+            return
+        }
+        let id = ObjectIdentifier(task)
+        pending.insert(id)
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                try Self.readResource(url, root: root)
+            }.result
+            guard self?.pending.remove(id) != nil else { return }
+            switch result {
+            case let .success((data, mimeType)):
+                let response = URLResponse(url: url, mimeType: mimeType, expectedContentLength: data.count, textEncodingName: "utf-8")
+                task.didReceive(response)
+                task.didReceive(data)
+                task.didFinish()
+            case let .failure(error):
+                task.didFailWithError(error)
             }
         }
-        return URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
+        pending.remove(ObjectIdentifier(task))
+    }
+
+    nonisolated static func readResource(_ url: URL, root: URL) throws -> (Data, String) {
+        guard url.scheme == scheme, url.host == "editor",
+              url.path.hasPrefix("/vs/") else { throw URLError(.badURL) }
+        let directory = root.resolvingSymlinksInPath()
+        let file = directory.appendingPathComponent(String(url.path.dropFirst(4))).resolvingSymlinksInPath()
+        guard file.path.hasPrefix(directory.path + "/"), ["js", "css"].contains(file.pathExtension)
+        else { throw URLError(.noPermissionsToReadFile) }
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
+        guard file.pathExtension == "js" else { return (data, "text/css") }
+        guard file.lastPathComponent != "loader.js", !url.path.hasPrefix("/vs/assets/") else {
+            return (data, "text/javascript")
+        }
+
+        // The minified CSS and YAML modules both declare a global `m`. An AMD
+        // factory can run after another script has replaced its helper.
+        var module = Data("(function () {\n".utf8)
+        module.reserveCapacity(data.count + 64)
+        module.append(data)
+        module.append(contentsOf: "\n}).call(globalThis);".utf8)
+        return (module, "text/javascript")
     }
 
     private static func candidateBaseURLs() -> [URL] {

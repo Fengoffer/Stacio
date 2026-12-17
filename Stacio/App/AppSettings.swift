@@ -1016,6 +1016,9 @@ public final class AppSettingsStore: AIProviderSettingsStoring {
 
     private let defaults: UserDefaults
     private let aiProviderIDGenerator: () -> UUID
+    // Guarded by aiProviderSettingsLock. Consult UserDefaults on every read
+    // so imports, other store instances and external writes are visible.
+    private var cachedProviderSettings: (data: Data, envelope: AIProviderSettingsEnvelope)?
 
     public init(
         defaults: UserDefaults = .standard,
@@ -1090,7 +1093,7 @@ public final class AppSettingsStore: AIProviderSettingsStoring {
         let deviceMetricsAlertConsecutiveRefreshCount = defaults.object(forKey: Key.deviceMetricsAlertConsecutiveRefreshCount) as? Int ?? 2
         let diagnosticsAuditExportLimit = defaults.object(forKey: Key.diagnosticsAuditExportLimit) as? Int ?? 20
         let diagnosticsAppLogLineLimit = defaults.object(forKey: Key.diagnosticsAppLogLineLimit) as? Int ?? 200
-        return AppSettings(
+        var settings = AppSettings(
             terminalFontSize: min(max(fontSize, 9), 28),
             terminalFontFamily: TerminalFontFamilyPreference(rawValue: rawFontFamily) ?? .sfMono,
             terminalCustomFontName: terminalCustomFontName,
@@ -1131,7 +1134,6 @@ public final class AppSettingsStore: AIProviderSettingsStoring {
             terminalCursorShape: TerminalCursorShapePreference(rawValue: rawCursorShape) ?? .block,
             terminalCursorBlinkEnabled: defaults.object(forKey: Key.terminalCursorBlinkEnabled) as? Bool ?? true,
             customTerminalTheme: customTheme,
-            aiProviderSettings: aiProviderSettings,
             aiReasoningEffort: AIReasoningEffortPreference(rawValue: rawReasoningEffort) ?? .medium,
             aiIncludeRecentTerminalTranscript: defaults.object(forKey: Key.aiIncludeRecentTerminalTranscript) as? Bool ?? true,
             aiContextCharacterLimit: contextCharacterLimit,
@@ -1166,6 +1168,10 @@ public final class AppSettingsStore: AIProviderSettingsStoring {
             ohmyzshPlugins: defaults.stringArray(forKey: Key.ohmyzshPlugins) ?? ["git"],
             ohmyzshExtraZshrcLines: defaults.string(forKey: Key.ohmyzshExtraZshrcLines)
         )
+        // loadAIProviderSettings already normalized this snapshot. Avoid a
+        // second pass over every model in the public configuration initializer.
+        settings.aiProviderSettings = aiProviderSettings
+        return settings
     }
 
     public func loadAIProviderSettings() throws -> AIProviderSettingsEnvelope {
@@ -1174,24 +1180,32 @@ public final class AppSettingsStore: AIProviderSettingsStoring {
             didPersistMigration: Bool
         ) in
             if let data = defaults.data(forKey: Self.aiProviderSettingsDefaultsKey) {
+                if let cachedProviderSettings, cachedProviderSettings.data == data {
+                    return (cachedProviderSettings.envelope, false)
+                }
+                cachedProviderSettings = nil
                 let decoder = JSONDecoder()
                 let header = try decoder.decode(AIProviderSettingsVersionHeader.self, from: data)
                 guard header.formatVersion == AIProviderSettingsEnvelope.currentFormatVersion else {
                     throw AIProviderSettingsStoreError.unsupportedVersion(header.formatVersion)
                 }
                 let decoded = try decoder.decode(AIProviderSettingsEnvelope.self, from: data)
-                let normalized = AIProviderSettingsNormalizer.normalized(decoded)
-                let migrated = migrateMissingModelCapabilitiesIfNeeded(
-                    normalized,
-                    rawEnvelopeData: data
-                )
+                // Match raw rows before normalization can drop duplicate models or providers.
+                let migration = migrateMissingModelCapabilitiesIfNeeded(decoded, rawEnvelopeData: data)
+                let migrated = AIProviderSettingsNormalizer.normalized(migration.envelope)
                 if migrated != decoded {
                     try persistAIProviderSettings(migrated)
                     return (migrated, true)
                 }
-                return (normalized, false)
+                // Missing capability rows also depend on legacy defaults, even
+                // if the current fallback happens to equal the decoded value.
+                if !migration.usedLegacyDefaults && data.count <= 512 * 1024 {
+                    cachedProviderSettings = (data, migrated)
+                }
+                return (migrated, false)
             }
 
+            cachedProviderSettings = nil
             let migrated = migrateLegacyAIProviderSettings()
             try persistAIProviderSettings(migrated)
             return (migrated, true)
@@ -1215,6 +1229,7 @@ public final class AppSettingsStore: AIProviderSettingsStoring {
         }
         let normalized = AIProviderSettingsNormalizer.normalized(envelope)
         let data = try JSONEncoder().encode(normalized)
+        cachedProviderSettings = nil
         defaults.set(data, forKey: Self.aiProviderSettingsDefaultsKey)
         guard defaults.data(forKey: Self.aiProviderSettingsDefaultsKey) == data else {
             throw AIProviderSettingsStoreError.writeVerificationFailed
@@ -1272,50 +1287,31 @@ public final class AppSettingsStore: AIProviderSettingsStoring {
     private func migrateMissingModelCapabilitiesIfNeeded(
         _ envelope: AIProviderSettingsEnvelope,
         rawEnvelopeData: Data
-    ) -> AIProviderSettingsEnvelope {
-        guard envelopeContainsModelsWithoutCapabilities(rawEnvelopeData) else {
-            return envelope
-        }
-        let legacyReasoningEffort = AIReasoningEffortPreference(
-            rawValue: defaults.string(forKey: Key.aiReasoningEffort)
-                ?? AIReasoningEffortPreference.medium.rawValue
-        )
-        let legacyContextCharacterLimit = defaults.object(
-            forKey: Key.aiContextCharacterLimit
-        ) as? Int ?? AIModelCapabilityConfiguration.defaultContextCharacterLimit
-        var migrated = envelope
-        for providerIndex in migrated.aiProviders.indices {
-            for modelIndex in migrated.aiProviders[providerIndex].models.indices {
-                var model = migrated.aiProviders[providerIndex].models[modelIndex]
-                guard model.capabilities.contextCharacterLimitSource == .unknown,
-                      model.capabilities.contextCharacterLimit == nil,
-                      model.capabilities.reasoningEffortSource == .unknown,
-                      model.capabilities.reasoningEffort == nil
-                else {
-                    continue
-                }
-                model.capabilities = legacyCapabilities(
-                    reasoningEffort: legacyReasoningEffort,
-                    contextCharacterLimit: legacyContextCharacterLimit
-                )
-                migrated.aiProviders[providerIndex].models[modelIndex] = model
-            }
-        }
-        return AIProviderSettingsNormalizer.normalized(migrated)
-    }
+    ) -> (envelope: AIProviderSettingsEnvelope, usedLegacyDefaults: Bool) {
+        guard let root = try? JSONSerialization.jsonObject(with: rawEnvelopeData) as? [String: Any],
+              let providers = root["aiProviders"] as? [[String: Any]],
+              providers.count == envelope.aiProviders.count
+        else { return (envelope, false) }
 
-    private func envelopeContainsModelsWithoutCapabilities(_ data: Data) -> Bool {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let providers = root["aiProviders"] as? [[String: Any]]
-        else {
-            return false
-        }
-        return providers.contains { provider in
-            guard let models = provider["models"] as? [[String: Any]] else {
-                return false
+        lazy var legacy = legacyCapabilities(
+            reasoningEffort: AIReasoningEffortPreference(
+                rawValue: defaults.string(forKey: Key.aiReasoningEffort) ?? AIReasoningEffortPreference.medium.rawValue
+            ),
+            contextCharacterLimit: defaults.object(forKey: Key.aiContextCharacterLimit) as? Int
+                ?? AIModelCapabilityConfiguration.defaultContextCharacterLimit
+        )
+        var migrated = envelope
+        var usedLegacyDefaults = false
+        for (providerIndex, provider) in providers.enumerated() {
+            guard let models = provider["models"] as? [[String: Any]],
+                  models.count == migrated.aiProviders[providerIndex].models.count
+            else { continue }
+            for (index, row) in models.enumerated() where row["capabilities"] == nil || row["capabilities"] is NSNull {
+                usedLegacyDefaults = true
+                migrated.aiProviders[providerIndex].models[index].capabilities = legacy
             }
-            return models.contains { $0["capabilities"] == nil }
         }
+        return (migrated, usedLegacyDefaults)
     }
 
     public func update(_ mutate: (inout AppSettings) -> Void) {

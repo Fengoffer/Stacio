@@ -475,7 +475,8 @@ enum L10n {
         static let aiIncludeRecentTerminalTranscript = "附带最近终端输出"
         static let aiContextCharacterLimit = "上下文字符上限"
         static let aiContextHelp = "终端输出会先脱敏，再按所选范围加入当前请求。模型容量和推理强度在模型页配置。"
-        static let aiExecutionHelp = "内置助手在对话框选中的终端执行命令。关闭自动审批/执行后，每条命令都需人工确认；开启后仍按对话权限和目标终端策略审批。"
+        static let fullAccessHelp = "完全权限自动执行常规运维命令，风险较高或无法判断的操作会请求批准"
+        static let aiExecutionHelp = "普通对话遵循全局审批设置、对话权限和目标终端策略。" + fullAccessHelp + "。会话禁用 AI、命令卡片和禁止模式仍生效。"
         static let aiSessionGroupTitle = "会话与输入"
         static let aiSessionGroupDescription = "控制排查会话恢复方式和输入框的发送按键。"
         static let aiRestoreLastConversation = "恢复上次排查会话"
@@ -1374,9 +1375,9 @@ enum L10n {
 
     enum Tunnels {
         static let title = "隧道"
-        static let engine = "内置 SSH 隧道"
+        static let engine = "端口转发与远程桌面"
         static let empty = "暂无隧道"
-        static let table = "SSH 隧道"
+        static let table = "全局隧道列表"
         static let add = "新建隧道"
         static let edit = "编辑隧道"
         static let delete = "删除隧道"
@@ -1388,7 +1389,7 @@ enum L10n {
         static let deleteOneTitle = "删除隧道？"
         static let deleteManyTitle = "删除隧道？"
         static let deleteOneMessage = "保存的隧道配置将被移除。"
-        static let missingLiveSessionContext = "需要先打开一个 SSH 或 SCP 会话，再启动隧道。"
+        static let missingLiveSessionContext = "请在隧道设置中选择已保存的 SSH 会话，或先打开一个 SSH 会话。"
         static let quitWithRunningTitle = "仍有隧道在运行"
         static let quitWithRunningConfirm = "退出并停止"
         static func quitWithRunningMessage(count: Int) -> String {
@@ -1638,6 +1639,9 @@ enum L10n {
 
     enum Import {
         static let chooseFile = "选择要导入的会话文件。"
+        static let xterminalClipboardSource = "XTerminal 剪贴板"
+        static let clipboardEmpty = "剪贴板中没有文本。请先在 XTerminal 中导出会话，再选择 XTerminal 导入。"
+        static let xterminalClipboardInvalid = "剪贴板中没有可导入的 XTerminal 会话。请在 XTerminal 中重新导出密码认证会话，再重试导入。"
         static let sourceTitle = "导入配置"
         static let sourceMessage = "请选择要导入的配置来源"
         static let chooseSourceAction = "选择文件"

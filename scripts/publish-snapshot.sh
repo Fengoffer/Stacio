@@ -17,6 +17,7 @@
 # -推送前必须通过边界检查与验证
 
 set -euo pipefail
+export GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -47,17 +48,23 @@ say "[1/5]前置校验"
 
 CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 if [[ "$CURRENT_BRANCH" != "$WORK_BRANCH" ]]; then
- fail "当前在 $CURRENT_BRANCH，必须先切到 $WORK_BRANCH"
+ fail "当前在 ${CURRENT_BRANCH}，必须先切到 $WORK_BRANCH"
 fi
 
-if [[ -n "$(git status --porcelain)" ]]; then
- fail "工作区有未提交改动，先提交再发布"
-fi
+[[ "$WORK_BRANCH" != "$RELEASE_BRANCH" ]] || fail "工作分支和发布分支必须独立"
+WORK_COMMIT="$(git rev-parse HEAD)"
+verify_work_source() {
+ local changes
+ changes="$(git status --porcelain=v1 --untracked-files=all)" || fail "无法读取工作区状态"
+ [[ -z "$changes" ]] || fail "工作区有未提交改动，先提交再发布"
+ [[ "$(git rev-parse --abbrev-ref HEAD)" == "$WORK_BRANCH" && "$(git rev-parse HEAD)" == "$WORK_COMMIT" ]] || \
+  fail "工作分支或提交已变化，请重新验证"
+ python3 scripts/verify-source-checkout.py --root "$ROOT_DIR" --expected-root "$HOME/Documents/Stacio" >/dev/null || \
+  fail "源码目录或文件内容校验失败"
+}
+verify_work_source
 
-if ! python3 scripts/verify-public-repo-boundary.py >/dev/null 2>&1; then
- python3 scripts/verify-public-repo-boundary.py >&2 || true
- fail "公开仓库边界检查未通过"
-fi
+python3 scripts/verify-public-repo-boundary.py --ref "$WORK_COMMIT" || fail "公开仓库边界检查未通过"
 
 if [[ "$RUN_FULL" == "1" ]]; then
  say "运行完整验证（含全部测试）……"
@@ -68,11 +75,14 @@ else
 fi
 say " OK:工作区干净、边界通过、验证通过"
 
-git rev-parse --verify "$RELEASE_BRANCH" >/dev/null 2>&1 || \
- fail "发布分支 $RELEASE_BRANCH不存在"
-
-WORK_TREE="$(git rev-parse "$WORK_BRANCH^{tree}")"
-RELEASE_TREE="$(git rev-parse "$RELEASE_BRANCH^{tree}")"
+verify_work_source
+RELEASE_REF="refs/heads/$RELEASE_BRANCH"
+RELEASE_COMMIT="$(git rev-parse --verify "$RELEASE_REF^{commit}")" || \
+ fail "发布分支 $RELEASE_BRANCH 不存在"
+python3 scripts/verify-public-repo-boundary.py --ref "$RELEASE_COMMIT" --history || \
+ fail "发布历史未通过公开仓库边界检查，请检查发布分支"
+WORK_TREE="$(git rev-parse "$WORK_COMMIT^{tree}")"
+RELEASE_TREE="$(git rev-parse "$RELEASE_COMMIT^{tree}")"
 
 say ""
 if [[ "$WORK_TREE" == "$RELEASE_TREE" ]]; then
@@ -80,8 +90,12 @@ if [[ "$WORK_TREE" == "$RELEASE_TREE" ]]; then
  SYNCED=0
 else
  say "[2/5]需要同步"
- DIFF_COUNT="$(git diff --name-only "$RELEASE_BRANCH" "$WORK_BRANCH" | wc -l | tr -d ' ')"
+ DIFF_COUNT="$(git diff --name-only "$RELEASE_COMMIT" "$WORK_COMMIT" | wc -l | tr -d ' ')"
  say "差异文件数：$DIFF_COUNT"
+ WORKTREES="$(git worktree list --porcelain)" || fail "无法读取工作树列表"
+ if grep -Fx "branch $RELEASE_REF" <<<"$WORKTREES" >/dev/null; then
+  fail "发布分支正在其他工作树中使用"
+ fi
  SYNCED=1
 fi
 say ""
@@ -93,45 +107,25 @@ if [[ "$DRY_RUN" == "1" ]]; then
  exit 0
 fi
 
-# ----3.同步树 ----
+# 直接复用已校验的树，保留独立发布历史，不切换工作区或逐个复制文件。
 if [[ "$SYNCED" == "1" ]]; then
  say "[3/5]同步树到发布分支"
- git checkout "$RELEASE_BRANCH" >/dev/null
-
- #用工作分支内容覆盖发布线
- git checkout "$WORK_BRANCH" -- . >/dev/null 2>&1 || true
-
- #删除发布线有、工作分支没有的文件
- DELETED="$(git diff --name-only --diff-filter=D "$WORK_BRANCH" HEAD || true)"
- if [[ -n "$DELETED" ]]; then
- printf '%s\n' "$DELETED" | while IFS= read -r f; do
- [[ -n "$f" ]] || continue
- git rm -q --cached "$f" >/dev/null 2>&1 || true
- rm -f "$f"
- done
- fi
-
- if git diff --quiet HEAD && [[ -z "$(git status --porcelain)" ]]; then
- say "无实际变化"
- else
- git add -A >/dev/null
- SUBJECT="$(git log -1 --format='%s' "$WORK_BRANCH")"
- git commit -q -m "release: sync snapshot from $WORK_BRANCH" \
- -m "同步内容：$SUBJECT"
- say "已提交同步"
- fi
+ SUBJECT="$(git log -1 --format='%s' "$WORK_COMMIT")"
+ SNAPSHOT="$(git commit-tree "$WORK_TREE" -p "$RELEASE_COMMIT" \
+  -m "release: sync snapshot from $WORK_BRANCH" -m "同步内容：$SUBJECT")"
+ git update-ref -m "release: sync snapshot" "$RELEASE_REF" "$SNAPSHOT" "$RELEASE_COMMIT" || \
+  fail "发布分支已变化，已取消推送"
+ RELEASE_COMMIT="$SNAPSHOT"
 else
  say "[3/5]无需同步"
 fi
 say ""
 
-# ----4.树一致性强制校验 ----
 say "[4/5]验证树一致性"
-RELEASE_TREE_AFTER="$(git rev-parse "$RELEASE_BRANCH^{tree}")"
-if [[ "$RELEASE_TREE_AFTER" != "$WORK_TREE" ]]; then
- git checkout "$WORK_BRANCH" >/dev/null
- fail "发布分支树(${RELEASE_TREE_AFTER})与工作分支树(${WORK_TREE})不一致，已取消推送"
-fi
+RELEASE_TREE_AFTER="$(git rev-parse "$RELEASE_COMMIT^{tree}")"
+[[ "$RELEASE_TREE_AFTER" == "$WORK_TREE" ]] || fail "发布快照与工作分支文件树不一致，已取消推送"
+[[ "$(git rev-parse "$RELEASE_REF")" == "$RELEASE_COMMIT" ]] || fail "发布分支已变化，已取消推送"
+verify_work_source
 say " OK:树一致（${RELEASE_TREE_AFTER}）"
 say ""
 
@@ -140,14 +134,13 @@ say "[5/5]推送到公开仓库"
 PUSHED=0
 for remote in gitee origin; do
  say "推送 $remote ……"
- if GIT_TERMINAL_PROMPT=0 git push "$remote" "HEAD:refs/heads/main" 2>&1 | grep -E -- "->|up-to-date" | sed 's/^/ /'; then
+ if GIT_TERMINAL_PROMPT=0 git push "$remote" "$RELEASE_COMMIT:refs/heads/main"; then
  PUSHED=$((PUSHED +1))
  else
- say " WARN: $remote推送失败（网络？），稍后重试：git push $remote HEAD:main"
+ say " WARN: ${remote} 推送失败，请检查远端后重新运行发布脚本"
  fi
 done
 
-git checkout "$WORK_BRANCH" >/dev/null
 say ""
 say "当前分支：$(git rev-parse --abbrev-ref HEAD)"
 if [[ "$PUSHED" -eq 2 ]]; then

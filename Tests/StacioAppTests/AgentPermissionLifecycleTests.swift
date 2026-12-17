@@ -18,6 +18,106 @@ final class AgentPermissionLifecycleTests: XCTestCase {
         try await checkPermissionTooltip(after: .failed)
     }
 
+    func testBudgetSummaryRetryKeepsReasonAndRestoresEarlyEndLabel() async throws {
+        try await checkBudgetSummaryRetry(firstDelta: #"{"content":"Invalid answer<|DSML|tool_calls>"}"#)
+    }
+
+    func testBudgetSummaryRefusesToolCallsAndDoesNotRestoreTheirProse() async throws {
+        try await checkBudgetSummaryRetry(firstDelta: "{}", invalidFinalCall: true)
+    }
+
+    private func checkBudgetSummaryRetry(firstDelta: String, invalidFinalCall: Bool = false) async throws {
+        let server = try PermissionLifecycleServer()
+        server.start()
+        defer { server.stop() }
+        await fulfillment(of: [server.ready], timeout: 5)
+        let (session, store) = try makeSession(server: server, limit: 12_000)
+        let settled = expectation(description: "summary received")
+        defer { session.onChange = nil; session.stop() }
+        session.onChange = { change in
+            if case .phase = change, !session.isRunning { settled.fulfill() }
+        }
+        session.updateDraft("Summarize the available sessions.")
+        session.send()
+        await fulfillment(of: [server.requested], timeout: 5)
+        let first = try XCTUnwrap(server.body["messages"] as? [[String: Any]])
+        let reasoning = 12_000 - first.reduce(0) { $0 + AgentSession.historyCost($1) } - 480
+        XCTAssertNotNil(server.body["tools"])
+        let summary = expectation(description: "budget summary")
+        let retry = expectation(description: "summary retry")
+        let call = #"{"reasoning_content":"\#(String(repeating: "x", count: max(0, reasoning)))","tool_calls":[{"id":"t1","function":{"name":"list_terminals","arguments":"{}"}}]}"#
+        server.respond(succeeding: true, delta: call, next: summary)
+        for request in [summary, retry] {
+            await fulfillment(of: [request], timeout: 5)
+            let body = server.body
+            let messages = try XCTUnwrap(body["messages"] as? [[String: Any]])
+            XCTAssertNil(body["tools"])
+            XCTAssertNil(body["tool_choice"])
+            XCTAssertTrue((messages.first?["content"] as? String)?.contains("请求预算不足") == true)
+            XCTAssertEqual(messages.last?["tool_call_id"] as? String, "t1")
+            XCTAssertNil(messages.last?[AgentRequestBudget.statusKey])
+            if request === summary { server.respond(succeeding: true, delta: firstDelta, next: retry) }
+            else if invalidFinalCall {
+                server.respond(succeeding: true, delta: #"{"content":"Invalid answer","tool_calls":[{"id":"t2","function":{"name":"list_terminals","arguments":"{}"}}]}"#)
+            }
+            else { server.respond(succeeding: true) }
+        }
+        await fulfillment(of: [settled], timeout: 5)
+        let saved = try XCTUnwrap(store.load(id: session.active.id))
+        XCTAssertEqual(saved.items.compactMap { $0.tool?.id }, ["t1"])
+        XCTAssertFalse(saved.items.contains { !$0.aborted && $0.text.contains("Invalid answer") })
+        session.startNewConversation()
+        session.select(saved)
+        let restored = try session.buildWireRequest(mode: .summary).messages
+        let answers = restored.filter { $0["role"] as? String == "assistant" }.compactMap { $0["content"] as? String }
+        XCTAssertFalse(answers.contains { $0.contains("Invalid answer") })
+        if invalidFinalCall {
+            XCTAssertEqual(saved.phase, .failed)
+            XCTAssertTrue(saved.items.last?.text.contains("该步骤未执行") == true)
+            return
+        }
+        XCTAssertTrue(answers.last?.contains("请求预算不足") == true)
+        XCTAssertEqual(session.active.phase, .interrupted)
+        XCTAssertEqual(session.active.items.last?.text, "Done.")
+        XCTAssertEqual(session.active.items.last?.endedForBudget, true)
+        XCTAssertEqual(saved.phase, .interrupted)
+        let transcript = AgentTranscriptView()
+        func labels(_ view: NSView) -> [String] {
+            if let label = view as? NSTextField, !label.isHidden { return [label.stringValue] }
+            return view.subviews.flatMap { labels($0) }
+        }
+        for items in [saved.items, saved.items + [AgentItem(kind: .user, text: "Next")]] {
+            transcript.reload(items: items, completed: false)
+            XCTAssertTrue(labels(transcript).contains("请求预算不足，本轮已提前结束"))
+            XCTAssertFalse(labels(transcript).contains("任务已完成"))
+        }
+    }
+
+    private func makeSession(server: PermissionLifecycleServer, limit: Int? = nil) throws -> (AgentSession, AgentStore) {
+        let port = try XCTUnwrap(server.port)
+        let suite = "StacioPermissionLifecycle.\(UUID())"
+        let providerDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let providerSettings = AppSettingsStore(defaults: providerDefaults)
+        let providerID = UUID()
+        let model = AIProviderModelConfiguration(id: "permission-test", isEnabled: true,
+            isManual: true, wasReturnedByLatestCatalog: false, capabilities: .init(contextCharacterLimit: limit))
+        let provider = AIProviderConfiguration(id: providerID, profile: .openAICompatible,
+            displayName: "Permission test", baseURL: "http://127.0.0.1:\(port)/v1",
+            models: [model], defaultModelID: model.id, compatibilityProtocol: .chatCompletions,
+            maxRetryCount: 0, requestTimeoutSeconds: 30, userAgent: "Stacio", isEnabled: true,
+            lastVerifiedAt: nil, lastModelSyncAt: nil)
+        try providerSettings.saveAIProviderSettings(.init(aiProviders: [provider], defaultAIProviderID: providerID))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let store = AgentStore(rootDirectory: root, saveDebounce: 0)
+        let session = AgentSession(store: store,
+            providerResolver: AgentProviderResolver(settingsStore: providerSettings, keyStore: PermissionLifecycleKeyStore()),
+            executorResolver: PermissionLifecycleInertResolver())
+        session.setPermissionMode(.dangerFullAccess)
+        return (session, store)
+    }
+
     private func checkPermissionTooltip(after phase: AgentPhase) async throws {
         // Override only this process's settings; never persist changes to the user's policy.
         let defaults = UserDefaults.standard
@@ -32,26 +132,7 @@ final class AgentPermissionLifecycleTests: XCTestCase {
         server.start()
         defer { server.stop() }
         await fulfillment(of: [server.ready], timeout: 5)
-        let port = try XCTUnwrap(server.port)
-        let suite = "StacioPermissionLifecycle.\(UUID())"
-        let providerDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { providerDefaults.removePersistentDomain(forName: suite) }
-        let providerSettings = AppSettingsStore(defaults: providerDefaults)
-        let providerID = UUID()
-        let model = AIProviderModelConfiguration(id: "permission-test", isEnabled: true,
-            isManual: true, wasReturnedByLatestCatalog: false)
-        let provider = AIProviderConfiguration(id: providerID, profile: .openAICompatible,
-            displayName: "Permission test", baseURL: "http://127.0.0.1:\(port)/v1",
-            models: [model], defaultModelID: model.id, compatibilityProtocol: .chatCompletions,
-            maxRetryCount: 0, requestTimeoutSeconds: 30, userAgent: "Stacio", isEnabled: true,
-            lastVerifiedAt: nil, lastModelSyncAt: nil)
-        try providerSettings.saveAIProviderSettings(.init(aiProviders: [provider], defaultAIProviderID: providerID))
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let session = AgentSession(store: AgentStore(rootDirectory: root, saveDebounce: 0),
-            providerResolver: AgentProviderResolver(settingsStore: providerSettings, keyStore: PermissionLifecycleKeyStore()),
-            executorResolver: PermissionLifecycleInertResolver())
-        session.setPermissionMode(.dangerFullAccess)
+        let (session, _) = try makeSession(server: server)
         let panel = AgentPanelViewController(session: session)
         func findButton(_ view: NSView) -> NSButton? {
             if view.accessibilityIdentifier() == "Stacio.Agent.permission" { return view as? NSButton }
@@ -97,9 +178,9 @@ final class AgentPermissionLifecycleTests: XCTestCase {
         XCTAssertFalse(session.isRunning)
         XCTAssertEqual(session.active.phase, phase)
         XCTAssertTrue(button.isEnabled)
-        XCTAssertEqual(button.title, AgentPermissionMode.dangerFullAccess.label)
+        XCTAssertEqual(button.title, "完全权限")
         XCTAssertEqual(session.permissionPreferences.agentConfirmationPolicy, .requireEveryCommand)
-        XCTAssertTrue(button.toolTip?.contains("全局策略要求逐条确认，包括完全权限对话") == true,
+        XCTAssertTrue(button.toolTip?.contains("完全权限自动执行常规运维命令，风险较高或无法判断的操作会请求批准") == true,
                       "Settled turn must describe the latest global policy: \(button.toolTip ?? "nil")")
         XCTAssertFalse(button.toolTip?.contains("当前任务结束后可更改权限") == true)
         withExtendedLifetime(panel) {}
@@ -118,10 +199,15 @@ private final class PermissionLifecycleKeyStore: AIApiKeyStoring {
     func deleteAPIKey(for providerID: UUID) throws {}
 }
 
-/// Hold a real model request until the test has changed the global policy.
+/// Hold each loopback model request until the test supplies its next streaming response.
 private final class PermissionLifecycleServer {
     let ready = XCTestExpectation(description: "local model fixture is ready")
     let requested = XCTestExpectation(description: "model request is in flight")
+    private var nextRequest: XCTestExpectation?
+    private var requestBody = Data()
+    var body: [String: Any] {
+        (try? JSONSerialization.jsonObject(with: queue.sync { requestBody }) as? [String: Any]) ?? [:]
+    }
     private let listener: NWListener
     private let queue = DispatchQueue(label: "StacioTests.PermissionLifecycle")
     private var connection: NWConnection?
@@ -164,7 +250,8 @@ private final class PermissionLifecycleServer {
                     .first { $0.lowercased().hasPrefix("content-length:") }
                     .flatMap { Int($0.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) } ?? 0
                 if self.requestData.count >= boundary.upperBound + length {
-                    self.requested.fulfill()
+                    self.requestBody = self.requestData.subdata(in: boundary.upperBound..<(boundary.upperBound + length))
+                    (self.nextRequest ?? self.requested).fulfill()
                     return
                 }
             }
@@ -172,11 +259,14 @@ private final class PermissionLifecycleServer {
         }
     }
 
-    func respond(succeeding: Bool) {
+    func respond(succeeding: Bool, delta: String = #"{"content":"Done."}"#, next: XCTestExpectation? = nil) {
         queue.async {
             guard let connection = self.connection else { return }
+            self.connection = nil
+            self.requestData = Data()
+            self.nextRequest = next
             let body = succeeding
-                ? "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\ndata: [DONE]\n\n"
+                ? "data: {\"choices\":[{\"delta\":\(delta)}]}\n\ndata: [DONE]\n\n"
                 : #"{"error":{"message":"Simulated provider failure"}}"#
             let status = succeeding ? "200 OK" : "500 Internal Server Error"
             let response = "HTTP/1.1 \(status)\r\nContent-Type: text/event-stream\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"

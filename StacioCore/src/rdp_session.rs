@@ -5,11 +5,55 @@
 //! a UniFFI callback interface, so the desktop can be embedded as an inline
 //! tab / detachable window just like the SSH terminal.
 
+#[cfg(feature = "rdpdr")]
+mod drive;
+mod file_clipboard;
+impl From<UsbChangeError> for RdpRedirectError {
+    fn from(value: UsbChangeError) -> Self {
+        match value {
+            UsbChangeError::Unavailable => Self::UsbUnavailable,
+            UsbChangeError::Missing => Self::UsbMissing,
+            UsbChangeError::Busy => Self::UsbBusy,
+            UsbChangeError::Closed => Self::UsbClosed,
+            UsbChangeError::Pending => Self::Pending,
+            UsbChangeError::Timeout => Self::Timeout,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, thiserror::Error, uniffi::Error, PartialEq, Eq)]
+pub enum RdpRedirectError {
+    #[error("RDP session closed")]
+    Disconnected,
+    #[error("Local directory is not accessible")]
+    LocalAccess,
+    #[error("Drive redirection is not available")]
+    DriveUnavailable,
+    #[error("Windows rejected the drive")]
+    DriveRejected,
+    #[error("USB redirection is not available")]
+    UsbUnavailable,
+    #[error("USB redirection requires a verified certificate")]
+    Certificate,
+    #[error("USB device was removed or could not be identified")]
+    UsbMissing,
+    #[error("USB device could not be opened")]
+    UsbBusy,
+    #[error("USB channel closed")]
+    UsbClosed,
+    #[error("Waiting for the server")]
+    Pending,
+    #[error("No response from the server")]
+    Timeout,
+}
+
+use file_clipboard::{FileClipboard, RdpFilePasteError};
+#[cfg(feature = "rdpdr")]
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpOutputEvent};
+use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpOutputEvent, TlsFailure};
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
 use ironrdp_cliprdr::pdu::{
     ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
@@ -20,13 +64,15 @@ use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::rdp::client_info::PerformanceFlags;
+use ironrdp_rdpeusb_native::{LiveUsb, UsbChangeError, UsbDeviceMatch, UsbRedirectionConfig};
 use smallvec::SmallVec;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
+use crate::domain::session::MAX_RDP_DIMENSION as MAX_DESKTOP_DIMENSION;
+
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_POINTER_RGBA_BYTES: usize = 4 * 1024 * 1024;
-const MAX_DESKTOP_DIMENSION: u32 = 8_192;
 const MAX_DESKTOP_FRAME_BYTES: usize =
     MAX_DESKTOP_DIMENSION as usize * MAX_DESKTOP_DIMENSION as usize * 4;
 
@@ -35,6 +81,60 @@ pub enum RdpSecurityMode {
     Nla,
     Tls,
     Rdp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RdpCertificateIssue {
+    UnknownIssuer,
+    NameMismatch,
+    Changed,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct RdpUsbSelection {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub serial: String,
+}
+
+fn usb_policy(
+    devices: Vec<RdpUsbSelection>,
+    ignore_certificate: bool,
+) -> Result<UsbRedirectionConfig, &'static str> {
+    if devices.is_empty() {
+        return Ok(UsbRedirectionConfig::default());
+    }
+    if ignore_certificate {
+        return Err("USB 重定向需要验证远程桌面服务器证书");
+    }
+    if devices.len() > 32
+        || devices.iter().any(|device| {
+            device.vendor_id == 0
+                || device.product_id == 0
+                || device.serial.trim().is_empty()
+                || device.serial.len() > 512
+                || device.serial.chars().any(char::is_control)
+        })
+    {
+        return Err("USB 选择无效：请选择具有唯一序列号的设备");
+    }
+    // Match the selected device, never every device of that model or a reused
+    // USB address. No device is offered implicitly or because of a wildcard.
+    let mut ids = std::collections::BTreeMap::new();
+    for device in devices {
+        let id = format!(
+            r"USB\VID_{:04X}&PID_{:04X}\{}",
+            device.vendor_id, device.product_id, device.serial
+        );
+        ids.insert(id.to_ascii_uppercase(), id);
+    }
+    // The native manager checks uniqueness at claim time. Re-enumerating
+    // retained devices here can fail after they have been claimed, preventing
+    // even the removal of another device from the same selection.
+    Ok(UsbRedirectionConfig {
+        devices: ids.into_values().map(UsbDeviceMatch::InstanceId).collect(),
+        ..UsbRedirectionConfig::default()
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -76,6 +176,8 @@ struct RdpTransportProfile {
 struct ValidatedDrive {
     name: String,
     local_path: PathBuf,
+    #[cfg(feature = "rdpdr")]
+    identity: (u64, u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +255,9 @@ pub trait RdpSessionDelegate: Send + Sync {
     fn on_clipboard(&self, text: String);
     /// Server-measured network RTT reported through RDP Network Auto-Detect.
     fn on_network_status(&self, rtt_ms: u32, mode: String);
+    /// This dial ended before authentication. Only an explicit decision may
+    /// start a fresh connection with this certificate's SHA-256 pin.
+    fn on_certificate_required(&self, issue: RdpCertificateIssue, sha256: Vec<u8>);
     /// The session ended (gracefully or via error). `reason` is user-facing.
     fn on_disconnected(&self, reason: String);
 }
@@ -160,8 +265,13 @@ pub trait RdpSessionDelegate: Send + Sync {
 /// UniFFI object wrapping a live IronRDP client task.
 #[derive(uniffi::Object)]
 pub struct RdpSession {
+    loopback_port: Option<u16>,
+    desktop_forward_id: Option<String>,
     input: Arc<Mutex<Option<mpsc::UnboundedSender<RdpInputEvent>>>>,
-    clipboard_text: Arc<Mutex<Option<String>>>,
+    clipboard_bridge: Mutex<Option<ClipboardMessageBridge>>,
+    #[cfg(feature = "rdpdr")]
+    drives: Mutex<Option<drive::Drives>>,
+    live_usb: Mutex<Option<LiveUsb>>,
     database: Mutex<Database>,
     transport_profile: Mutex<Option<RdpTransportProfile>>,
     forward_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -190,9 +300,30 @@ fn shared_runtime() -> Arc<Runtime> {
 impl RdpSession {
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
+        Self::create(None, None)
+    }
+
+    #[uniffi::constructor]
+    pub fn via_local_forward(port: u16) -> Arc<Self> {
+        Self::create(Some(port), None)
+    }
+
+    #[uniffi::constructor]
+    pub fn via_desktop_forward(runtime_id: String) -> Arc<Self> {
+        Self::create(None, Some(runtime_id))
+    }
+}
+
+impl RdpSession {
+    fn create(loopback_port: Option<u16>, desktop_forward_id: Option<String>) -> Arc<Self> {
         Arc::new(Self {
+            loopback_port,
+            desktop_forward_id,
             input: Arc::new(Mutex::new(None)),
-            clipboard_text: Arc::new(Mutex::new(None)),
+            clipboard_bridge: Mutex::new(None),
+            #[cfg(feature = "rdpdr")]
+            drives: Mutex::new(None),
+            live_usb: Mutex::new(None),
             database: Mutex::new(Database::new()),
             transport_profile: Mutex::new(None),
             forward_handle: Mutex::new(None),
@@ -201,7 +332,10 @@ impl RdpSession {
             runtime: shared_runtime(),
         })
     }
+}
 
+#[uniffi::export]
+impl RdpSession {
     /// Start the connection. Returns immediately; progress is reported via `delegate`.
     pub fn connect(
         self: Arc<Self>,
@@ -212,14 +346,32 @@ impl RdpSession {
         domain: Option<String>,
         width: u16,
         height: u16,
+        scale_percent: u32,
         quality: u8,
         security: RdpSecurityMode,
         ignore_certificate: bool,
+        certificate_pin: Option<Vec<u8>>,
         drive_name: Option<String>,
         drive_path: Option<String>,
+        usb_devices: Vec<RdpUsbSelection>,
         delegate: Box<dyn RdpSessionDelegate>,
     ) {
         let delegate: Arc<dyn RdpSessionDelegate> = Arc::from(delegate);
+        let pin: Option<[u8; 32]> = match certificate_pin {
+            None => None,
+            Some(bytes) if !ignore_certificate && bytes.len() == 32 => bytes.try_into().ok(),
+            Some(_) => {
+                delegate.on_disconnected("RDP 证书指纹或验证设置无效。".into());
+                return;
+            }
+        };
+        let usb = match usb_policy(usb_devices, ignore_certificate) {
+            Ok(usb) => usb,
+            Err(error) => {
+                delegate.on_disconnected(error.to_owned());
+                return;
+            }
+        };
         let drive = match validate_drive(drive_name, drive_path) {
             Ok(drive) => drive,
             Err(error) => {
@@ -233,12 +385,13 @@ impl RdpSession {
         let clipboard_bridge =
             ClipboardMessageBridge::with_input(clipboard_input.clone(), activity.clone());
         let clipboard = ClipboardChannelConfiguration {
-            state: self.clipboard_text.clone(),
-            bridge: clipboard_bridge,
+            bridge: clipboard_bridge.clone(),
             callback: remote_clipboard_callback(activity.clone(), delegate.clone()),
         };
         let initial_transport_profile = transport_profile_for_quality(quality);
-        let config = match build_config(
+        #[cfg(feature = "rdpdr")]
+        let drive = Some(drive::Drives::new(drive));
+        let mut config = match build_config(
             host,
             port,
             username,
@@ -246,11 +399,12 @@ impl RdpSession {
             domain,
             width,
             height,
+            scale_percent,
             quality,
             security,
             ignore_certificate,
             Some(clipboard),
-            drive,
+            drive.clone(),
         ) {
             Ok(config) => config,
             Err(error) => {
@@ -258,6 +412,42 @@ impl RdpSession {
                 return;
             }
         };
+
+        if let Some(id) = self.desktop_forward_id.as_ref() {
+            match crate::acquire_desktop_forward(id.clone()) {
+                // IronRDP can redial on a graphics profile change. Every dial
+                // checks the original route and owns its lease across TCP connect.
+                Ok(lease) => config.set_loopback_route(move || {
+                    if lease.is_ready() {
+                        Ok(lease.port())
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::NotConnected,
+                            "桌面隧道不可用，请在隧道恢复后重试。",
+                        ))
+                    }
+                }),
+                Err(error) => {
+                    let message = if error == crate::domain::tunnel::TunnelError::InvalidTransition
+                    {
+                        "桌面隧道已停止，请重新启用后连接。"
+                    } else {
+                        "SSH 网关正在重连，请在隧道恢复后重试。"
+                    };
+                    delegate.on_disconnected(message.into());
+                    return;
+                }
+            }
+        } else if let Some(port) = self.loopback_port {
+            config.set_loopback_route(move || Ok(port));
+        }
+        if let Some(pin) = pin {
+            config.set_certificate_pin(pin);
+        }
+        let live_usb = (!ignore_certificate).then(|| LiveUsb::new(usb));
+        if let Some(live) = &live_usb {
+            config.set_live_usb(live.clone());
+        }
 
         // Image events are latest-only and coalesced in ironrdp-client. A
         // small channel bounds in-flight 4K buffers while leaving room for
@@ -272,6 +462,12 @@ impl RdpSession {
         *self.database.lock().unwrap() = Database::new();
         *self.transport_profile.lock().unwrap() = Some(initial_transport_profile);
         *self.input.lock().unwrap() = Some(input_sender);
+        *self.clipboard_bridge.lock().unwrap() = Some(clipboard_bridge);
+        #[cfg(feature = "rdpdr")]
+        {
+            *self.drives.lock().unwrap() = drive;
+        }
+        *self.live_usb.lock().unwrap() = live_usb;
         activity.activate();
         *self.active_connection.lock().unwrap() = Some(activity.clone());
 
@@ -336,6 +532,27 @@ impl RdpSession {
     pub fn set_quality(&self, quality: u8) {
         let profile = transport_profile_for_quality(quality);
         let _lifecycle = self.lifecycle_lock.lock().unwrap();
+        // A network-driven profile change redials the transport, invalidating
+        // open remote files and USB requests. Frame pacing still adapts in Swift.
+        #[cfg(feature = "rdpdr")]
+        if self
+            .drives
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(drive::Drives::in_use)
+        {
+            return;
+        }
+        if self
+            .live_usb
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(LiveUsb::in_use)
+        {
+            return;
+        }
         let mut current = self.transport_profile.lock().unwrap();
         if current.as_ref() == Some(&profile) {
             return;
@@ -389,16 +606,44 @@ impl RdpSession {
             return;
         }
         let _lifecycle = self.lifecycle_lock.lock().unwrap();
-        *self.clipboard_text.lock().unwrap() = Some(text);
-        if let Some(sender) = self.input.lock().unwrap().as_ref() {
-            let _ = sender.send(RdpInputEvent::Clipboard(
-                ClipboardMessage::SendInitiateCopy(unicode_text_formats()),
-            ));
+        if let Some(bridge) = self.clipboard_bridge.lock().unwrap().as_ref() {
+            bridge.files.advertise_text(bridge, Some(text));
         }
     }
 
+    /// Wait for the remote format-list acknowledgement on the caller's worker queue.
+    pub fn prepare_file_paste(&self, paths: Vec<String>) -> Result<u64, RdpFilePasteError> {
+        let bridge = self
+            .clipboard_bridge
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(RdpFilePasteError::Unsupported)?;
+        bridge.files.prepare(&bridge, paths)
+    }
+
+    /// Only the originating, still focused surface may commit this paste.
+    pub fn finish_file_paste(&self, offer: u64, paste: bool) -> bool {
+        let _lifecycle = self.lifecycle_lock.lock().unwrap();
+        let bridge = self.clipboard_bridge.lock().unwrap();
+        let Some(bridge) = bridge.as_ref().filter(|b| b.activity.is_active()) else {
+            return false;
+        };
+        bridge.files.finish(offer, paste, || {
+            let ctrl = Scancode::from_u16(0x1d);
+            let v = Scancode::from_u16(0x2f);
+            let events = self.database.lock().unwrap().apply([
+                Operation::KeyPressed(ctrl),
+                Operation::KeyPressed(v),
+                Operation::KeyReleased(v),
+                Operation::KeyReleased(ctrl),
+            ]);
+            self.dispatch_locked(events);
+        })
+    }
+
     /// Ask the server to resize the desktop (Display Control channel).
-    pub fn request_resize(&self, width: u32, height: u32) {
+    pub fn request_resize(&self, width: u32, height: u32, scale_percent: u32) {
         let Ok((width, height)) = validate_desktop_size(width, height) else {
             return;
         };
@@ -407,10 +652,80 @@ impl RdpSession {
             let _ = sender.send(RdpInputEvent::Resize {
                 width,
                 height,
-                scale_factor: 100,
+                scale_factor: scale_percent.clamp(100, 500),
                 physical_size: None,
             });
         }
+    }
+
+    pub fn set_shared_drive(
+        &self,
+        name: Option<String>,
+        path: Option<String>,
+    ) -> Result<(), RdpRedirectError> {
+        let desired = validate_drive(name, path).map_err(|_| RdpRedirectError::LocalAccess)?;
+        #[cfg(feature = "rdpdr")]
+        {
+            let (drives, sender) = {
+                let _gate = self.lifecycle_lock.lock().unwrap();
+                let sender = self
+                    .input
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or(RdpRedirectError::Disconnected)?;
+                let drives = self
+                    .drives
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or(RdpRedirectError::Disconnected)?;
+                (drives, sender)
+            };
+            drives.change(&sender, desired)
+        }
+        #[cfg(not(feature = "rdpdr"))]
+        {
+            let _ = desired;
+            Err(RdpRedirectError::DriveUnavailable)
+        }
+    }
+
+    pub fn shared_drive(&self) -> Result<Option<String>, RdpRedirectError> {
+        #[cfg(feature = "rdpdr")]
+        {
+            self.drives
+                .lock()
+                .unwrap()
+                .as_ref()
+                .ok_or(RdpRedirectError::Disconnected)?
+                .current()
+        }
+        #[cfg(not(feature = "rdpdr"))]
+        {
+            Err(RdpRedirectError::DriveUnavailable)
+        }
+    }
+
+    pub fn set_usb_devices(&self, devices: Vec<RdpUsbSelection>) -> Result<(), RdpRedirectError> {
+        let live = self
+            .live_usb
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(RdpRedirectError::Certificate)?;
+        let config = usb_policy(devices, false).map_err(|_| RdpRedirectError::UsbMissing)?;
+        live.change(config).map_err(Into::into)
+    }
+
+    pub fn redirected_usb_ids(&self) -> Result<Vec<String>, RdpRedirectError> {
+        let live = self
+            .live_usb
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(RdpRedirectError::Certificate)?;
+        live.current().map_err(Into::into)
     }
 
     /// Terminate the session.
@@ -423,6 +738,12 @@ impl RdpSession {
 
 impl RdpSession {
     fn stop_current_connection_locked(&self) {
+        #[cfg(feature = "rdpdr")]
+        self.drives.lock().unwrap().take();
+        self.live_usb.lock().unwrap().take();
+        if let Some(bridge) = self.clipboard_bridge.lock().unwrap().take() {
+            bridge.files.reset();
+        }
         if let Some(activity) = self.active_connection.lock().unwrap().take() {
             activity.deactivate();
         }
@@ -514,7 +835,7 @@ async fn forward_output_events(
                 );
             }
             RdpOutputEvent::ConnectionFailure(err) => {
-                delegate.on_disconnected(format!("RDP 连接失败：{err}"));
+                report_connection_failure(&err, delegate.as_ref());
             }
             RdpOutputEvent::Terminated(result) => match result {
                 Ok(reason) => delegate.on_disconnected(format!("RDP 会话已结束：{reason:?}")),
@@ -522,6 +843,43 @@ async fn forward_output_events(
             },
         }
     }
+}
+
+fn report_connection_failure(
+    error: &ironrdp_connector::ConnectorError,
+    delegate: &dyn RdpSessionDelegate,
+) {
+    // An SSH desktop forward wraps the connector error in a second error.
+    // Only a typed local TLS error can prompt for trust, never remote text.
+    let mut cause: &(dyn std::error::Error + 'static) = error;
+    loop {
+        if let Some(failure) = cause.downcast_ref::<TlsFailure>() {
+            match failure {
+                TlsFailure::UnknownIssuer(pin) => delegate
+                    .on_certificate_required(RdpCertificateIssue::UnknownIssuer, pin.to_vec()),
+                TlsFailure::NameMismatch(pin) => delegate
+                    .on_certificate_required(RdpCertificateIssue::NameMismatch, pin.to_vec()),
+                TlsFailure::Changed(pin) => {
+                    delegate.on_certificate_required(RdpCertificateIssue::Changed, pin.to_vec())
+                }
+                TlsFailure::Expired => delegate.on_disconnected(
+                    "RDP 服务器证书已过期。请检查本机时间或更新服务器证书。".into(),
+                ),
+                TlsFailure::NotYetValid => delegate
+                    .on_disconnected("RDP 服务器证书尚未生效。请检查本机时间和证书有效期。".into()),
+                TlsFailure::InvalidCertificate => {
+                    delegate.on_disconnected("RDP 服务器证书无效。请检查证书及其签名。".into())
+                }
+                TlsFailure::Handshake => delegate.on_disconnected(
+                    "无法与 RDP 服务器建立 TLS 加密连接。请检查服务器的 TLS 配置。".into(),
+                ),
+            }
+            return;
+        }
+        let Some(next) = cause.source() else { break };
+        cause = next;
+    }
+    delegate.on_disconnected(format!("RDP 连接失败：{error}"));
 }
 
 fn sync_button(ops: &mut Vec<Operation>, button: MouseButton, pressed: bool, db: &Database) {
@@ -610,21 +968,23 @@ fn validate_drive(
         return Err(RdpConfigurationError::UnsafeDriveName);
     }
 
-    let local_path = local_path.trim();
-    let metadata = std::fs::metadata(local_path)
+    // Preserve every path byte. Trimming may select a different sibling.
+    let metadata = std::fs::metadata(&local_path)
         .map_err(|_| RdpConfigurationError::DrivePathDoesNotExist(local_path.to_owned()))?;
     if !metadata.is_dir() {
         return Err(RdpConfigurationError::DrivePathIsNotDirectory(
             local_path.to_owned(),
         ));
     }
-    let canonical_path = std::fs::canonicalize(local_path).map_err(|_| {
+    let canonical_path = std::fs::canonicalize(&local_path).map_err(|_| {
         RdpConfigurationError::DrivePathCannotBeCanonicalized(local_path.to_owned())
     })?;
 
     Ok(Some(ValidatedDrive {
         name,
         local_path: canonical_path,
+        #[cfg(feature = "rdpdr")]
+        identity: (metadata.dev(), metadata.ino()),
     }))
 }
 
@@ -662,6 +1022,8 @@ fn unicode_text_formats() -> Vec<ClipboardFormat> {
 
 #[derive(Clone, Debug)]
 struct ClipboardMessageBridge {
+    files: Arc<FileClipboard>,
+    read_slots: Arc<tokio::sync::Semaphore>,
     input: Arc<Mutex<Option<mpsc::UnboundedSender<RdpInputEvent>>>>,
     activity: ConnectionActivity,
 }
@@ -671,6 +1033,8 @@ impl Default for ClipboardMessageBridge {
         Self {
             input: Arc::new(Mutex::new(None)),
             activity: ConnectionActivity::active(),
+            files: Arc::default(),
+            read_slots: Arc::new(tokio::sync::Semaphore::new(16)),
         }
     }
 }
@@ -680,7 +1044,11 @@ impl ClipboardMessageBridge {
         input: Arc<Mutex<Option<mpsc::UnboundedSender<RdpInputEvent>>>>,
         activity: ConnectionActivity,
     ) -> Self {
-        Self { input, activity }
+        Self {
+            input,
+            activity,
+            ..Self::default()
+        }
     }
 
     #[cfg(test)]
@@ -711,70 +1079,50 @@ fn remote_clipboard_callback(
 
 #[derive(Clone)]
 struct ClipboardChannelConfiguration {
-    state: Arc<Mutex<Option<String>>>,
     bridge: ClipboardMessageBridge,
     callback: RemoteClipboardCallback,
 }
 
-struct TextClipboardBackend {
-    state: Arc<Mutex<Option<String>>>,
-    bridge: ClipboardMessageBridge,
-    callback: RemoteClipboardCallback,
-}
-
-impl core::fmt::Debug for TextClipboardBackend {
+impl core::fmt::Debug for ClipboardChannelConfiguration {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
-            .debug_struct("TextClipboardBackend")
+            .debug_struct("ClipboardChannelConfiguration")
             .finish_non_exhaustive()
     }
 }
 
-impl_as_any!(TextClipboardBackend);
+impl_as_any!(ClipboardChannelConfiguration);
 
-impl TextClipboardBackend {
-    fn new(
-        state: Arc<Mutex<Option<String>>>,
-        bridge: ClipboardMessageBridge,
-        callback: RemoteClipboardCallback,
-    ) -> Self {
-        Self {
-            state,
-            bridge,
-            callback,
-        }
-    }
-
-    fn advertise_local_text(&self) {
-        if self.state.lock().unwrap().is_some() {
-            self.bridge
-                .send(ClipboardMessage::SendInitiateCopy(unicode_text_formats()));
-        }
-    }
-}
-
-impl CliprdrBackend for TextClipboardBackend {
+impl CliprdrBackend for ClipboardChannelConfiguration {
     fn temporary_directory(&self) -> &str {
         ".stacio-cliprdr"
     }
 
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
-        ClipboardGeneralCapabilityFlags::empty()
+        FileClipboard::capabilities()
     }
 
-    fn on_ready(&mut self) {}
+    fn on_ready(&mut self) {
+        self.bridge.files.ready();
+    }
+
+    fn on_format_list_response(&mut self, ok: bool) {
+        self.bridge.files.acknowledge(ok);
+    }
 
     fn on_request_format_list(&mut self) {
-        self.advertise_local_text();
+        self.bridge.files.advertise_text(&self.bridge, None);
     }
 
     fn on_process_negotiated_capabilities(
         &mut self,
-        _capabilities: ClipboardGeneralCapabilityFlags,
+        capabilities: ClipboardGeneralCapabilityFlags,
     ) {
+        self.bridge.files.negotiate(capabilities);
     }
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        self.bridge.files.remote_copy();
         if available_formats
             .iter()
             .any(|format| format.id() == ClipboardFormatId::CF_UNICODETEXT)
@@ -787,9 +1135,9 @@ impl CliprdrBackend for TextClipboardBackend {
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
         let response = if request.format == ClipboardFormatId::CF_UNICODETEXT {
-            self.state
-                .lock()
-                .unwrap()
+            self.bridge
+                .files
+                .local_text()
                 .as_ref()
                 .filter(|text| clipboard_text_fits(text))
                 .map(|text| FormatDataResponse::new_unicode_string(text).into_owned())
@@ -817,7 +1165,9 @@ impl CliprdrBackend for TextClipboardBackend {
         }
     }
 
-    fn on_file_contents_request(&mut self, _request: FileContentsRequest) {}
+    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        FileClipboard::respond(&self.bridge, request);
+    }
 
     fn on_file_contents_response(&mut self, _response: FileContentsResponse<'_>) {}
 
@@ -861,11 +1211,13 @@ fn build_config(
     domain: Option<String>,
     width: u16,
     height: u16,
+    scale_percent: u32,
     quality: u8,
     security: RdpSecurityMode,
     ignore_certificate: bool,
     clipboard: Option<ClipboardChannelConfiguration>,
-    drive: Option<ValidatedDrive>,
+    #[cfg(feature = "rdpdr")] drive: Option<drive::Drives>,
+    #[cfg(not(feature = "rdpdr"))] drive: Option<ValidatedDrive>,
 ) -> Result<ironrdp_client::config::Config, RdpConfigurationError> {
     use ironrdp_client::config::{ClipboardType, ConfigBuilder, Destination, TransportKind};
 
@@ -883,6 +1235,7 @@ fn build_config(
         .with_platform(ironrdp_pdu::rdp::capability_sets::MajorPlatformType::OSX)
         .with_desktop_width(width)
         .with_desktop_height(height)
+        .with_desktop_scale_factor(scale_percent.clamp(100, 500))
         .with_color_depth(transport_profile.color_depth)
         .with_performance_flags(transport_profile.performance_flags)
         .with_credssp(security.enable_credssp)
@@ -906,29 +1259,20 @@ fn build_config(
     if let Some(clipboard) = clipboard {
         builder = builder.with_static_channel(move |_| {
             Some(ironrdp_cliprdr::CliprdrClient::new(Box::new(
-                TextClipboardBackend::new(
-                    clipboard.state.clone(),
-                    clipboard.bridge.clone(),
-                    clipboard.callback.clone(),
-                ),
+                clipboard.clone(),
             )))
         });
     }
 
     #[cfg(feature = "rdpdr")]
-    if let Some(drive) = drive {
-        let name = drive.name;
-        let mut local_path = drive.local_path.to_string_lossy().into_owned();
-        if !local_path.ends_with('/') {
-            local_path.push('/');
-        }
-        builder = builder.with_static_channel(move |_| {
-            let backend = ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(local_path.clone());
-            Some(
-                ironrdp_rdpdr::Rdpdr::new(Box::new(backend), "Stacio".to_owned())
-                    .with_drives(Some(vec![(1, name.clone())])),
-            )
-        });
+    {
+        // MS-RDPEFS Appendix A: Windows ignores RDPDR unless RDPSND is
+        // advertised as well. Negotiate no audio formats and no sound sink.
+        use ironrdp_rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
+        let drives = drive.unwrap_or_default();
+        builder = builder
+            .with_static_channel(|_| Some(Rdpsnd::new(Box::new(NoopRdpsndBackend))))
+            .with_static_channel(move |_| Some(drives.channel()));
     }
 
     #[cfg(not(feature = "rdpdr"))]
@@ -948,6 +1292,24 @@ fn build_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_is_opt_in_and_refuses_unverified_servers_or_ambiguous_identifiers() {
+        assert!(!usb_policy(vec![], true).unwrap().is_enabled());
+        let selection = |serial: &str| RdpUsbSelection {
+            vendor_id: 1,
+            product_id: 1,
+            serial: serial.into(),
+        };
+        assert_eq!(
+            usb_policy(vec![selection("device")], true).unwrap_err(),
+            "USB 重定向需要验证远程桌面服务器证书"
+        );
+        assert_eq!(
+            usb_policy(vec![selection("")], false).unwrap_err(),
+            "USB 选择无效：请选择具有唯一序列号的设备"
+        );
+    }
     use ironrdp_cliprdr::backend::ClipboardMessage;
     use ironrdp_cliprdr::pdu::{
         ClipboardFormat, ClipboardFormatId, FormatDataRequest, FormatDataResponse,
@@ -1051,12 +1413,18 @@ mod tests {
         let (sender, mut receiver) = mpsc::unbounded_channel();
         *session.input.lock().expect("input lock") = Some(sender);
 
-        session.request_resize(65_536, 800);
+        session.request_resize(65_536, 800, 100);
         assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
 
-        session.request_resize(8_192, 8_191);
+        session.request_resize(8_192, 8_191, 200);
         match receiver.try_recv().expect("resize event") {
-            RdpInputEvent::Resize { width, height, .. } => {
+            RdpInputEvent::Resize {
+                width,
+                height,
+                scale_factor,
+                ..
+            } => {
+                assert_eq!(scale_factor, 200);
                 assert_eq!(width, 8_192);
                 assert_eq!(height, 8_191);
             }
@@ -1081,6 +1449,69 @@ mod tests {
         assert_eq!(
             bgra_region_bytes(producer.clone(), 2, 2, 1, 1, 1, 1),
             Some(producer)
+        );
+    }
+
+    #[test]
+    fn forwarded_rdp_starts_wire_handshake_without_resolving_target_locally() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let session = RdpSession::via_local_forward(listener.local_addr().unwrap().port());
+        session.clone().connect(
+            "desktop.invalid".into(),
+            3389,
+            "test".into(),
+            "example".into(),
+            None,
+            800,
+            600,
+            100,
+            7,
+            RdpSecurityMode::Nla,
+            false,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Box::new(NoopRdpSessionDelegate),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => panic!("RDP did not dial the loopback listener: {e}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut header = [0; 6];
+        socket.read_exact(&mut header).unwrap();
+        assert_eq!(&header[..2], &[3, 0]); // TPKT v3
+        assert_eq!(header[5], 0xe0); // X.224 connection request
+        session.close();
+        let packet_size = u16::from_be_bytes([header[2], header[3]]) as usize;
+        socket
+            .read_exact(&mut vec![0u8; packet_size - header.len()])
+            .unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(
+            socket
+                .read(&mut [0])
+                .expect("close should abort the pending negotiation"),
+            0
         );
     }
 
@@ -1170,6 +1601,27 @@ mod tests {
             drive.local_path,
             directory.path().canonicalize().expect("canonical path")
         );
+    }
+
+    #[test]
+    fn drive_validation_preserves_the_selected_directory_with_trailing_space() {
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("文档 ");
+        let sibling = root.path().join("文档");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let validate = || {
+            validate_drive(
+                Some("Shared".into()),
+                Some(selected.to_str().unwrap().into()),
+            )
+            .unwrap()
+            .unwrap()
+            .local_path
+        };
+        assert_eq!(validate(), selected.canonicalize().unwrap());
+        std::fs::remove_dir(sibling).unwrap();
+        assert_eq!(validate(), selected.canonicalize().unwrap());
     }
 
     #[test]
@@ -1847,6 +2299,274 @@ mod tests {
 
     #[cfg(feature = "rdpdr")]
     #[test]
+    fn drive_refresh_opens_existing_directories_without_a_type_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("资料")).unwrap();
+        std::fs::write(dir.path().join("资料/child.txt"), b"sample").unwrap();
+        let mut backend = ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(
+            dir.path().to_string_lossy().into_owned(),
+        );
+        for (path, expected) in [(r"\", "资料"), (r"\资料", "child.txt")] {
+            for (options, disposition) in [
+                (
+                    CreateOptions::FILE_DIRECTORY_FILE,
+                    CreateDisposition::FILE_OPEN,
+                ),
+                (
+                    CreateOptions::FILE_SYNCHRONOUS_IO_NONALERT,
+                    CreateDisposition::FILE_OPEN,
+                ),
+                (CreateOptions::empty(), CreateDisposition::FILE_OPEN_IF),
+            ] {
+                let mut request = create_request_with_access(
+                    0,
+                    path,
+                    disposition,
+                    DesiredAccess::FILE_READ_DATA_OR_FILE_LIST_DIRECTORY
+                        | DesiredAccess::FILE_READ_ATTRIBUTES,
+                    all_shared_access(),
+                );
+                request.create_options = options;
+                let opened = backend
+                    .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(
+                        request,
+                    ))
+                    .unwrap();
+                assert_eq!(response_status(&opened[0]), u32::from(NtStatus::SUCCESS));
+                let id = response_file_id(&opened[0]);
+                assert_eq!(query_directory_names(&mut backend, id, ""), [expected]);
+                close_handle(&mut backend, id);
+            }
+            let file_only = backend
+                .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(
+                    create_request(0, path, CreateDisposition::FILE_OPEN),
+                ))
+                .unwrap();
+            assert_eq!(response_status(&file_only[0]), 0xC000_00BA);
+            let mut conflicting = create_directory_request(0, path);
+            conflicting.create_options |= CreateOptions::FILE_NON_DIRECTORY_FILE;
+            let invalid = backend
+                .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(
+                    conflicting,
+                ))
+                .unwrap();
+            assert_eq!(response_status(&invalid[0]), 0xC000_000D);
+        }
+    }
+
+    #[cfg(feature = "rdpdr")]
+    #[test]
+    fn drive_refresh_keeps_relative_patterns_inside_the_open_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("资料")).unwrap();
+        std::fs::write(dir.path().join("root.txt"), b"root").unwrap();
+        std::fs::write(dir.path().join("资料/child.txt"), b"child").unwrap();
+        let mut backend = ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(
+            dir.path().to_string_lossy().into_owned(),
+        );
+        let opened = backend
+            .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(
+                create_directory_request(0, r"\资料"),
+            ))
+            .unwrap();
+        assert_eq!(response_status(&opened[0]), u32::from(NtStatus::SUCCESS));
+        let id = response_file_id(&opened[0]);
+        for pattern in [r"\资料\*", "*", "*.*", "*.txt", "child.txt", ""] {
+            assert_eq!(
+                query_directory_names(&mut backend, id, pattern),
+                ["child.txt"],
+                "{pattern}"
+            );
+        }
+        assert_eq!(
+            query_directory_names(&mut backend, id, r"\*.txt"),
+            ["root.txt"]
+        );
+        std::fs::remove_file(dir.path().join("资料/child.txt")).unwrap();
+        assert!(query_directory_names(&mut backend, id, "*").is_empty());
+        std::fs::write(dir.path().join("资料/new.txt"), b"new").unwrap();
+        assert_eq!(query_directory_names(&mut backend, id, "*"), ["new.txt"]);
+    }
+
+    #[cfg(feature = "rdpdr")]
+    #[test]
+    fn drive_refresh_never_rebinds_a_stale_directory_handle_to_a_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(nested.join(name), b"").unwrap();
+        }
+        let mut backend = ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(
+            root.path().to_string_lossy().into_owned(),
+        );
+        let open = |backend: &mut ironrdp_rdpdr_native::backend::NixRdpdrBackend, path: &str| {
+            let response = backend
+                .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(
+                    create_directory_request(0, path),
+                ))
+                .unwrap();
+            assert_eq!(response_status(&response[0]), u32::from(NtStatus::SUCCESS));
+            response_file_id(&response[0])
+        };
+        let original = open(&mut backend, r"\nested");
+        assert_eq!(
+            next_directory_name(&mut backend, original, Some("*")),
+            Ok("a.txt".into())
+        );
+        std::fs::rename(&nested, root.path().join("moved")).unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("replacement.txt"), b"").unwrap();
+        for pattern in [
+            "*",
+            "",
+            "*.*",
+            "replacement.txt",
+            r"\nested\*",
+            r"\nested\",
+            r"\*",
+        ] {
+            assert_eq!(
+                next_directory_name(&mut backend, original, Some(pattern)),
+                Err(u32::from(NtStatus::ACCESS_DENIED)),
+                "{pattern:?}"
+            );
+            assert_eq!(
+                next_directory_name(&mut backend, original, None),
+                Err(u32::from(NtStatus::NO_MORE_FILES))
+            );
+        }
+        let replacement = open(&mut backend, r"\nested");
+        let moved = open(&mut backend, r"\moved");
+        assert_eq!(
+            query_directory_names(&mut backend, replacement, "*"),
+            ["replacement.txt"]
+        );
+        assert_eq!(
+            query_directory_names(&mut backend, moved, "*"),
+            ["a.txt", "b.txt"]
+        );
+    }
+
+    #[cfg(feature = "rdpdr")]
+    #[test]
+    fn drive_refresh_discards_a_previous_listing_when_a_new_search_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let mut backend = ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(
+            dir.path().to_string_lossy().into_owned(),
+        );
+        let opened = backend
+            .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(
+                create_directory_request(0, r"\"),
+            ))
+            .unwrap();
+        let id = response_file_id(&opened[0]);
+        assert_eq!(
+            next_directory_name(&mut backend, id, Some("*")),
+            Ok("a.txt".into())
+        );
+        assert_eq!(
+            next_directory_name(&mut backend, id, Some("missing.txt")),
+            Err(u32::from(NtStatus::NO_SUCH_FILE))
+        );
+        assert_eq!(
+            next_directory_name(&mut backend, id, None),
+            Err(u32::from(NtStatus::NO_MORE_FILES))
+        );
+        assert_eq!(
+            query_directory_names(&mut backend, id, "*"),
+            ["a.txt", "b.txt"]
+        );
+    }
+
+    #[cfg(feature = "rdpdr")]
+    #[test]
+    fn drive_refresh_rename_does_not_end_another_directory_search() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        for name in ["nested/a.txt", "nested/b.txt", "original.txt"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let mut backend = ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(
+            dir.path().to_string_lossy().into_owned(),
+        );
+        let folder = backend
+            .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(
+                create_directory_request(0, r"\nested"),
+            ))
+            .unwrap();
+        let id = response_file_id(&folder[0]);
+        assert_eq!(
+            next_directory_name(&mut backend, id, Some(r"\nested\*")),
+            Ok("a.txt".into())
+        );
+        let file = backend
+            .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(
+                create_request_with_access(
+                    0,
+                    r"\original.txt",
+                    CreateDisposition::FILE_OPEN,
+                    DesiredAccess::DELETE,
+                    all_shared_access(),
+                ),
+            ))
+            .unwrap();
+        assert_eq!(response_status(&file[0]), u32::from(NtStatus::SUCCESS));
+        let renamed = backend
+            .handle_drive_io_request(ServerDriveIoRequest::ServerDriveSetInformationRequest(
+                rename_request(response_file_id(&file[0]), r"\renamed.txt", false),
+            ))
+            .unwrap();
+        assert_eq!(response_status(&renamed[0]), u32::from(NtStatus::SUCCESS));
+        assert_eq!(
+            next_directory_name(&mut backend, id, None),
+            Ok("b.txt".into())
+        );
+        assert_eq!(
+            next_directory_name(&mut backend, id, None),
+            Err(u32::from(NtStatus::NO_MORE_FILES))
+        );
+    }
+
+    #[cfg(feature = "rdpdr")]
+    #[test]
+    fn drive_refresh_keeps_stable_entries_during_local_file_churn() {
+        let dir = tempfile::tempdir().unwrap();
+        let stable: Vec<_> = (0..113).map(|n| format!("report-{n:03}.txt")).collect();
+        for name in &stable {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let mut backend = ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(
+            dir.path().to_string_lossy().into_owned(),
+        );
+        let opened = backend
+            .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(
+                create_directory_request(0, r"\"),
+            ))
+            .unwrap();
+        assert_eq!(response_status(&opened[0]), u32::from(NtStatus::SUCCESS));
+        let id = response_file_id(&opened[0]);
+        let scratch = dir.path().join("scratch.tmp");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..256 {
+                    std::fs::write(&scratch, b"").unwrap();
+                    std::fs::remove_file(&scratch).unwrap();
+                }
+            });
+            for _ in 0..32 {
+                let mut names = query_directory_names(&mut backend, id, r"\*");
+                names.retain(|name| name != "scratch.tmp");
+                assert_eq!(names, stable);
+            }
+        });
+    }
+
+    #[cfg(feature = "rdpdr")]
+    #[test]
     fn drive_backend_supports_windows_wildcards_and_directory_information_classes() {
         let directory = tempfile::tempdir().expect("temp dir");
         let shared_root = directory.path().join("shared");
@@ -1872,6 +2592,30 @@ mod tests {
         assert_eq!(
             query_directory_names(&mut backend, root_id, r"\*.txt"),
             vec!["alpha.txt"]
+        );
+
+        // Windows also sends pre-translated DOS masks in directory queries.
+        for (mask, expected) in [
+            (r#"\<"*"#, vec!["alpha.txt", "beta.log", "README"]),
+            (r"\<", vec!["README"]),
+            (r"\*.", vec!["README"]),
+            (r#"\READme""#, vec!["README"]),
+            (r#"\README"*"#, vec!["README"]),
+            (r#"\alph>>"TXT"#, vec!["alpha.txt"]),
+            (r#"\be>"log"#, vec![]),
+            (r#"\beta"log"#, vec!["beta.log"]),
+            (r"\b?ta.log", vec!["beta.log"]),
+        ] {
+            assert_eq!(
+                query_directory_names(&mut backend, root_id, mask),
+                expected,
+                "{mask}"
+            );
+        }
+        std::fs::write(shared_root.join("日志.2.txt"), b"c").unwrap();
+        assert_eq!(
+            query_directory_names(&mut backend, root_id, r#"\<"txt"#),
+            vec!["alpha.txt", "日志.2.txt"]
         );
 
         for information_class in [
@@ -2034,11 +2778,14 @@ mod tests {
             None,
             1280,
             800,
+            100,
             7,
             RdpSecurityMode::Tls,
             true,
             None,
             None,
+            None,
+            Vec::new(),
             Box::new(NoopRdpSessionDelegate),
         );
 
@@ -2088,11 +2835,14 @@ mod tests {
             None,
             1280,
             800,
+            100,
             7,
             RdpSecurityMode::Tls,
             true,
             None,
             None,
+            None,
+            Vec::new(),
             Box::new(NoopRdpSessionDelegate),
         );
 
@@ -2200,8 +2950,9 @@ mod tests {
     #[test]
     fn local_clipboard_text_advertises_only_unicode_text() {
         let session = RdpSession::new();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        *session.input.lock().expect("input lock") = Some(sender);
+        let (mut backend, mut receiver, _) = clipboard_backend();
+        backend.on_ready();
+        *session.clipboard_bridge.lock().unwrap() = Some(backend.bridge.clone());
 
         session.send_clipboard_text("hello 世界".to_owned());
 
@@ -2219,8 +2970,9 @@ mod tests {
     #[test]
     fn local_clipboard_text_is_bounded() {
         let session = RdpSession::new();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        *session.input.lock().expect("input lock") = Some(sender);
+        let (mut backend, mut receiver, _) = clipboard_backend();
+        backend.on_ready();
+        *session.clipboard_bridge.lock().unwrap() = Some(backend.bridge.clone());
 
         session.send_clipboard_text("x".repeat(MAX_CLIPBOARD_TEXT_BYTES));
 
@@ -2229,9 +2981,11 @@ mod tests {
 
     #[test]
     fn remote_data_request_returns_current_unicode_text() {
-        let session = RdpSession::new();
-        let (mut backend, mut receiver, _) = clipboard_backend(session.clipboard_text.clone());
-        *session.clipboard_text.lock().expect("clipboard state") = Some("hello 世界".to_owned());
+        let (mut backend, mut receiver, _) = clipboard_backend();
+        backend
+            .bridge
+            .files
+            .advertise_text(&backend.bridge, Some("hello 世界".to_owned()));
 
         backend.on_format_data_request(FormatDataRequest {
             format: ClipboardFormatId::CF_UNICODETEXT,
@@ -2250,8 +3004,7 @@ mod tests {
 
     #[test]
     fn remote_unicode_format_list_requests_paste() {
-        let state = Arc::new(Mutex::new(None));
-        let (mut backend, mut receiver, _) = clipboard_backend(state);
+        let (mut backend, mut receiver, _) = clipboard_backend();
 
         backend.on_remote_copy(&[
             ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
@@ -2268,8 +3021,7 @@ mod tests {
 
     #[test]
     fn remote_unicode_response_reaches_delegate_callback() {
-        let state = Arc::new(Mutex::new(None));
-        let (mut backend, _, received) = clipboard_backend(state);
+        let (mut backend, _, received) = clipboard_backend();
 
         backend.on_format_data_response(FormatDataResponse::new_unicode_string("remote 文本"));
 
@@ -2281,8 +3033,7 @@ mod tests {
 
     #[test]
     fn remote_oversized_unicode_response_is_ignored() {
-        let state = Arc::new(Mutex::new(None));
-        let (mut backend, _, received) = clipboard_backend(state);
+        let (mut backend, _, received) = clipboard_backend();
         let oversized = vec![0_u8; MAX_CLIPBOARD_TEXT_BYTES + 2];
 
         backend.on_format_data_response(FormatDataResponse::new_data(oversized));
@@ -2309,10 +3060,8 @@ mod tests {
         assert_eq!(payload.rgba, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
-    fn clipboard_backend(
-        state: Arc<Mutex<Option<String>>>,
-    ) -> (
-        TextClipboardBackend,
+    fn clipboard_backend() -> (
+        ClipboardChannelConfiguration,
         mpsc::UnboundedReceiver<RdpInputEvent>,
         Arc<Mutex<Vec<String>>>,
     ) {
@@ -2325,7 +3074,7 @@ mod tests {
             callback_received.lock().expect("callback lock").push(text);
         });
         (
-            TextClipboardBackend::new(state, bridge, callback),
+            ClipboardChannelConfiguration { bridge, callback },
             receiver,
             received,
         )
@@ -2360,6 +3109,7 @@ mod tests {
             None,
             1280,
             800,
+            100,
             quality,
             security,
             ignore_certificate,
@@ -2488,38 +3238,53 @@ mod tests {
     }
 
     #[cfg(feature = "rdpdr")]
+    fn next_directory_name(
+        backend: &mut ironrdp_rdpdr_native::backend::NixRdpdrBackend,
+        file_id: u32,
+        initial_pattern: Option<&str>,
+    ) -> Result<String, u32> {
+        let response = backend
+            .handle_drive_io_request(ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(
+                ServerDriveQueryDirectoryRequest {
+                    device_io_request: device_io_request(
+                        file_id,
+                        MajorFunction::DirectoryControl,
+                        MinorFunction::IRP_MN_QUERY_DIRECTORY,
+                    ),
+                    file_info_class_lvl: FileInformationClassLevel::FILE_NAMES_INFORMATION,
+                    initial_query: u8::from(initial_pattern.is_some()),
+                    path: initial_pattern.unwrap_or_default().to_owned(),
+                },
+            ))
+            .expect("directory response");
+        let status = response_status(&response[0]);
+        if status == u32::from(NtStatus::SUCCESS) {
+            Ok(response_directory_name(&response[0]))
+        } else {
+            Err(status)
+        }
+    }
+
+    #[cfg(feature = "rdpdr")]
     fn query_directory_names(
         backend: &mut ironrdp_rdpdr_native::backend::NixRdpdrBackend,
         file_id: u32,
         pattern: &str,
     ) -> Vec<String> {
         let mut names = Vec::new();
-        let mut initial_query = 1;
+        let mut initial = Some(pattern);
         loop {
-            let response = backend
-                .handle_drive_io_request(ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(
-                    ServerDriveQueryDirectoryRequest {
-                        device_io_request: device_io_request(
-                            file_id,
-                            MajorFunction::DirectoryControl,
-                            MinorFunction::IRP_MN_QUERY_DIRECTORY,
-                        ),
-                        file_info_class_lvl: FileInformationClassLevel::FILE_NAMES_INFORMATION,
-                        initial_query,
-                        path: pattern.to_owned(),
-                    },
-                ))
-                .expect("directory response");
-            let status = response_status(&response[0]);
-            if status == u32::from(NtStatus::SUCCESS) {
-                names.push(response_directory_name(&response[0]));
-                initial_query = 0;
-            } else if status == u32::from(NtStatus::NO_MORE_FILES)
-                || status == u32::from(NtStatus::NO_SUCH_FILE)
-            {
-                break;
-            } else {
-                panic!("unexpected directory query status {status:#010x}");
+            match next_directory_name(backend, file_id, initial.take()) {
+                Ok(name) => names.push(name),
+                Err(status) if names.is_empty() && status == u32::from(NtStatus::NO_SUCH_FILE) => {
+                    break
+                }
+                Err(status)
+                    if !names.is_empty() && status == u32::from(NtStatus::NO_MORE_FILES) =>
+                {
+                    break
+                }
+                Err(status) => panic!("unexpected directory query status {status:#010x}"),
             }
         }
         names
@@ -2622,6 +3387,7 @@ mod tests {
 
         fn on_network_status(&self, _rtt_ms: u32, _mode: String) {}
 
+        fn on_certificate_required(&self, _issue: RdpCertificateIssue, _sha256: Vec<u8>) {}
         fn on_disconnected(&self, _reason: String) {}
     }
 
@@ -2669,6 +3435,7 @@ mod tests {
 
         fn on_network_status(&self, _rtt_ms: u32, _mode: String) {}
 
+        fn on_certificate_required(&self, _issue: RdpCertificateIssue, _sha256: Vec<u8>) {}
         fn on_disconnected(&self, _reason: String) {}
     }
 }

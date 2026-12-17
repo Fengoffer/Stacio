@@ -24,6 +24,7 @@ import SwiftTerm
         private let semanticOutputProcessor = TerminalSemanticOutputProcessor(
             label: "cn.stacio.terminal.semantic.remote.\(UUID().uuidString)"
         )
+        private let promptPresentation = TerminalPromptPresentation()
         private var controlScrollZoomMonitor: Any?
         private var linkInteractionMonitor: Any?
         private var selectionAutoCopyGate = TerminalSelectionAutoCopyGate()
@@ -33,6 +34,7 @@ import SwiftTerm
 
         public override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
+            TerminalPromptPresentation.installRedrawHandler(in: getTerminal())
             configureStacioLinkInteraction()
         }
 
@@ -95,7 +97,12 @@ import SwiftTerm
                 guard let self else { return }
                 self.isProcessingRemoteOutput = true
                 defer { self.finishRemoteOutputDelivery() }
+                let terminal = self.getTerminal()
+                let anchor = self.promptPresentation.anchor(in: terminal, configuration: configuration)
                 self.feed(byteArray: ArraySlice(displayBytes))
+                if self.promptPresentation.finish(in: terminal, anchor: anchor, configuration: configuration) {
+                    self.needsDisplay = true
+                }
             }
         }
 

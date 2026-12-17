@@ -430,16 +430,41 @@ private struct SessionAutomationSelection: Equatable {
     let connectTimeoutMs: UInt32?
 }
 
+// Keep the in-progress text. Normalizing for a saved session would discard incomplete fields.
 private struct SessionProtocolFormSnapshot {
     let values: SessionSidebarSessionFormValues
-    let automation: SessionAutomationSelection
-    let proxyJump: SSHProxyJumpSelection
+    let nameWasAutofilled: Bool
+    let environment: String?
+    let aiExecutionPolicy: String?
+    let startupCommand: String
+    let postConnectScript: String
+    let environmentVariables: String
+    let connectTimeoutSeconds: String
+    let proxyJumpMode: String?
+    let proxyJumpSessionID: String
+    let proxyJumpHost: String
+    let proxyJumpPort: String
+    let proxyJumpUsername: String
+    let proxyJumpCredentialID: String
+    let proxyJumpPrivateKeyPath: String
+    let desktopGatewayID: String?
 }
 
 @MainActor
-final class SessionSettingsViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
+final class SessionSettingsViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+    private final class DetailDocumentView: NSView {
+        // Keep the first row anchored at the top as AppKit resizes the sheet during presentation.
+        override var isFlipped: Bool { true }
+    }
+
     private let sshForm: SessionSidebarSessionForm
     private let protocolListView = NSTableView()
+    private let detailContainer = DetailDocumentView()
+    private lazy var detailSections = [
+        sshForm.view, sessionIconView, serialAdvancedView, rdpAdvancedView,
+        automationView, startupActionsView, proxyJumpView
+    ]
+    private var detailBottom: NSLayoutConstraint?
     private let unsupportedContainer = NSView()
     private let unsupportedLabel = NSTextField(labelWithString: "")
     private let serialAdvancedView = NSView()
@@ -450,10 +475,16 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
     private let serialFlowControlPopup = NSPopUpButton()
     private let serialBackspaceModePopup = NSPopUpButton()
     private let serialStorageHintLabel = NSTextField(labelWithString: L10n.SessionSettings.serialStorageHint)
+    private let desktopGateways: [TunnelEndpointSession]
+    private let desktopGatewayPopup = NSPopUpButton()
+    private var rdpOnlyRows: [NSView] = []
+    private let rdpDisplay = RDPDisplayControls(prefix: "Stacio.SessionSettings.rdp")
+    private let rdpDisplayHint = NSTextField(labelWithString: RDPFormLayout.sizeHint)
     private let rdpAdvancedView = NSView()
     private let rdpDomainField = NSTextField()
+    private var savedRDPDomain = ""
     private let rdpSecurityPopup = NSPopUpButton()
-    private let rdpIgnoreCertCheckbox = NSButton(checkboxWithTitle: "忽略证书验证", target: nil, action: nil)
+    private let rdpIgnoreCertSwitch = NSSwitch()
     private var rdpAdvancedHeightConstraint: NSLayoutConstraint?
     private let automationView = NSView()
     private let environmentPopup = NSPopUpButton()
@@ -521,6 +552,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         selectedFolderID: String?,
         draftFactory: SessionSidebarSessionDraftFactory,
         existingSerialConfigJSON: String? = nil,
+        desktopGateways: [TunnelEndpointSession] = [],
         serialDevicePathProvider: @escaping () -> [String] = SerialConnectionSupport.defaultDevicePaths,
         bleConsoleScannerPresenter: BLEConsoleScannerPresenting? = nil,
         licenseAccess: any LicenseFeatureAccessProviding = UnrestrictedLicenseFeatureAccessProvider(),
@@ -528,6 +560,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         selectableProtocols: [SessionSettingsProtocol] = SessionSettingsProtocol.selectableCases
     ) {
         self.existingSession = existingSession
+        self.desktopGateways = desktopGateways
         self.existingSerialConfigJSON = existingSerialConfigJSON
         self.bleConsoleScannerPresenter = bleConsoleScannerPresenter ?? CoreBluetoothBLEConsoleScannerPresenter()
         self.licenseAccess = licenseAccess
@@ -570,6 +603,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.refreshProxyJumpModeFields()
+                self?.refreshDesktopGatewayAccess()
             }
         }
     }
@@ -588,6 +622,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
     override func viewDidAppear() {
         super.viewDidAppear()
         installInitialFirstResponder(in: view.window)
+        detailContainer.scroll(.zero)
     }
 
     override func loadView() {
@@ -608,7 +643,8 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         protocolListView.headerView = nil
         protocolListView.rowHeight = 28
         protocolListView.intercellSpacing = NSSize(width: 0, height: 1)
-        protocolListView.style = .sourceList
+        protocolListView.style = .inset
+        protocolListView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         protocolListView.backgroundColor = .clear
         protocolListView.gridStyleMask = []
         protocolListView.selectionHighlightStyle = .regular
@@ -653,15 +689,8 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         unsupportedContainer.translatesAutoresizingMaskIntoConstraints = false
         unsupportedContainer.addSubview(unsupportedLabel)
 
-        let detailContainer = NSView()
         detailContainer.translatesAutoresizingMaskIntoConstraints = false
-        detailContainer.addSubview(sshForm.view)
-        detailContainer.addSubview(sessionIconView)
-        detailContainer.addSubview(serialAdvancedView)
-        detailContainer.addSubview(rdpAdvancedView)
-        detailContainer.addSubview(automationView)
-        detailContainer.addSubview(startupActionsView)
-        detailContainer.addSubview(proxyJumpView)
+        detailSections.forEach { detailContainer.addSubview($0) }
         detailContainer.addSubview(unsupportedContainer)
         let detailScrollView = NSScrollView()
         detailScrollView.documentView = detailContainer
@@ -731,47 +760,39 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
             protocolScrollView.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 16),
             protocolScrollView.bottomAnchor.constraint(lessThanOrEqualTo: footer.topAnchor, constant: -16),
             protocolScrollView.heightAnchor.constraint(equalToConstant: 292),
-            protocolScrollView.widthAnchor.constraint(equalToConstant: 146),
-
-            protocolListView.widthAnchor.constraint(equalTo: protocolScrollView.widthAnchor),
+            protocolScrollView.widthAnchor.constraint(equalToConstant: 150),
 
             detailScrollView.leadingAnchor.constraint(equalTo: protocolScrollView.trailingAnchor, constant: 24),
             detailScrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -28),
             detailScrollView.topAnchor.constraint(equalTo: protocolScrollView.topAnchor),
-            detailScrollView.bottomAnchor.constraint(lessThanOrEqualTo: footer.topAnchor, constant: -14),
-            detailScrollView.heightAnchor.constraint(equalToConstant: 360),
+            detailScrollView.bottomAnchor.constraint(equalTo: footerSeparator.topAnchor, constant: -30),
             detailContainer.leadingAnchor.constraint(equalTo: detailScrollView.contentView.leadingAnchor),
             detailContainer.trailingAnchor.constraint(equalTo: detailScrollView.contentView.trailingAnchor),
             detailContainer.topAnchor.constraint(equalTo: detailScrollView.contentView.topAnchor),
             detailContainer.widthAnchor.constraint(equalTo: detailScrollView.contentView.widthAnchor),
-            detailContainer.bottomAnchor.constraint(equalTo: proxyJumpView.bottomAnchor, constant: 12),
 
             sshForm.view.leadingAnchor.constraint(equalTo: detailContainer.leadingAnchor),
-            sshForm.view.topAnchor.constraint(equalTo: detailContainer.topAnchor),
+            sshForm.view.topAnchor.constraint(equalTo: detailContainer.topAnchor, constant: 6),
             sshForm.view.trailingAnchor.constraint(lessThanOrEqualTo: detailContainer.trailingAnchor),
-            sshForm.view.bottomAnchor.constraint(lessThanOrEqualTo: detailContainer.bottomAnchor),
 
             sessionIconView.leadingAnchor.constraint(equalTo: detailContainer.leadingAnchor),
-            sessionIconView.trailingAnchor.constraint(lessThanOrEqualTo: detailContainer.trailingAnchor),
+            sessionIconView.trailingAnchor.constraint(equalTo: detailContainer.trailingAnchor),
             sessionIconView.topAnchor.constraint(equalTo: sshForm.view.bottomAnchor, constant: 12),
             sessionIconHeightConstraint,
 
             serialAdvancedView.leadingAnchor.constraint(equalTo: detailContainer.leadingAnchor),
             serialAdvancedView.topAnchor.constraint(equalTo: sessionIconView.bottomAnchor, constant: 12),
             serialAdvancedView.trailingAnchor.constraint(lessThanOrEqualTo: detailContainer.trailingAnchor),
-            serialAdvancedView.bottomAnchor.constraint(lessThanOrEqualTo: automationView.topAnchor, constant: -10),
             serialAdvancedHeightConstraint,
 
             rdpAdvancedView.leadingAnchor.constraint(equalTo: detailContainer.leadingAnchor),
-            rdpAdvancedView.topAnchor.constraint(equalTo: sessionIconView.bottomAnchor, constant: 12),
+            rdpAdvancedView.topAnchor.constraint(equalTo: serialAdvancedView.bottomAnchor),
             rdpAdvancedView.trailingAnchor.constraint(lessThanOrEqualTo: detailContainer.trailingAnchor),
             rdpAdvancedView.bottomAnchor.constraint(lessThanOrEqualTo: automationView.topAnchor, constant: -10),
 
             automationView.leadingAnchor.constraint(equalTo: detailContainer.leadingAnchor),
-            automationView.topAnchor.constraint(equalTo: serialAdvancedView.bottomAnchor, constant: 12),
+            automationView.topAnchor.constraint(equalTo: rdpAdvancedView.bottomAnchor, constant: 12),
             automationView.trailingAnchor.constraint(lessThanOrEqualTo: detailContainer.trailingAnchor),
-            automationView.bottomAnchor.constraint(lessThanOrEqualTo: startupActionsView.topAnchor, constant: -12),
-
             startupActionsView.leadingAnchor.constraint(equalTo: detailContainer.leadingAnchor),
             startupActionsView.topAnchor.constraint(equalTo: automationView.bottomAnchor, constant: 10),
             startupActionsView.trailingAnchor.constraint(lessThanOrEqualTo: detailContainer.trailingAnchor),
@@ -780,7 +801,6 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
             proxyJumpView.leadingAnchor.constraint(equalTo: detailContainer.leadingAnchor),
             proxyJumpView.topAnchor.constraint(equalTo: startupActionsView.bottomAnchor, constant: 12),
             proxyJumpView.trailingAnchor.constraint(lessThanOrEqualTo: detailContainer.trailingAnchor),
-            proxyJumpView.bottomAnchor.constraint(lessThanOrEqualTo: detailContainer.bottomAnchor),
 
             unsupportedContainer.leadingAnchor.constraint(equalTo: detailContainer.leadingAnchor),
             unsupportedContainer.trailingAnchor.constraint(equalTo: detailContainer.trailingAnchor),
@@ -804,7 +824,10 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         ])
 
         view = container
-        sshForm.applyMode(formMode(for: selectedProtocol))
+        if existingSession == nil, selectedProtocol == .rdp {
+            sshForm.replacePortForProtocolDefault(previousDefaultPort: 22, newDefaultPort: selectedProtocol.defaultPort)
+        }
+        sshForm.applyMode(formMode(for: selectedProtocol), sessionProtocol: selectedProtocol)
         selectProtocolInList(selectedProtocol)
         refreshProtocolState()
     }
@@ -818,9 +841,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
     }
 
     func draft(persistCredential: Bool = true) throws -> SessionDraft? {
-        guard selectedProtocol.isAvailableForSaving else {
-            return nil
-        }
+        guard selectedProtocol.isAvailableForSaving, hasValidDisplay else { return nil }
         guard let draft = try sshForm.draft(persistCredential: persistCredential) else {
             return nil
         }
@@ -862,9 +883,10 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
                     for: selectedProtocol,
                     host: serialConnectionFields?.devicePath ?? draft.host,
                     port: serialConnectionFields?.baudRate ?? draft.port,
+                    credentialID: draft.credentialId,
                     baseConfigJSON: draft.configJson
                 )
-            )
+            ) ?? (selectedProtocol == .vnc && existingSession != nil ? "{}" : nil)
         )
     }
 
@@ -880,9 +902,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
     }
 
     private func connectionDraft(persistCredential: Bool = false) throws -> SessionDraft? {
-        guard selectedProtocol.isAvailableForSaving else {
-            return nil
-        }
+        guard selectedProtocol.isAvailableForSaving, hasValidDisplay else { return nil }
         let draft = try sshForm.connectionDraft(persistCredential: persistCredential)
         return try makeProtocolDraft(from: draft)
     }
@@ -903,6 +923,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         for sessionProtocol: SessionSettingsProtocol,
         host: String,
         port: UInt32,
+        credentialID: String?,
         baseConfigJSON: String?
     ) throws -> String? {
         var baseConfigJSON = baseConfigJSON
@@ -915,7 +936,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
             }
             let values = sshForm.currentValues
             let hasPasswordCredential = !values.credentialSecret.isEmpty
-                || !(existingSession?.credentialId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                || !(credentialID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             if values.authMode == .password, hasPasswordCredential {
                 object["authMode"] = "password"
             } else {
@@ -942,7 +963,8 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
                 object["rdpDomain"] = domain
             }
             object["rdpSecurity"] = (rdpSecurityPopup.titleOfSelectedItem ?? "NLA").lowercased()
-            object["rdpIgnoreCert"] = rdpIgnoreCertCheckbox.state == .on
+            object["rdpIgnoreCert"] = rdpIgnoreCertSwitch.state == .on
+            rdpDisplay.settings?.write(to: &object)
             let rdpConfigJSON = String(data: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]), encoding: .utf8)
             return try automationConfigJSON(baseConfigJSON: rdpConfigJSON)
         }
@@ -988,6 +1010,9 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
            let data = baseConfigJSON.data(using: .utf8),
            let decoded = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
             object = decoded
+        }
+        if selectedProtocol == .rdp || selectedProtocol == .vnc {
+            object["desktopGatewayID"] = desktopGatewayPopup.selectedItem?.representedObject as? String
         }
         let automation = currentAutomationSelection()
         if let proxyJump = SSHProxyJumpConfigCodec.proxyObject(from: currentProxyJumpSelection()) {
@@ -1106,25 +1131,13 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
     }
 
     private func applyExistingRDPAdvancedConfigIfNeeded() {
-        guard selectedProtocol == .rdp,
-              let configJSON = existingSerialConfigJSON,
-              let data = configJSON.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return
-        }
-        if let domain = object["rdpDomain"] as? String, !domain.isEmpty {
-            rdpDomainField.stringValue = domain
-        }
-        if let security = object["rdpSecurity"] as? String,
-           RDPSecurityType.supportedConnectionTypes.map(\.rawValue).contains(security.lowercased()) {
-            rdpSecurityPopup.selectItem(withTitle: security.uppercased())
-        } else {
-            rdpSecurityPopup.selectItem(withTitle: "NLA")
-        }
-        if let ignoreCert = object["rdpIgnoreCert"] as? Bool {
-            rdpIgnoreCertCheckbox.state = ignoreCert ? .on : .off
-        }
+        guard selectedProtocol == .rdp else { return }
+        let saved = RDPSessionFormPrefill(user: "", configJSON: existingSerialConfigJSON)
+        savedRDPDomain = saved.domain ?? ""
+        rdpDomainField.stringValue = savedRDPDomain
+        rdpSecurityPopup.selectItem(withTitle: saved.security.rawValue.uppercased())
+        rdpIgnoreCertSwitch.state = saved.ignoreCert ? .on : .off
+        rdpDisplay.apply(saved.display)
     }
 
     private func currentSerialAdvancedSelection() -> SerialAdvancedSelection {
@@ -1339,7 +1352,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         if imageView.superview == nil {
             cell.addSubview(imageView)
             NSLayoutConstraint.activate([
-                imageView.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
+                imageView.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 3),
                 imageView.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
                 imageView.widthAnchor.constraint(equalToConstant: 16),
                 imageView.heightAnchor.constraint(equalToConstant: 16)
@@ -1348,8 +1361,8 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         if textField.superview == nil {
             cell.addSubview(textField)
             NSLayoutConstraint.activate([
-                textField.leadingAnchor.constraint(equalTo: imageView.trailingAnchor, constant: 8),
-                textField.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8),
+                textField.leadingAnchor.constraint(equalTo: imageView.trailingAnchor, constant: 6),
+                textField.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -2),
                 textField.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
             ])
         }
@@ -1358,10 +1371,9 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
 
     private func makeProtocolColumn() -> NSTableColumn {
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("protocol"))
-        column.width = 146
-        column.minWidth = 146
-        column.maxWidth = 146
-        column.resizingMask = []
+        column.width = 114
+        column.minWidth = 100
+        column.resizingMask = .autoresizingMask
         return column
     }
 
@@ -1376,16 +1388,24 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
     private func applySelectedProtocol(_ sessionProtocol: SessionSettingsProtocol) {
         guard sessionProtocol != selectedProtocol else {
             selectProtocolInList(sessionProtocol)
-            sshForm.applyMode(formMode(for: sessionProtocol))
+            sshForm.applyMode(formMode(for: sessionProtocol), sessionProtocol: sessionProtocol)
             refreshProtocolState()
+            return
+        }
+        if let window = detailContainer.window,
+           let responder = window.firstResponder as? NSView,
+           responder.isDescendant(of: detailContainer),
+           !window.makeFirstResponder(protocolListView) {
+            selectProtocolInList(selectedProtocol)
             return
         }
         storeCurrentProtocolFormSnapshot()
         selectedProtocol = sessionProtocol
         selectProtocolInList(sessionProtocol)
-        sshForm.applyMode(formMode(for: sessionProtocol))
+        sshForm.applyMode(formMode(for: sessionProtocol), sessionProtocol: sessionProtocol)
         restoreProtocolFormSnapshot(for: sessionProtocol)
         refreshProtocolState()
+        detailContainer.scroll(.zero)
     }
 
     private func selectProtocolInList(_ sessionProtocol: SessionSettingsProtocol) {
@@ -1409,28 +1429,46 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         }
         protocolFormSnapshots[selectedProtocol] = SessionProtocolFormSnapshot(
             values: sshForm.currentValues,
-            automation: currentAutomationSelection(),
-            proxyJump: currentProxyJumpSelection()
+            nameWasAutofilled: sshForm.nameWasAutofilled,
+            environment: environmentPopup.titleOfSelectedItem,
+            aiExecutionPolicy: aiExecutionPolicyPopup.titleOfSelectedItem,
+            startupCommand: startupCommandField.stringValue,
+            postConnectScript: postConnectScriptTextView.string,
+            environmentVariables: environmentVariablesTextView.string,
+            connectTimeoutSeconds: connectTimeoutSecondsField.stringValue,
+            proxyJumpMode: proxyJumpModePopup.titleOfSelectedItem,
+            proxyJumpSessionID: proxyJumpSessionIDField.stringValue,
+            proxyJumpHost: proxyJumpHostField.stringValue,
+            proxyJumpPort: proxyJumpPortField.stringValue,
+            proxyJumpUsername: proxyJumpUsernameField.stringValue,
+            proxyJumpCredentialID: proxyJumpCredentialIDField.stringValue,
+            proxyJumpPrivateKeyPath: proxyJumpPrivateKeyPathField.stringValue,
+            desktopGatewayID: desktopGatewayPopup.selectedItem?.representedObject as? String
         )
     }
 
     private func restoreProtocolFormSnapshot(for sessionProtocol: SessionSettingsProtocol) {
         let snapshot = protocolFormSnapshots[sessionProtocol]
-            ?? SessionProtocolFormSnapshot(
-                values: defaultFormValues(for: sessionProtocol),
-                automation: defaultAutomationSelection(),
-                proxyJump: .disabled
-            )
-        sshForm.restoreValues(snapshot.values)
-        selectAutomation(
-            environment: snapshot.automation.environment,
-            aiExecutionPolicy: snapshot.automation.aiExecutionPolicy,
-            startupCommand: snapshot.automation.startupCommand,
-            postConnectScript: snapshot.automation.postConnectScript,
-            environmentVariables: snapshot.automation.environmentVariables,
-            connectTimeoutMs: snapshot.automation.connectTimeoutMs
+        sshForm.restoreValues(
+            snapshot?.values ?? defaultFormValues(for: sessionProtocol),
+            nameWasAutofilled: snapshot?.nameWasAutofilled ?? false
         )
-        selectProxyJump(snapshot.proxyJump)
+        environmentPopup.selectItem(withTitle: snapshot?.environment ?? L10n.SessionSettings.environmentDevelopment)
+        aiExecutionPolicyPopup.selectItem(withTitle: snapshot?.aiExecutionPolicy ?? L10n.SessionSettings.aiPolicyInherit)
+        startupCommandField.stringValue = snapshot?.startupCommand ?? ""
+        postConnectScriptTextView.string = snapshot?.postConnectScript ?? ""
+        environmentVariablesTextView.string = snapshot?.environmentVariables ?? ""
+        connectTimeoutSecondsField.stringValue = snapshot?.connectTimeoutSeconds
+            ?? secondsString(from: SSHConnectionDefaults.fastConnectTimeoutMs)
+        proxyJumpModePopup.selectItem(withTitle: snapshot?.proxyJumpMode ?? L10n.SessionSettings.proxyJumpDisabled)
+        proxyJumpSessionIDField.stringValue = snapshot?.proxyJumpSessionID ?? ""
+        proxyJumpHostField.stringValue = snapshot?.proxyJumpHost ?? ""
+        proxyJumpPortField.stringValue = snapshot?.proxyJumpPort ?? "22"
+        proxyJumpUsernameField.stringValue = snapshot?.proxyJumpUsername ?? ""
+        proxyJumpCredentialIDField.stringValue = snapshot?.proxyJumpCredentialID ?? ""
+        proxyJumpPrivateKeyPathField.stringValue = snapshot?.proxyJumpPrivateKeyPath ?? ""
+        refreshProxyJumpModeFields()
+        selectDesktopGateway(snapshot?.desktopGatewayID)
     }
 
     private func defaultFormValues(for sessionProtocol: SessionSettingsProtocol) -> SessionSidebarSessionFormValues {
@@ -1448,19 +1486,10 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         )
     }
 
-    private func defaultAutomationSelection() -> SessionAutomationSelection {
-        SessionAutomationSelection(
-            environment: "development",
-            aiExecutionPolicy: "inherit",
-            startupCommand: "",
-            postConnectScript: "",
-            environmentVariables: [],
-            connectTimeoutMs: nil
-        )
-    }
-
     private func formMode(for sessionProtocol: SessionSettingsProtocol) -> SessionSidebarSessionFormMode {
         switch sessionProtocol {
+        case .rdp:
+            return .rdp
         case .serial:
             return .serial
         case .console:
@@ -1572,28 +1601,37 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         }
     }
 
+    private var hasValidDisplay: Bool {
+        selectedProtocol != .rdp || rdpDisplay.settings != nil
+    }
+
     private func refreshProtocolState() {
         sshForm.view.isHidden = !selectedProtocol.isAvailableForSaving
         serialAdvancedView.isHidden = selectedProtocol != .serial
         serialAdvancedHeightConstraint?.isActive = selectedProtocol != .serial
-        rdpAdvancedView.isHidden = selectedProtocol != .rdp
-        rdpAdvancedHeightConstraint?.isActive = selectedProtocol != .rdp
+        let isDesktop = selectedProtocol == .rdp || selectedProtocol == .vnc
+        rdpAdvancedView.isHidden = !isDesktop
+        rdpOnlyRows.forEach { $0.isHidden = selectedProtocol != .rdp }
+        rdpDisplayHint.isHidden = hasValidDisplay
+        rdpAdvancedHeightConstraint?.isActive = !isDesktop
         unsupportedContainer.isHidden = selectedProtocol.isAvailableForSaving
         unsupportedLabel.stringValue = selectedProtocol.isAvailableForSaving
             ? ""
             : L10n.SessionSettings.unsupportedProtocol(selectedProtocol.label)
-        automationView.isHidden = !selectedProtocol.isAvailableForSaving || selectedProtocol == .console
-        startupActionsView.isHidden = !selectedProtocol.isAvailableForSaving || selectedProtocol == .console
+        let isRDP = selectedProtocol == .rdp
+        automationView.isHidden = !selectedProtocol.isAvailableForSaving || selectedProtocol == .console || isRDP
+        startupActionsView.isHidden = automationView.isHidden
         proxyJumpView.isHidden = selectedProtocol != .ssh
             && selectedProtocol != .sftp
             && selectedProtocol != .scp
         let showsSessionIcon = selectedProtocol == .ssh
         sessionIconView.isHidden = !showsSessionIcon
         sessionIconHeightConstraint?.constant = showsSessionIcon ? 36 : 0
+        updateDetailBottom()
 
         if selectedProtocol.isAvailableForSaving {
-            let canSave = sshForm.isValidForSaving && (selectedProtocol != .console || consoleConfig != nil)
-            let canConnect = sshForm.isValidForConnecting && (selectedProtocol != .console || consoleConfig != nil)
+            let canSave = hasValidDisplay && sshForm.isValidForSaving && (selectedProtocol != .console || consoleConfig != nil)
+            let canConnect = hasValidDisplay && sshForm.isValidForConnecting && (selectedProtocol != .console || consoleConfig != nil)
             saveButton.isEnabled = canSave
             connectButton.isEnabled = canConnect
             testingSaveButton?.isEnabled = canSave
@@ -1602,6 +1640,19 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
             connectButton.isEnabled = false
             testingSaveButton?.isEnabled = false
         }
+    }
+
+    private func updateDetailBottom() {
+        guard let viewport = detailContainer.enclosingScrollView?.contentView else { return }
+        // Hidden sections retain their constraints. The unsupported message alone fills the viewport.
+        let lastSection = detailSections.last { !$0.isHidden }
+        let boundary = lastSection ?? viewport
+        guard detailBottom?.secondItem !== boundary else { return }
+        detailBottom?.isActive = false
+        detailBottom = detailContainer.bottomAnchor.constraint(
+            equalTo: boundary.bottomAnchor, constant: lastSection == nil ? 0 : 12
+        )
+        detailBottom?.isActive = true
     }
 
     private func configureConsoleScanAction() {
@@ -1683,12 +1734,41 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         serialStorageHintLabel.maximumNumberOfLines = 2
         serialStorageHintLabel.widthAnchor.constraint(equalToConstant: 250).isActive = true
 
+        // The hidden protocol pane collapses to zero, while its stack retains non-zero row spacing.
+        let contentHeight = stack.bottomAnchor.constraint(equalTo: serialAdvancedView.bottomAnchor)
+        contentHeight.priority = .defaultHigh
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: serialAdvancedView.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: serialAdvancedView.trailingAnchor),
             stack.topAnchor.constraint(equalTo: serialAdvancedView.topAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: serialAdvancedView.bottomAnchor)
+            contentHeight
         ])
+    }
+
+    private func selectDesktopGateway(_ id: String?) {
+        guard let id else { desktopGatewayPopup.selectItem(at: 0); return }
+        if desktopGatewayPopup.indexOfItem(withRepresentedObject: id) == -1 {
+            let item = NSMenuItem(title: "原 SSH 网关不可用，请重新选择", action: nil, keyEquivalent: "")
+            item.representedObject = id
+            desktopGatewayPopup.menu?.addItem(item)
+        }
+        desktopGatewayPopup.selectItem(at: desktopGatewayPopup.indexOfItem(withRepresentedObject: id))
+    }
+
+    private func refreshDesktopGatewayAccess() {
+        desktopGatewayPopup.autoenablesItems = false
+        for item in desktopGatewayPopup.itemArray where item.representedObject != nil {
+            item.isEnabled = licenseAccess.isEnabled(.sshTunnel)
+        }
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard notification.object as? NSTextField === rdpDomainField else { return }
+        updateRDPDomainMatch()
+    }
+
+    private func updateRDPDomainMatch() {
+        sshForm.matchesSavedRDPDomain = rdpDomainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == savedRDPDomain
     }
 
     private func configureRDPAdvancedView() {
@@ -1702,61 +1782,63 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        let header = NSTextField(labelWithString: "RDP 配置")
-        header.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
-        header.setContentHuggingPriority(.required, for: .horizontal)
-
-        // Domain 字段
-        let domainLabel = NSTextField(labelWithString: "域（可选）：")
-        domainLabel.font = .systemFont(ofSize: NSFont.systemFontSize)
-        let domainRow = NSStackView(views: [domainLabel, rdpDomainField])
-        domainRow.orientation = .horizontal
-        domainRow.alignment = .firstBaseline
-        domainRow.spacing = 8
-        domainRow.distribution = .fill
-        domainRow.translatesAutoresizingMaskIntoConstraints = false
-
-        rdpDomainField.placeholderString = "domain.local"
-        rdpDomainField.font = .systemFont(ofSize: NSFont.systemFontSize)
-        rdpDomainField.widthAnchor.constraint(equalToConstant: 180).isActive = true
-
-        // Security 弹出菜单
-        let securityLabel = NSTextField(labelWithString: "安全类型：")
-        securityLabel.font = .systemFont(ofSize: NSFont.systemFontSize)
-        let securityRow = NSStackView(views: [securityLabel, rdpSecurityPopup])
-        securityRow.orientation = .horizontal
-        securityRow.alignment = .firstBaseline
-        securityRow.spacing = 8
-        securityRow.distribution = .fill
-        securityRow.translatesAutoresizingMaskIntoConstraints = false
-
-        rdpSecurityPopup.addItems(
-            withTitles: RDPSecurityType.supportedConnectionTypes.map { $0.rawValue.uppercased() }
-        )
-        rdpSecurityPopup.selectItem(withTitle: "NLA")
-        rdpSecurityPopup.font = .systemFont(ofSize: NSFont.systemFontSize)
-        rdpSecurityPopup.widthAnchor.constraint(equalToConstant: 120).isActive = true
-
-        // Ignore Cert 复选框
-        let ignoreCertRow = NSStackView(views: [rdpIgnoreCertCheckbox])
-        ignoreCertRow.orientation = .horizontal
-        ignoreCertRow.alignment = .centerY
-        ignoreCertRow.spacing = 8
-        ignoreCertRow.distribution = .fill
-        ignoreCertRow.translatesAutoresizingMaskIntoConstraints = false
-        rdpIgnoreCertCheckbox.state = .off
-
-        stack.addArrangedSubview(header)
-        stack.addArrangedSubview(domainRow)
-        stack.addArrangedSubview(securityRow)
-        stack.addArrangedSubview(ignoreCertRow)
+        StacioDesignSystem.styleTextField(rdpDomainField)
+        rdpDomainField.delegate = self
+        rdpDomainField.placeholderString = "可选，如 CORP"
+        rdpDomainField.setAccessibilityIdentifier("Stacio.SessionSettings.rdp.domain")
+        rdpDomainField.setAccessibilityLabel("域")
+        StacioDesignSystem.stylePopupButton(rdpSecurityPopup)
+        rdpSecurityPopup.addItems(withTitles: RDPSecurityType.supportedConnectionTypes.map { $0.rawValue.uppercased() })
+        rdpSecurityPopup.setAccessibilityLabel("安全类型")
+        rdpSecurityPopup.toolTip = RDPSecurityType.nla.displayName
+        rdpIgnoreCertSwitch.setAccessibilityLabel("忽略证书验证")
+        rdpDisplay.onChange = { [weak self] in self?.refreshProtocolState() }
+        rdpDisplayHint.textColor = .systemRed
+        rdpDisplayHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        StacioDesignSystem.stylePopupButton(desktopGatewayPopup)
+        desktopGatewayPopup.addItem(withTitle: "直接连接")
+        for gateway in desktopGateways {
+            let item = NSMenuItem(title: "经 SSH 网关 · \(gateway.title)", action: nil, keyEquivalent: "")
+            item.representedObject = gateway.id
+            desktopGatewayPopup.menu?.addItem(item)
+        }
+        desktopGatewayPopup.setAccessibilityIdentifier("Stacio.SessionSettings.desktopGateway")
+        desktopGatewayPopup.setAccessibilityLabel("连接方式")
+        desktopGatewayPopup.cell?.lineBreakMode = .byTruncatingMiddle
+        if selectedProtocol == .rdp || selectedProtocol == .vnc {
+            selectDesktopGateway(try? DesktopSessionRoute.gatewayID(from: existingSerialConfigJSON))
+        }
+        refreshDesktopGatewayAccess()
+        desktopGatewayPopup.toolTip = "桌面会话可通过此网关连接。隧道可在全局「隧道」列表中独立启停。"
+        let gatewayRow = RDPFormLayout.row("连接方式", desktopGatewayPopup)
+        rdpOnlyRows = [
+            RDPFormLayout.row("域", rdpDomainField),
+            RDPFormLayout.row("安全类型", rdpSecurityPopup),
+            RDPFormLayout.row("忽略证书", rdpIgnoreCertSwitch, fill: false),
+            RDPFormLayout.row("分辨率", rdpDisplay.resolution),
+            RDPFormLayout.row("画质", rdpDisplay.quality)
+        ]
+        for row in [gatewayRow] + rdpOnlyRows {
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalToConstant: 348).isActive = true
+        }
+        stack.addArrangedSubview(rdpDisplayHint)
+        let sharingHint = NSTextField(wrappingLabelWithString: "连接后，可在标签栏右侧设置共享目录和 USB 重定向，也可在「连接选项…」中提前选择。")
+        sharingHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        sharingHint.textColor = .secondaryLabelColor
+        let hintRow = RDPFormLayout.row("", sharingHint)
+        hintRow.widthAnchor.constraint(equalToConstant: 348).isActive = true
+        stack.addArrangedSubview(hintRow)
+        rdpOnlyRows.append(hintRow)
 
         rdpAdvancedView.addSubview(stack)
+        let contentHeight = stack.bottomAnchor.constraint(equalTo: rdpAdvancedView.bottomAnchor)
+        contentHeight.priority = .defaultHigh
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: rdpAdvancedView.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: rdpAdvancedView.trailingAnchor),
             stack.topAnchor.constraint(equalTo: rdpAdvancedView.topAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: rdpAdvancedView.bottomAnchor)
+            contentHeight
         ])
         rdpAdvancedHeightConstraint = rdpAdvancedView.heightAnchor.constraint(equalToConstant: 0)
         rdpAdvancedView.isHidden = true
@@ -1827,7 +1909,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
             stack.leadingAnchor.constraint(equalTo: automationView.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: automationView.trailingAnchor),
             stack.topAnchor.constraint(equalTo: automationView.topAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: automationView.bottomAnchor)
+            stack.bottomAnchor.constraint(equalTo: automationView.bottomAnchor)
         ])
     }
 
@@ -1930,7 +2012,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
             stack.leadingAnchor.constraint(equalTo: startupActionsView.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: startupActionsView.trailingAnchor),
             stack.topAnchor.constraint(equalTo: startupActionsView.topAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: startupActionsView.bottomAnchor)
+            stack.bottomAnchor.constraint(equalTo: startupActionsView.bottomAnchor)
         ])
     }
 
@@ -1945,7 +2027,8 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
                 L10n.SessionSettings.proxyJumpSavedSession,
                 L10n.SessionSettings.proxyJumpManual
             ],
-            selectedTitle: L10n.SessionSettings.proxyJumpDisabled
+            selectedTitle: L10n.SessionSettings.proxyJumpDisabled,
+            width: 292
         )
         proxyJumpModePopup.target = self
         proxyJumpModePopup.action = #selector(proxyJumpModeChanged(_:))
@@ -1987,7 +2070,6 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         stack.translatesAutoresizingMaskIntoConstraints = false
         proxyJumpView.addSubview(stack)
         NSLayoutConstraint.activate([
-            proxyJumpModePopup.widthAnchor.constraint(equalToConstant: 292),
             proxyJumpSessionIDField.widthAnchor.constraint(equalToConstant: 292),
             proxyJumpHostField.widthAnchor.constraint(equalToConstant: 292),
             proxyJumpPortField.widthAnchor.constraint(equalToConstant: 72),
@@ -1997,7 +2079,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
             stack.leadingAnchor.constraint(equalTo: proxyJumpView.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: proxyJumpView.trailingAnchor),
             stack.topAnchor.constraint(equalTo: proxyJumpView.topAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: proxyJumpView.bottomAnchor)
+            stack.bottomAnchor.constraint(equalTo: proxyJumpView.bottomAnchor)
         ])
         refreshProxyJumpModeFields()
     }
@@ -2340,7 +2422,7 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         (
             domain: rdpDomainField.stringValue,
             security: rdpSecurityPopup.titleOfSelectedItem ?? "",
-            ignoreCert: rdpIgnoreCertCheckbox.state == .on
+            ignoreCert: rdpIgnoreCertSwitch.state == .on
         )
     }
 
@@ -2350,8 +2432,9 @@ final class SessionSettingsViewController: NSViewController, NSTableViewDataSour
         ignoreCert: Bool
     ) {
         rdpDomainField.stringValue = domain
+        updateRDPDomainMatch()
         rdpSecurityPopup.selectItem(withTitle: security.uppercased())
-        rdpIgnoreCertCheckbox.state = ignoreCert ? .on : .off
+        rdpIgnoreCertSwitch.state = ignoreCert ? .on : .off
     }
 
     var serialAdvancedLabelsForTesting: [String] {
@@ -2655,6 +2738,7 @@ final class SessionSettingsWindowController: NSWindowController, NSWindowDelegat
         draftFactory: SessionSidebarSessionDraftFactory,
         errorPresenter: SessionSidebarErrorPresenting,
         existingSerialConfigJSON: String? = nil,
+        desktopGateways: [TunnelEndpointSession] = [],
         licenseAccess: any LicenseFeatureAccessProviding = UnrestrictedLicenseFeatureAccessProvider(),
         initialProtocol: SessionSettingsProtocol? = nil,
         selectableProtocols: [SessionSettingsProtocol] = SessionSettingsProtocol.selectableCases,
@@ -2665,6 +2749,7 @@ final class SessionSettingsWindowController: NSWindowController, NSWindowDelegat
             selectedFolderID: selectedFolderID,
             draftFactory: draftFactory,
             existingSerialConfigJSON: existingSerialConfigJSON,
+            desktopGateways: desktopGateways,
             licenseAccess: licenseAccess,
             initialProtocol: initialProtocol,
             selectableProtocols: selectableProtocols

@@ -177,6 +177,7 @@ pub fn preview_stacio_json_import(
     let existing = existing_set(existing_session_names);
     let folders_by_id = folder_paths_by_id(&bundle.folders);
     let mut ignored_advanced_configuration = false;
+    let mut desktop_needs_gateway = false;
     let mut sanitized_or_rejected_console_configuration = false;
     let sessions = bundle
         .sessions
@@ -184,6 +185,7 @@ pub fn preview_stacio_json_import(
         .filter_map(|session| {
             let (preview, notice) = stacio_json_preview_session(session, &folders_by_id, &existing);
             match notice {
+                ImportConfigurationNotice::DesktopGateway => desktop_needs_gateway = true,
                 ImportConfigurationNotice::None => {}
                 ImportConfigurationNotice::Advanced => ignored_advanced_configuration = true,
                 ImportConfigurationNotice::Console => {
@@ -195,7 +197,16 @@ pub fn preview_stacio_json_import(
         .collect::<Vec<_>>();
     let mut warnings = Vec::new();
     if ignored_advanced_configuration {
-        warnings.push("为安全起见，导入文件中的高级和自动执行配置已忽略，仅保留会话图标；请在导入后检查会话设置。".to_string());
+        warnings.push(
+            "为安全起见，导入文件中未经验证的高级和自动执行配置已忽略，请在导入后检查会话设置。"
+                .to_string(),
+        );
+    }
+    if desktop_needs_gateway {
+        warnings.push(
+            "导入的桌面会话使用 SSH 隧道，请在会话设置中重新选择本机保存的 SSH 网关后再连接。"
+                .into(),
+        );
     }
     if sanitized_or_rejected_console_configuration {
         warnings.push("Console 配置已按安全合同规范化，无法验证的 Console 会话已跳过；请在导入后检查设备绑定。".to_string());
@@ -235,6 +246,58 @@ fn stacio_json_preview_session(
             } else {
                 ImportConfigurationNotice::None
             },
+        )
+    } else if matches!(protocol.as_str(), "vnc" | "rdp") {
+        let raw = match exported.config_json {
+            Some(serde_json::Value::String(raw)) => serde_json::from_str(&raw).ok(),
+            None | Some(serde_json::Value::Null) => Some(serde_json::json!({})),
+            object => object,
+        };
+        let Some(object) = raw.as_ref().and_then(serde_json::Value::as_object) else {
+            return (None, ImportConfigurationNotice::Advanced);
+        };
+        let mut safe = serde_json::Map::new();
+        let mut notice = ImportConfigurationNotice::None;
+        if protocol == "rdp" {
+            safe.extend(crate::domain::session::rdp_display_preferences(object));
+            if let Some(domain) = object.get("rdpDomain").and_then(|v| v.as_str()) {
+                safe.insert("rdpDomain".into(), domain.into());
+            }
+            if let Some(mode @ ("nla" | "tls")) = object.get("rdpSecurity").and_then(|v| v.as_str())
+            {
+                safe.insert("rdpSecurity".into(), mode.into());
+            }
+        }
+        if object.keys().any(|k| {
+            if safe.contains_key(k) {
+                return false;
+            }
+            !matches!(
+                k.as_str(),
+                "kind"
+                    | "host"
+                    | "port"
+                    | "username"
+                    | "rdpSecurity"
+                    | "rdpDomain"
+                    | "rdpIgnoreCert"
+                    | "desktopGatewayID"
+            )
+        }) || object.get("rdpIgnoreCert").and_then(|v| v.as_bool()) == Some(true)
+        {
+            notice = ImportConfigurationNotice::Advanced;
+        }
+        if object.contains_key("desktopGatewayID") {
+            // Source database IDs cannot safely identify gateways in this database.
+            safe.insert(
+                "desktopGatewayID".into(),
+                "imported-gateway-needs-selection".into(),
+            );
+            notice = ImportConfigurationNotice::DesktopGateway;
+        }
+        (
+            (!safe.is_empty()).then(|| serde_json::Value::Object(safe).to_string()),
+            notice,
         )
     } else {
         let (config_json, ignored_configuration) =
@@ -276,7 +339,7 @@ fn stacio_json_preview_session(
 
     if !matches!(
         protocol.as_str(),
-        "ssh" | "sftp" | "scp" | "ftp" | "telnet" | "vnc"
+        "ssh" | "sftp" | "scp" | "ftp" | "telnet" | "vnc" | "rdp"
     ) {
         return (None, notice);
     }
@@ -315,6 +378,7 @@ fn stacio_json_preview_session(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImportConfigurationNotice {
+    DesktopGateway,
     None,
     Advanced,
     Console,
@@ -497,6 +561,7 @@ fn default_import_port(protocol: &str) -> Option<u16> {
         "ftp" => Some(21),
         "telnet" => Some(23),
         "vnc" => Some(5900),
+        "rdp" => Some(3389),
         _ => None,
     }
 }
@@ -822,6 +887,37 @@ mod import_tests {
         assert!(!serialized.contains("cred_should_not_round_trip"));
         assert!(!serialized.contains("last_opened_at"));
         assert!(!serialized.contains("password"));
+    }
+
+    #[test]
+    fn imported_desktops_require_a_local_gateway_and_keep_certificate_checks_enabled() {
+        for (kind, port) in [("rdp", 3389), ("vnc", 5900)] {
+            let raw = serde_json::json!({
+                "format":"stacio.sessions.v1", "folders":[],
+                "sessions":[{"id":"desktop","name":"Desktop","protocol":kind,"host":"desktop.internal",
+                    "port":port,"tags":[],"config_json":{"desktopGatewayID":"source-gateway",
+                    "rdpIgnoreCert":true,"rdpSecurity":"nla","password":"discard",
+                    "rdpWidth":1920,"rdpHeight":1080,"rdpQuality":6}}]
+            }).to_string();
+            let preview = preview_stacio_json_import(&raw, vec![]).unwrap();
+            assert_eq!(preview.sessions.len(), 1);
+            let json = preview.sessions[0].config_json.as_ref().unwrap();
+            let saved: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(
+                saved["desktopGatewayID"],
+                "imported-gateway-needs-selection"
+            );
+            assert!(saved.get("rdpIgnoreCert").is_none());
+            if kind == "rdp" {
+                assert_eq!(saved["rdpWidth"], 1920);
+                assert_eq!(saved["rdpHeight"], 1080);
+                assert_eq!(saved["rdpQuality"], 6);
+            } else {
+                assert!(saved.get("rdpWidth").is_none());
+            }
+            assert!(!json.contains("discard"));
+            assert!(preview.warnings.iter().any(|w| w.contains("SSH 网关")));
+        }
     }
 
     #[test]

@@ -22,7 +22,7 @@ use ironrdp_pdu::input::mouse::PointerFlags;
 #[cfg(any(feature = "dvc-pipe-proxy", all(windows, feature = "dvc-com-plugin")))]
 use ironrdp_pdu::pdu_other_err;
 use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
-use ironrdp_pdu::rdp::client_info::PerformanceFlags;
+use ironrdp_pdu::rdp::client_info::{CompressionType as WireCompression, PerformanceFlags};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{
     ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason, SessionResult, fast_path,
@@ -99,8 +99,16 @@ pub fn network_characteristics_output(request: AutoDetectRequest) -> Option<RdpO
     }
 }
 
+/// A device update runs on the connection loop, which owns the RDPDR channel.
+#[cfg(feature = "rdpdr")]
+pub trait DriveUpdate: std::fmt::Debug + Send {
+    fn apply(self: Box<Self>, channel: &mut ironrdp_rdpdr::Rdpdr) -> Vec<SvcMessage>;
+}
+
 #[derive(Debug)]
 pub enum RdpInputEvent {
+    #[cfg(feature = "rdpdr")]
+    DriveUpdate(Box<dyn DriveUpdate>),
     Resize {
         width: u16,
         height: u16,
@@ -123,6 +131,8 @@ pub enum RdpInputEvent {
         channel_id: u32,
         messages: Vec<SvcMessage>,
     },
+    #[cfg(feature = "usb")]
+    Usb(ironrdp_rdpeusb_native::UrbdrcEvent),
 }
 
 /// A duplicated descriptor for the real TCP transport. Keeping a duplicate
@@ -187,16 +197,19 @@ pub struct RdpClient {
     output_event_sender: mpsc::Sender<RdpOutputEvent>,
     input_event_sender: mpsc::UnboundedSender<RdpInputEvent>,
     input_event_receiver: mpsc::UnboundedReceiver<RdpInputEvent>,
+    usb_channel_activity: tokio::sync::watch::Sender<usize>,
 }
 
 impl RdpClient {
     pub fn new(config: Config, output_event_sender: mpsc::Sender<RdpOutputEvent>) -> Self {
         let (input_event_sender, input_event_receiver) = mpsc::unbounded_channel();
+        let (usb_channel_activity, _) = tokio::sync::watch::channel(0);
         Self {
             config,
             output_event_sender,
             input_event_sender,
             input_event_receiver,
+            usb_channel_activity,
         }
     }
 
@@ -296,9 +309,20 @@ impl RdpClient {
         loop {
             let (connection_result, framed, tcp_rtt_sampler) = match &self.config.transport {
                 Transport::Direct => {
-                    match connect_direct(&self.config, &self.input_event_sender, cliprdr_factory)
-                        .await
-                    {
+                    // Close can arrive before the input event loop exists. Dropping
+                    // the output receiver must also cancel TCP, TLS and NLA work.
+                    let result = tokio::select! {
+                        biased;
+                        _ = self.output_event_sender.closed() => return,
+                        result = connect_direct(
+                            &self.config,
+                            &self.input_event_sender,
+                            cliprdr_factory,
+                            #[cfg(feature = "usb")]
+                            &self.usb_channel_activity,
+                        ) => result,
+                    };
+                    match result {
                         Ok(r) => r,
                         Err(e) => {
                             let _ = self
@@ -317,6 +341,8 @@ impl RdpClient {
                         gw,
                         &self.input_event_sender,
                         cliprdr_factory,
+                        #[cfg(feature = "usb")]
+                        &self.usb_channel_activity,
                     )
                     .await
                     {
@@ -337,6 +363,8 @@ impl RdpClient {
                         rdcp,
                         &self.input_event_sender,
                         cliprdr_factory,
+                        #[cfg(feature = "usb")]
+                        &self.usb_channel_activity,
                     )
                     .await
                     {
@@ -352,20 +380,36 @@ impl RdpClient {
                 }
             };
 
-            match active_session(
+            let session = active_session(
                 framed,
                 connection_result,
                 &self.output_event_sender,
                 &mut self.input_event_receiver,
                 self.config.fake_events_interval,
                 tcp_rtt_sampler,
-            )
-            .await
-            {
-                Ok(RdpControlFlow::ReconnectWithNewSize { width, height }) => {
-                    self.config.connector.desktop_size.width = width;
-                    self.config.connector.desktop_size.height = height;
+                {
+                    #[cfg(feature = "usb")]
+                    {
+                        self.config.live_usb.is_some() || self.config.usb.is_enabled()
+                    }
+                    #[cfg(not(feature = "usb"))]
+                    {
+                        false
+                    }
+                },
+                self.usb_channel_activity.subscribe(),
+            );
+            tokio::pin!(session);
+            let result = tokio::select! {
+                result = &mut session => result,
+                _ = self.output_event_sender.closed() => {
+                    // Allow the queued Close event to send a graceful disconnect,
+                    // but don't keep the transport (or its forward) for a silent peer.
+                    let _ = tokio::time::timeout(Duration::from_millis(250), session).await;
+                    return;
                 }
+            };
+            match result {
                 Ok(RdpControlFlow::ReconnectWithGraphicsProfile {
                     color_depth,
                     performance_flags,
@@ -414,6 +458,7 @@ fn build_connector(
     client_addr: SocketAddr,
     input_sender: &mpsc::UnboundedSender<RdpInputEvent>,
     cliprdr_factory: CliprdrFactoryRef<'_>,
+    #[cfg(feature = "usb")] usb_channel_activity: &tokio::sync::watch::Sender<usize>,
 ) -> ironrdp_connector::ClientConnector {
     // `input_sender` is only consumed by the optional DVC wirings below, and `cliprdr_factory`
     // only by the optional CLIPRDR attachment; discard them explicitly when those are compiled out.
@@ -425,6 +470,29 @@ fn build_connector(
     let mut drdynvc = ironrdp_dvc::DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
         .with_dynamic_channel(EchoClient::new());
+
+    #[cfg(feature = "usb")]
+    if config.live_usb.is_some() || config.usb.is_enabled() {
+        let sender = input_sender.clone();
+        let sink: ironrdp_rdpeusb_native::UrbdrcEventSink = Arc::new(move |event| {
+            let _ = sender.send(RdpInputEvent::Usb(event));
+        });
+        let (listener, channels) = match &config.live_usb {
+            Some(live) => {
+                let (listener, channels) = live.listener(sink);
+                (listener, Some(channels))
+            }
+            None => (
+                ironrdp_rdpeusb_native::urbdrc_listener(config.usb.clone(), sink),
+                None,
+            ),
+        };
+        drdynvc.attach_listener(crate::usb::Listener::new(
+            listener,
+            usb_channel_activity.clone(),
+            channels,
+        ));
+    }
 
     // Attach DVC pipe proxies.
     #[cfg(feature = "dvc-pipe-proxy")]
@@ -573,21 +641,69 @@ async fn connect_direct(
     config: &Config,
     input_sender: &mpsc::UnboundedSender<RdpInputEvent>,
     cliprdr_factory: CliprdrFactoryRef<'_>,
+    #[cfg(feature = "usb")] usb_channel_activity: &tokio::sync::watch::Sender<usize>,
 ) -> ConnectorResult<(ConnectionResult, UpgradedFramed, Option<TcpRttSampler>)> {
-    let dest = config.destination.to_string();
-    let stream = TcpStream::connect(&dest)
-        .await
-        .map_err(|e| ironrdp_connector::custom_err!("TCP connect", e))?;
+    let is_ssh_tunneled = config.loopback_route.is_some();
+    let dest = if let Some(route) = &config.loopback_route {
+        let port = route().map_err(|e| ironrdp_connector::custom_err!("SSH desktop tunnel", e))?;
+        format!("127.0.0.1:{port}")
+    } else {
+        config.destination.to_string()
+    };
+    let stream = TcpStream::connect(&dest).await.map_err(|e| {
+        let context = if is_ssh_tunneled {
+            "SSH desktop tunnel TCP connect"
+        } else {
+            "TCP connect"
+        };
+        ironrdp_connector::custom_err!(context, e)
+    })?;
     let client_addr = stream
         .local_addr()
         .map_err(|e| ironrdp_connector::custom_err!("get socket local address", e))?;
-    let tcp_rtt_sampler = TcpRttSampler::duplicate(&stream);
+    // The loopback socket only measures the local forwarding hop. The RDP
+    // server's AutoDetect results remain available for end-to-end quality data.
+    let tcp_rtt_sampler = tcp_rtt_sampler_for_route(&stream, is_ssh_tunneled);
     let framed = ironrdp_tokio::TokioFramed::new(stream);
 
-    let connector = build_connector(config, client_addr, input_sender, cliprdr_factory);
+    let connector = build_connector(
+        config,
+        client_addr,
+        input_sender,
+        cliprdr_factory,
+        #[cfg(feature = "usb")]
+        usb_channel_activity,
+    );
 
-    let (connection_result, framed) = tls_handshake_and_finalize(framed, connector, config).await?;
+    let handshake = tls_handshake_and_finalize(framed, connector, config);
+    let (connection_result, framed) = if config.loopback_route.is_some() {
+        match tokio::time::timeout(Duration::from_secs(15), handshake).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                return Err(ironrdp_connector::custom_err!(
+                    "SSH desktop tunnel RDP handshake",
+                    error
+                ));
+            }
+            Err(error) => {
+                return Err(ironrdp_connector::custom_err!(
+                    "RDP handshake through SSH timed out",
+                    error
+                ));
+            }
+        }
+    } else {
+        handshake.await?
+    };
     Ok((connection_result, framed, tcp_rtt_sampler))
+}
+
+fn tcp_rtt_sampler_for_route(stream: &TcpStream, is_ssh_tunneled: bool) -> Option<TcpRttSampler> {
+    if is_ssh_tunneled {
+        None
+    } else {
+        TcpRttSampler::duplicate(stream)
+    }
 }
 
 /// RDS gateway TCP → gateway auth → TLS connection.
@@ -597,6 +713,7 @@ async fn connect_gateway(
     gw: &crate::config::GatewayConfig,
     input_sender: &mpsc::UnboundedSender<RdpInputEvent>,
     cliprdr_factory: CliprdrFactoryRef<'_>,
+    #[cfg(feature = "usb")] usb_channel_activity: &tokio::sync::watch::Sender<usize>,
 ) -> ConnectorResult<(ConnectionResult, UpgradedFramed, Option<TcpRttSampler>)> {
     use ironrdp_mstsgu::GwConnectTarget;
 
@@ -616,7 +733,14 @@ async fn connect_gateway(
 
     let framed = ironrdp_tokio::TokioFramed::new(gw_stream);
 
-    let connector = build_connector(config, client_addr, input_sender, cliprdr_factory);
+    let connector = build_connector(
+        config,
+        client_addr,
+        input_sender,
+        cliprdr_factory,
+        #[cfg(feature = "usb")]
+        usb_channel_activity,
+    );
 
     let (connection_result, framed) = tls_handshake_and_finalize(framed, connector, config).await?;
     Ok((connection_result, framed, None))
@@ -628,6 +752,7 @@ async fn connect_rdcleanpath_transport(
     rdcp: &RDCleanPathConfig,
     input_sender: &mpsc::UnboundedSender<RdpInputEvent>,
     cliprdr_factory: CliprdrFactoryRef<'_>,
+    #[cfg(feature = "usb")] usb_channel_activity: &tokio::sync::watch::Sender<usize>,
 ) -> ConnectorResult<(ConnectionResult, UpgradedFramed, Option<TcpRttSampler>)> {
     let hostname = rdcp
         .url
@@ -652,7 +777,14 @@ async fn connect_rdcleanpath_transport(
     let ws = crate::ws::websocket_compat(ws);
     let mut framed = ironrdp_tokio::TokioFramed::new(ws);
 
-    let mut connector = build_connector(config, client_addr, input_sender, cliprdr_factory);
+    let mut connector = build_connector(
+        config,
+        client_addr,
+        input_sender,
+        cliprdr_factory,
+        #[cfg(feature = "usb")]
+        usb_channel_activity,
+    );
 
     let destination = config.destination.to_string();
     let (upgraded, server_public_key) = rdcleanpath_handshake(
@@ -685,6 +817,9 @@ async fn connect_rdcleanpath_transport(
 
 // ── Shared TLS handshake ──────────────────────────────────────────────────────
 
+#[cfg(feature = "rustls")]
+pub use ironrdp_tls::TlsFailure;
+
 async fn tls_handshake_and_finalize<S>(
     mut framed: ironrdp_tokio::TokioFramed<S>,
     mut connector: ironrdp_connector::ClientConnector,
@@ -699,6 +834,16 @@ where
 
     let (initial_stream, leftover_bytes) = framed.into_inner();
 
+    #[cfg(feature = "rustls")]
+    let (tls_stream, tls_cert) = ironrdp_tls::upgrade_with_pin(
+        initial_stream,
+        config.destination.name(),
+        config.ignore_certificate,
+        config.certificate_pin,
+    )
+    .await
+    .map_err(|e| ironrdp_connector::custom_err!("TLS upgrade", TlsFailure::from_io(&e)))?;
+    #[cfg(not(feature = "rustls"))]
     let (tls_stream, tls_cert) = ironrdp_tls::upgrade(
         initial_stream,
         config.destination.name(),
@@ -890,11 +1035,52 @@ where
 
 // ── Active session ────────────────────────────────────────────────────────────
 
+struct GraphicsProfile {
+    color_depth: u32,
+    performance_flags: PerformanceFlags,
+}
+
+#[derive(Default)]
+struct DeferredGraphicsProfile {
+    pending: Option<GraphicsProfile>,
+}
+
+impl DeferredGraphicsProfile {
+    fn request(
+        &mut self,
+        profile: GraphicsProfile,
+        usb_device_active: bool,
+    ) -> Option<GraphicsProfile> {
+        self.pending = None;
+        if usb_device_active {
+            self.pending = Some(profile);
+            None
+        } else {
+            Some(profile)
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn take_when_idle(&mut self, usb_device_active: bool) -> Option<GraphicsProfile> {
+        if usb_device_active {
+            None
+        } else {
+            self.pending.take()
+        }
+    }
+}
+
+struct DesktopResize {
+    width: u32,
+    height: u32,
+    scale_factor: u32,
+    physical_size: Option<(u32, u32)>,
+}
+
 enum RdpControlFlow {
-    ReconnectWithNewSize {
-        width: u16,
-        height: u16,
-    },
     ReconnectWithGraphicsProfile {
         color_depth: u32,
         performance_flags: PerformanceFlags,
@@ -1023,6 +1209,41 @@ fn try_flush_pending_image(
     Ok(())
 }
 
+// The client advertises bulk compression at login. Windows can use it again
+// immediately after Display Control reactivates the desktop. Without a decoder
+// IronRDP passes the compressed bytes straight to the bitmap parser.
+fn reactivated_fast_path(
+    io_channel_id: u16,
+    user_channel_id: u16,
+    share_id: u32,
+    enable_server_pointer: bool,
+    pointer_software_rendering: bool,
+    compression: Option<WireCompression>,
+) -> SessionResult<fast_path::Processor> {
+    use ironrdp_bulk::{BulkCompressor, CompressionType};
+
+    let bulk_decompressor = compression
+        .map(|mode| {
+            BulkCompressor::new(match mode {
+                WireCompression::K8 => CompressionType::Rdp4,
+                WireCompression::K64 => CompressionType::Rdp5,
+                WireCompression::Rdp6 => CompressionType::Rdp6,
+                WireCompression::Rdp61 => CompressionType::Rdp61,
+            })
+        })
+        .transpose()
+        .map_err(|err| ironrdp_session::custom_err!("RDP bulk compression", err))?;
+    Ok(fast_path::ProcessorBuilder {
+        io_channel_id,
+        user_channel_id,
+        share_id,
+        enable_server_pointer,
+        pointer_software_rendering,
+        bulk_decompressor,
+    }
+    .build())
+}
+
 async fn active_session(
     framed: UpgradedFramed,
     connection_result: ConnectionResult,
@@ -1030,6 +1251,8 @@ async fn active_session(
     input_event_receiver: &mut mpsc::UnboundedReceiver<RdpInputEvent>,
     fake_events_interval: Option<Duration>,
     tcp_rtt_sampler: Option<TcpRttSampler>,
+    usb_enabled: bool,
+    mut usb_channel_activity: tokio::sync::watch::Receiver<usize>,
 ) -> SessionResult<RdpControlFlow> {
     let (mut reader, mut writer) = split_tokio_framed(framed);
     let desktop_size = connection_result.desktop_size;
@@ -1052,8 +1275,6 @@ async fn active_session(
 
     // Timer interval for driving clipboard lock timeouts.
     let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
-    let mut graphics_flush_interval = tokio::time::interval(Duration::from_millis(16));
-    graphics_flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tcp_rtt_interval = tcp_rtt_sampler.as_ref().map(|_| {
         tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(10),
@@ -1061,6 +1282,9 @@ async fn active_session(
         )
     });
     let mut pending_dirty_region: Option<InclusiveRectangle> = None;
+    let mut pending_resize: Option<DesktopResize> = None;
+    let mut has_graphics = false;
+    let mut deferred_graphics_profile = DeferredGraphicsProfile::default();
 
     // Anti-idle: track the time of the last real input and the last known mouse position so we can
     // synthesize a no-op mouse move when the session has been idle for too long. Default to the
@@ -1073,6 +1297,16 @@ async fn active_session(
 
     let disconnect_reason = 'outer: loop {
         let outputs = tokio::select! {
+            _ = usb_channel_activity.changed(), if deferred_graphics_profile.is_pending() => {
+                let active_devices = *usb_channel_activity.borrow_and_update();
+                if let Some(profile) = deferred_graphics_profile.take_when_idle(active_devices > 0) {
+                    return Ok(RdpControlFlow::ReconnectWithGraphicsProfile {
+                        color_depth: profile.color_depth,
+                        performance_flags: profile.performance_flags,
+                    });
+                }
+                Vec::new()
+            }
             frame = reader.read_pdu() => {
                 let (action, payload) = frame.map_err(|e| ironrdp_session::custom_err!("read frame", e))?;
                 trace!(?action, frame_length = payload.len(), "Frame received");
@@ -1088,20 +1322,11 @@ async fn active_session(
                         trace!(width, height, "Resize event");
                         let width = u32::from(width);
                         let height = u32::from(height);
-                        // TODO: Make adjust_display_size take and return width and height as u16.
-                        // From the function's doc comment, the width and height values must be less than or equal to 8192 pixels.
-                        // Therefore, we can remove unnecessary casts from u16 to u32 and back.
                         let (width, height) = MonitorLayoutEntry::adjust_display_size(width, height);
-                        debug!(width, height, "Adjusted display size");
-                        if let Some(response_frame) = active_stage.encode_resize(width, height, Some(scale_factor), physical_size) {
-                            vec![ActiveStageOutput::ResponseFrame(response_frame?)]
-                        } else {
-                            // TODO(#271): use the "auto-reconnect cookie": https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/15b0d1c9-2891-4adb-a45e-deb4aeeeab7c
-                            debug!("Reconnecting with new size");
-                            let width = u16::try_from(width).expect("always in the range");
-                            let height = u16::try_from(height).expect("always in the range");
-                            return Ok(RdpControlFlow::ReconnectWithNewSize { width, height })
-                        }
+                        // AppKit may send a Retina size during NLA. Keep only the
+                        // latest size. Reconnecting here tears down Windows logon.
+                        pending_resize = Some(DesktopResize { width, height, scale_factor, physical_size });
+                        Vec::new()
                     }
                     RdpInputEvent::FastPath(events) => {
                         trace!(?events);
@@ -1113,9 +1338,21 @@ async fn active_session(
                         active_stage.process_fastpath_input(&mut image, &events)?
                     }
                     RdpInputEvent::GraphicsProfile { color_depth, performance_flags } => {
+                        let profile = match deferred_graphics_profile.request(
+                            GraphicsProfile { color_depth, performance_flags },
+                            usb_enabled && *usb_channel_activity.borrow() > 0,
+                        ) {
+                            Some(profile) => profile,
+                            None => {
+                                debug!(
+                                    "Deferring RDP graphics profile until redirected USB device channels close"
+                                );
+                                continue;
+                            }
+                        };
                         return Ok(RdpControlFlow::ReconnectWithGraphicsProfile {
-                            color_depth,
-                            performance_flags,
+                            color_depth: profile.color_depth,
+                            performance_flags: profile.performance_flags,
                         });
                     }
                     RdpInputEvent::Close => {
@@ -1169,9 +1406,33 @@ async fn active_session(
                         let frame = active_stage.encode_dvc_messages(messages)?;
                         vec![ActiveStageOutput::ResponseFrame(frame)]
                     }
+                    #[cfg(feature = "rdpdr")]
+                    RdpInputEvent::DriveUpdate(change) => {
+                        use ironrdp_rdpdr::Rdpdr;
+                        let Some(channel) = active_stage.get_svc_processor_mut::<Rdpdr>() else { continue };
+                        let messages = change.apply(channel);
+                        if messages.is_empty() { continue; }
+                        let frame = active_stage.process_svc_processor_messages(
+                            ironrdp_svc::SvcProcessorMessages::<Rdpdr>::new(messages),
+                        )?;
+                        vec![ActiveStageOutput::ResponseFrame(frame)]
+                    }
+                    #[cfg(feature = "usb")]
+                    RdpInputEvent::Usb(event) => {
+                        if let Some((frame, announcement)) = crate::usb::process(&mut active_stage, event)? {
+                            writer.write_all(&frame).await
+                                .map_err(|e| ironrdp_session::custom_err!("write USB frame", e))?;
+                            if let Some(announcement) = announcement {
+                                announcement.sent();
+                            }
+                        }
+                        Vec::new()
+                    }
                 }
             }
-            _ = graphics_flush_interval.tick() => Vec::new(),
+            // Retry the coalesced patch as soon as Swift frees a slot. Nothing to
+            // poll on a static desktop, and no 16 ms delay on a fast display.
+            _ = output_event_sender.reserve(), if pending_dirty_region.is_some() => Vec::new(),
             _ = async {
                 match tcp_rtt_interval.as_mut() {
                     Some(interval) => interval.tick().await,
@@ -1243,6 +1504,7 @@ async fn active_session(
                     .await
                     .map_err(|e| ironrdp_session::custom_err!("write response", e))?,
                 ActiveStageOutput::GraphicsUpdate(region) => {
+                    has_graphics = true;
                     merge_dirty_region(
                         &mut pending_dirty_region,
                         region,
@@ -1317,23 +1579,18 @@ async fn active_session(
                                 desktop_size.width,
                                 desktop_size.height,
                             );
-                            pending_dirty_region = Some(InclusiveRectangle {
-                                left: 0,
-                                top: 0,
-                                right: desktop_size.width.saturating_sub(1),
-                                bottom: desktop_size.height.saturating_sub(1),
-                            });
-                            active_stage.set_fastpath_processor(
-                                fast_path::ProcessorBuilder {
-                                    io_channel_id: connection_activation.io_channel_id(),
-                                    user_channel_id: connection_activation.user_channel_id(),
-                                    share_id,
-                                    enable_server_pointer,
-                                    pointer_software_rendering,
-                                    bulk_decompressor: None,
-                                }
-                                .build(),
-                            );
+                            // Do not present the zero-filled allocation as a new
+                            // desktop while the display driver is starting up.
+                            pending_dirty_region = None;
+                            has_graphics = false;
+                            active_stage.set_fastpath_processor(reactivated_fast_path(
+                                connection_activation.io_channel_id(),
+                                connection_activation.user_channel_id(),
+                                share_id,
+                                enable_server_pointer,
+                                pointer_software_rendering,
+                                connection_result.compression_type,
+                            )?);
                             active_stage.set_share_id(share_id);
                             active_stage.set_enable_server_pointer(enable_server_pointer);
                             break 'activation_seq;
@@ -1359,6 +1616,34 @@ async fn active_session(
             }
         }
 
+        // A DVC id alone does not mean the server has sent its capabilities.
+        // Without Display Control, keep the original, locally scaled desktop.
+        if has_graphics
+            && pending_resize.is_some()
+            && active_stage
+                .get_dvc::<DisplayControlClient>()
+                .filter(|dvc| dvc.channel_id().is_some())
+                .and_then(|dvc| dvc.channel_processor_downcast_ref::<DisplayControlClient>())
+                .is_some_and(DisplayControlClient::ready)
+        {
+            if let Some(size) = pending_resize.take() {
+                let current = (u32::from(image.width()), u32::from(image.height()));
+                if current != (size.width, size.height) {
+                    if let Some(frame) = active_stage.encode_resize(
+                        size.width,
+                        size.height,
+                        Some(size.scale_factor),
+                        size.physical_size,
+                    ) {
+                        writer
+                            .write_all(&frame?)
+                            .await
+                            .map_err(|e| ironrdp_session::custom_err!("write display layout", e))?;
+                    }
+                }
+            }
+        }
+
         // Image delivery is latest-only. If Swift is busy, dirty rectangles
         // are unioned while `DecodedImage` keeps the authoritative desktop;
         // the next available slot is reconstructed from that latest image, so
@@ -1372,6 +1657,113 @@ async fn active_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn reactivated_fast_path_decodes_compressed_desktop() {
+        use ironrdp_bulk::{BulkCompressor, CompressionType};
+        use ironrdp_core::encode_vec;
+        use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
+        use ironrdp_pdu::fast_path::{
+            EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode,
+        };
+        use ironrdp_pdu::rdp::headers::CompressionFlags;
+
+        let rectangle = InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 15,
+            bottom: 15,
+        };
+        let pixels = [61, 41, 22, 255].repeat(16 * 16);
+        let bitmap = encode_vec(&BitmapUpdateData {
+            rectangles: vec![BitmapData {
+                rectangle: rectangle.clone(),
+                width: 16,
+                height: 16,
+                bits_per_pixel: 32,
+                compression_flags: Compression::empty(),
+                compressed_data_header: None,
+                bitmap_data: &pixels,
+            }],
+        })
+        .unwrap();
+        let mut encoder = BulkCompressor::new(CompressionType::Rdp5).unwrap();
+        let (len, flags) = encoder.compress(&bitmap).unwrap();
+        let flags = CompressionFlags::from_bits_truncate(flags as u8);
+        assert!(flags.contains(CompressionFlags::COMPRESSED));
+        let update = encode_vec(&FastPathUpdatePdu {
+            fragmentation: Fragmentation::Single,
+            update_code: UpdateCode::Bitmap,
+            compression_flags: Some(flags),
+            compression_type: Some(WireCompression::K64),
+            data: encoder.compressed_data(len),
+        })
+        .unwrap();
+        let mut packet =
+            encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), update.len())).unwrap();
+        packet.extend(update);
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 16, 16);
+        let mut processor =
+            reactivated_fast_path(1003, 1001, 1, true, false, Some(WireCompression::K64)).unwrap();
+        let updates = processor
+            .process(&mut image, &packet, &mut WriteBuf::new())
+            .unwrap();
+        assert!(
+            matches!(updates.as_slice(), [fast_path::UpdateKind::Region(region)] if region == &rectangle)
+        );
+        assert_eq!(&image.data()[..3], &[22, 41, 61]);
+    }
+
+    #[test]
+    fn graphics_profile_waits_for_redirected_usb_devices_to_close() {
+        let mut deferred = DeferredGraphicsProfile::default();
+        assert!(
+            deferred
+                .request(
+                    GraphicsProfile {
+                        color_depth: 16,
+                        performance_flags: PerformanceFlags::empty(),
+                    },
+                    true,
+                )
+                .is_none()
+        );
+        assert!(deferred.is_pending());
+        assert!(deferred.take_when_idle(true).is_none());
+
+        // Keep only the newest adaptive profile while a USB device is active.
+        assert!(
+            deferred
+                .request(
+                    GraphicsProfile {
+                        color_depth: 24,
+                        performance_flags: PerformanceFlags::empty(),
+                    },
+                    true,
+                )
+                .is_none()
+        );
+        let profile = deferred.take_when_idle(false).expect("USB channel closed");
+        assert_eq!(profile.color_depth, 24);
+        assert!(!deferred.is_pending());
+    }
+
+    #[test]
+    fn graphics_profile_applies_immediately_when_no_usb_device_is_active() {
+        let mut deferred = DeferredGraphicsProfile::default();
+        let profile = deferred
+            .request(
+                GraphicsProfile {
+                    color_depth: 16,
+                    performance_flags: PerformanceFlags::empty(),
+                },
+                false,
+            )
+            .expect("no redirected USB device to protect");
+        assert_eq!(profile.color_depth, 16);
+        assert!(!deferred.is_pending());
+    }
 
     #[test]
     fn dirty_region_conversion_uses_bgra_order_and_tight_rows() {
@@ -1409,5 +1801,19 @@ mod tests {
         };
 
         assert!(bgra_image_region(&rgba, 2, 2, &region).is_none());
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_route_does_not_sample_loopback_tcp_rtt() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let stream = TcpStream::connect(listener.local_addr().expect("listener address"))
+            .await
+            .expect("connect loopback socket");
+
+        assert!(tcp_rtt_sampler_for_route(&stream, true).is_none());
+        #[cfg(target_os = "macos")]
+        assert!(tcp_rtt_sampler_for_route(&stream, false).is_some());
     }
 }

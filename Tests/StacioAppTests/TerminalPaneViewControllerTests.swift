@@ -1186,6 +1186,7 @@ final class TerminalPaneViewControllerTests: XCTestCase {
 
         let suggestion = try XCTUnwrap(TerminalCommandCompletionEngine.suggestion(
             for: "cd /srv/ap",
+            historyCommands: ["cd /srv/app-old/deploy"],
             pathCompletionProvider: provider
         ))
 
@@ -1193,6 +1194,7 @@ final class TerminalPaneViewControllerTests: XCTestCase {
         XCTAssertEqual(provider.requests.map(\.namePrefix), ["ap"])
         XCTAssertEqual(suggestion.choices.map(\.replacement), ["/srv/app/", "/srv/api/"])
         XCTAssertEqual(suggestion.choices.map(\.kind), [.path, .path])
+        XCTAssertFalse(suggestion.visibleText.contains("app-old"))
         XCTAssertEqual(suggestion.choices.first?.detail, "目录")
         XCTAssertEqual(suggestion.insertion, "p/")
         XCTAssertTrue(suggestion.visibleText.contains("cd /srv/app/"))
@@ -1278,6 +1280,13 @@ final class TerminalPaneViewControllerTests: XCTestCase {
         let suiteName = "StacioLightCompletionPathContrast-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
+        let rootURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StacioCompletionContrast-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: rootURL.appendingPathComponent("home", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: rootURL) }
         let settingsStore = AppSettingsStore(defaults: defaults)
         settingsStore.update { settings in
             settings.terminalTheme = .light
@@ -1287,20 +1296,23 @@ final class TerminalPaneViewControllerTests: XCTestCase {
             shellPath: "/bin/zsh",
             eventSink: RecordingTerminalEventSink(),
             settingsStore: settingsStore,
+            initialDirectory: rootURL.path,
             autoStartProcess: false
         )
 
         controller.loadView()
         controller.terminalView.send(
             source: controller.terminalView,
-            data: ArraySlice(Array("cd /home/\n".utf8))
+            data: ArraySlice(Array("cd \(rootURL.path)/home/\n".utf8))
         )
         controller.terminalView.send(
             source: controller.terminalView,
-            data: ArraySlice(Array("cd /".utf8))
+            data: ArraySlice(Array("cd \(rootURL.path)/ho".utf8))
         )
 
-        let commandField = try XCTUnwrap(controller.view.firstTextField(containing: "cd /home/"))
+        let commandField = try XCTUnwrap(
+            controller.view.firstTextField(containing: "cd \(rootURL.path)/home/")
+        )
         let attributed = commandField.attributedStringValue
         let range = (attributed.string as NSString).range(of: "home/")
         XCTAssertNotEqual(range.location, NSNotFound)
@@ -1396,7 +1408,7 @@ final class TerminalPaneViewControllerTests: XCTestCase {
         XCTAssertEqual(controller.commandHintVisibleTextForTesting, "")
     }
 
-    func testLocalTerminalEnterDoesNotAcceptHistoryCompletionForCdRoot() {
+    func testLocalTerminalDoesNotSuggestHistoricalPathForCdRoot() {
         let observer = TerminalCommandInputObserver()
         let settings = AppSettings()
 
@@ -1406,7 +1418,7 @@ final class TerminalPaneViewControllerTests: XCTestCase {
             historyCommands: ["cd /home/"]
         )
 
-        XCTAssertTrue(suggestion.completionSuggestion?.visibleText.contains("cd /home/") == true)
+        XCTAssertNil(suggestion.completionSuggestion)
 
         let enter = observer.ingest(
             bytes: [13],
@@ -1440,7 +1452,49 @@ final class TerminalPaneViewControllerTests: XCTestCase {
         XCTAssertEqual(launcher.sentInput, [])
     }
 
-    func testLocalTerminalShowsHistoryCommandCompletionBeforeBuiltIns() {
+    func testEscThenTabUsesCurrentPathCandidatesInsteadOfHistoricalPath() throws {
+        let observer = TerminalCommandInputObserver()
+        let provider = RecordingTerminalPathCompletionProvider(candidates: [
+            TerminalPathCompletionCandidate(name: "app", isDirectory: true)
+        ])
+        let history = ["cd /srv/app-old/deploy"]
+
+        let initial = observer.ingest(
+            bytes: Array("cd /srv/ap".utf8),
+            historyCommands: history,
+            pathCompletionProvider: provider
+        )
+        XCTAssertEqual(initial.completionSuggestion?.choices.map(\.replacement), ["/srv/app/"])
+
+        let dismissed = observer.ingest(
+            bytes: [27],
+            historyCommands: history,
+            pathCompletionProvider: provider
+        )
+        XCTAssertNil(dismissed.completionSuggestion)
+
+        let accepted = observer.ingest(
+            bytes: [9],
+            historyCommands: history,
+            pathCompletionProvider: provider
+        )
+        XCTAssertEqual(accepted.acceptedCompletionBytes, Array("p/".utf8))
+        XCTAssertFalse(accepted.currentLine.contains("app-old"))
+    }
+
+    func testHistoryCompletionDoesNotSuggestOldPackageArguments() {
+        let suggestions = TerminalCommandCompletionEngine.suggestions(
+            for: "apt install old",
+            historyCommands: ["apt install old-package"]
+        )
+
+        XCTAssertFalse(suggestions.contains { suggestion in
+            suggestion.choices.contains { $0.kind == .history }
+        })
+        XCTAssertFalse(suggestions.contains { $0.visibleText.contains("old-package") })
+    }
+
+    func testLocalTerminalUsesBuiltInSubcommandInsteadOfHistoricalArguments() {
         let launcher = RecordingLocalTerminalLauncher()
         let controller = TerminalPaneViewController(
             runtimeID: "term_local",
@@ -1460,14 +1514,14 @@ final class TerminalPaneViewControllerTests: XCTestCase {
             data: ArraySlice(Array("docker c".utf8))
         )
 
-        XCTAssertTrue(controller.commandHintVisibleTextForTesting.contains("历史记录"))
-        XCTAssertTrue(controller.commandHintVisibleTextForTesting.contains("docker compose ps"))
+        XCTAssertFalse(controller.commandHintVisibleTextForTesting.contains("历史记录"))
+        XCTAssertTrue(controller.commandHintVisibleTextForTesting.contains("docker compose"))
 
         controller.terminalView.send(source: controller.terminalView, data: ArraySlice([9]))
 
         XCTAssertEqual(
             launcher.sentInput.map { String(decoding: $0, as: UTF8.self) },
-            ["ompose ps"]
+            ["ompose "]
         )
     }
 
@@ -1507,7 +1561,7 @@ final class TerminalPaneViewControllerTests: XCTestCase {
             terminalCommandSuggestionWordSeparators: ":"
         )
         let historySuggestion = try XCTUnwrap(TerminalCommandCompletionEngine.suggestion(
-            for: "git s",
+            for: "gi",
             settings: settings,
             historyCommands: [
                 "git",
@@ -1516,8 +1570,9 @@ final class TerminalPaneViewControllerTests: XCTestCase {
             ]
         ))
 
-        XCTAssertEqual(historySuggestion.replacement, "git status")
-        XCTAssertEqual(historySuggestion.detail, "历史记录")
+        XCTAssertEqual(historySuggestion.replacement, "git")
+        XCTAssertEqual(historySuggestion.insertion, "t ")
+        XCTAssertEqual(historySuggestion.detail, "历史命令")
 
         let separatorSuggestion = try XCTUnwrap(TerminalCommandCompletionEngine.suggestion(
             for: "docker:co",
@@ -2245,6 +2300,7 @@ final class TerminalPaneViewControllerTests: XCTestCase {
         root.addSubview(dashboardOverlay, positioned: .above, relativeTo: controller.view)
 
         window.makeKeyAndOrderFront(nil)
+        XCTAssertNil(root.firstSubview(withIdentifier: "Stacio.Terminal.searchBar"))
         controller.showFind()
 
         let searchBar = try XCTUnwrap(
@@ -2258,6 +2314,11 @@ final class TerminalPaneViewControllerTests: XCTestCase {
 
         XCTAssertTrue(root.subviews.contains(dashboardOverlay))
         XCTAssertFalse(dashboardOverlay.isHidden)
+        XCTAssertNil(searchBar.superview)
+        controller.showFind()
+        XCTAssertTrue(root.subviews.last === searchBar)
+        controller.closeTerminalSearchWithEscapeForTesting()
+        XCTAssertNil(searchBar.superview)
     }
 }
 

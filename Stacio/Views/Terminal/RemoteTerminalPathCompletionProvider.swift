@@ -4,40 +4,77 @@ import StacioCoreBindings
 public final class RemoteTerminalPathCompletionProvider: TerminalPathCompletionProviding {
     public var onCandidatesUpdated: (() -> Void)?
 
+    private struct CachedCandidates {
+        let values: [TerminalPathCompletionCandidate]
+        let storedAtUptime: TimeInterval
+    }
+
+    private static let defaultCacheLifetime: TimeInterval = 2
+
     private let bridge: RemoteFilesBridging
     private let liveSessionContextProvider: () -> TunnelLiveSessionContext?
     private let currentDirectoryProvider: () -> String
+    private let cacheLifetime: TimeInterval
+    private let uptimeProvider: () -> TimeInterval
     private let queue = DispatchQueue(label: "Stacio.RemoteTerminalPathCompletionProvider", qos: .userInitiated)
     private let lock = NSLock()
-    private var cachedCandidatesByPath: [String: [TerminalPathCompletionCandidate]] = [:]
-    private var inFlightPaths: Set<String> = []
+    private var cachedCandidatesByPath: [String: CachedCandidates] = [:]
+    private var inFlightRefreshesByPath: [String: UUID] = [:]
 
-    public init(
+    public convenience init(
         bridge: RemoteFilesBridging = CoreBridgeRemoteFilesBridge(),
         liveSessionContextProvider: @escaping () -> TunnelLiveSessionContext?,
         currentDirectoryProvider: @escaping () -> String
     ) {
+        self.init(
+            bridge: bridge,
+            liveSessionContextProvider: liveSessionContextProvider,
+            currentDirectoryProvider: currentDirectoryProvider,
+            cacheLifetime: Self.defaultCacheLifetime,
+            uptimeProvider: { ProcessInfo.processInfo.systemUptime }
+        )
+    }
+
+    init(
+        bridge: RemoteFilesBridging,
+        liveSessionContextProvider: @escaping () -> TunnelLiveSessionContext?,
+        currentDirectoryProvider: @escaping () -> String,
+        cacheLifetime: TimeInterval,
+        uptimeProvider: @escaping () -> TimeInterval
+    ) {
         self.bridge = bridge
         self.liveSessionContextProvider = liveSessionContextProvider
         self.currentDirectoryProvider = currentDirectoryProvider
+        self.cacheLifetime = max(cacheLifetime, 0)
+        self.uptimeProvider = uptimeProvider
     }
 
     public func candidates(for request: TerminalPathCompletionRequest) throws -> [TerminalPathCompletionCandidate] {
         let remotePath = resolvedRemotePath(for: request.parentPath)
-        if let cached = cachedCandidates(for: remotePath) {
-            return Self.filtered(cached, prefix: request.namePrefix)
+        if let cached = freshCachedCandidates(for: remotePath) {
+            return Self.filtered(cached.values, prefix: request.namePrefix)
         }
         refresh(remotePath: remotePath)
         return []
     }
 
     public func warm(parentPath: String) {
-        refresh(remotePath: resolvedRemotePath(for: parentPath))
+        let remotePath = resolvedRemotePath(for: parentPath)
+        invalidateCachedCandidates(for: remotePath)
+        refresh(remotePath: remotePath)
+    }
+
+    func invalidateAllCachedCandidates() {
+        lock.lock()
+        cachedCandidatesByPath.removeAll()
+        // A late response from an invalidated request must not restore stale entries.
+        inFlightRefreshesByPath.removeAll()
+        lock.unlock()
     }
 
     private func refresh(remotePath: String) {
         guard let context = liveSessionContextProvider(),
-              markRefreshInFlight(remotePath)
+              let refreshID = beginRefresh(for: remotePath)
         else {
             return
         }
@@ -55,7 +92,7 @@ public final class RemoteTerminalPathCompletionProvider: TerminalPathCompletionP
             } catch {
                 candidates = []
             }
-            self.store(candidates, for: remotePath)
+            self.store(candidates, for: remotePath, refreshID: refreshID)
             DispatchQueue.main.async { [weak self] in
                 self?.onCandidatesUpdated?()
             }
@@ -80,26 +117,52 @@ public final class RemoteTerminalPathCompletionProvider: TerminalPathCompletionP
         return base + "/" + path
     }
 
-    private func cachedCandidates(for remotePath: String) -> [TerminalPathCompletionCandidate]? {
+    private func freshCachedCandidates(for remotePath: String) -> CachedCandidates? {
         lock.lock()
         defer { lock.unlock() }
-        return cachedCandidatesByPath[remotePath]
-    }
-
-    private func markRefreshInFlight(_ remotePath: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard inFlightPaths.contains(remotePath) == false else {
-            return false
+        guard let cached = cachedCandidatesByPath[remotePath] else {
+            return nil
         }
-        inFlightPaths.insert(remotePath)
-        return true
+        guard uptimeProvider() - cached.storedAtUptime < cacheLifetime else {
+            cachedCandidatesByPath.removeValue(forKey: remotePath)
+            return nil
+        }
+        return cached
     }
 
-    private func store(_ candidates: [TerminalPathCompletionCandidate], for remotePath: String) {
+    private func beginRefresh(for remotePath: String) -> UUID? {
         lock.lock()
-        cachedCandidatesByPath[remotePath] = candidates
-        inFlightPaths.remove(remotePath)
+        defer { lock.unlock() }
+        guard inFlightRefreshesByPath[remotePath] == nil else {
+            return nil
+        }
+        let refreshID = UUID()
+        inFlightRefreshesByPath[remotePath] = refreshID
+        return refreshID
+    }
+
+    private func store(
+        _ candidates: [TerminalPathCompletionCandidate],
+        for remotePath: String,
+        refreshID: UUID
+    ) {
+        lock.lock()
+        guard inFlightRefreshesByPath[remotePath] == refreshID else {
+            lock.unlock()
+            return
+        }
+        cachedCandidatesByPath[remotePath] = CachedCandidates(
+            values: candidates,
+            storedAtUptime: uptimeProvider()
+        )
+        inFlightRefreshesByPath.removeValue(forKey: remotePath)
+        lock.unlock()
+    }
+
+    private func invalidateCachedCandidates(for remotePath: String) {
+        lock.lock()
+        cachedCandidatesByPath.removeValue(forKey: remotePath)
+        inFlightRefreshesByPath.removeValue(forKey: remotePath)
         lock.unlock()
     }
 

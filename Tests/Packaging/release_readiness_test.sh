@@ -489,6 +489,7 @@ printf 'swift %s\n' "$*" >>"$STACIO_RELEASE_TEST_LOG"
 exec "$STACIO_RELEASE_TEST_REAL_SWIFT" "$@"
 EOF
 export STACIO_RELEASE_TEST_SIGNATURE_MODE=developer-runtime
+export STACIO_RELEASE_DISTRIBUTION_MODE=developer-id
 export STACIO_NOTARY_PROFILE="test-profile"
 
 PATH="$FAKE_BIN_DIR:$PATH" \
@@ -522,9 +523,10 @@ if grep -Fq "removed-history.dmg" "$LOG_FILE"; then
   exit 1
 fi
 
-grep -Fq 'STACIO_RELEASE_LOCAL_SMOKE: "1"' "$ROOT_DIR/.github/workflows/stacio-ci.yml"
-grep -Fq 'STACIO_ALLOW_INCOMPLETE_PRODUCT_OPS_CONFIG: "1"' "$ROOT_DIR/.github/workflows/stacio-ci.yml"
-grep -Fq 'STACIO_BUILD_NUMBER: "${{ github.run_number }}"' "$ROOT_DIR/.github/workflows/stacio-ci.yml"
+# Hosted CI verifies repository policy. Packaging and release checks run locally.
+grep -Fq 'run: python3 scripts/verify-public-repo-boundary.py' "$ROOT_DIR/.github/workflows/stacio-ci.yml"
+grep -Fq 'run: python3 scripts/bundle_resources.py --check-package-block scripts/package-app.sh' "$ROOT_DIR/.github/workflows/stacio-ci.yml"
+grep -Fq 'run: python3 scripts/bundle_resources.py --check-package-swift Package.swift' "$ROOT_DIR/.github/workflows/stacio-ci.yml"
 
 expect_missing_product_ops_field_failure() {
   local key="$1"

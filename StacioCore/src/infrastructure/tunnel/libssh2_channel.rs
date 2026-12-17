@@ -12,13 +12,16 @@ use crate::services::tunnel_service::{
 };
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 const MAX_TUNNEL_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TUNNEL_CONNECTIONS: usize = 1024;
 const MAX_TUNNEL_POLL_BYTES: usize = 256 * 1024;
+const DIRECT_TCPIP_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_TUNNEL_HANDSHAKE_AGE: Duration = Duration::from_secs(30);
 // A dynamic tunnel may have many SOCKS clients waiting for an SSH direct-tcpip
 // channel. Keep each pump tick bounded so one burst of clients cannot starve
@@ -107,72 +110,96 @@ pub struct TunnelCopyStats {
     pub remote_closed: bool,
 }
 
+pub trait TunnelStream: Read + Write {
+    fn shutdown_write(&mut self) -> io::Result<()>;
+}
+
+impl TunnelStream for TcpStream {
+    fn shutdown_write(&mut self) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
+}
+
+impl TunnelStream for ssh2::Channel {
+    fn shutdown_write(&mut self) -> io::Result<()> {
+        self.send_eof().map_err(Into::into)
+    }
+}
+
+#[derive(Default)]
+struct TunnelCopyDirection {
+    pending: Vec<u8>,
+    read_eof: bool,
+    finished: bool,
+}
+
+impl TunnelCopyDirection {
+    fn poll(
+        &mut self,
+        source: &mut impl TunnelStream,
+        destination: &mut impl TunnelStream,
+    ) -> io::Result<u64> {
+        if self.finished {
+            return Ok(0);
+        }
+        let written = if self.read_eof {
+            0
+        } else {
+            let (written, eof) = pump_direction(source, destination, &mut self.pending)?;
+            self.read_eof = eof;
+            written
+        };
+        // The peer must see EOF even while the reverse direction remains open.
+        // pump_direction reads EOF only after all buffered data has been sent.
+        if self.read_eof {
+            match destination.shutdown_write() {
+                Ok(()) => self.finished = true,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(written)
+    }
+}
+
 pub struct TunnelCopyPump<C, R> {
     client: C,
     remote: R,
-    client_closed: bool,
-    remote_closed: bool,
-    client_to_remote_pending: Vec<u8>,
-    remote_to_client_pending: Vec<u8>,
+    client_to_remote: TunnelCopyDirection,
+    remote_to_client: TunnelCopyDirection,
 }
 
-impl<C, R> TunnelCopyPump<C, R>
-where
-    C: Read + Write,
-    R: Read + Write,
-{
+impl<C: TunnelStream, R: TunnelStream> TunnelCopyPump<C, R> {
     pub fn new(client: C, remote: R) -> Self {
         Self {
             client,
             remote,
-            client_closed: false,
-            remote_closed: false,
-            client_to_remote_pending: Vec::new(),
-            remote_to_client_pending: Vec::new(),
+            client_to_remote: TunnelCopyDirection::default(),
+            remote_to_client: TunnelCopyDirection::default(),
         }
     }
 
     fn enqueue_client_to_remote(&mut self, bytes: &[u8]) {
-        self.client_to_remote_pending.extend_from_slice(bytes);
+        self.client_to_remote.pending.extend_from_slice(bytes);
     }
 
     fn enqueue_remote_to_client(&mut self, bytes: &[u8]) {
-        self.remote_to_client_pending.extend_from_slice(bytes);
+        self.remote_to_client.pending.extend_from_slice(bytes);
     }
 
     pub fn poll_once(&mut self) -> io::Result<TunnelCopyStats> {
-        let (client_to_remote_bytes, client_closed) = if self.client_closed {
-            (
-                flush_pending(&mut self.remote, &mut self.client_to_remote_pending)?,
-                self.client_to_remote_pending.is_empty(),
-            )
-        } else {
-            pump_direction(
-                &mut self.client,
-                &mut self.remote,
-                &mut self.client_to_remote_pending,
-            )?
-        };
-        let (remote_to_client_bytes, remote_closed) = if self.remote_closed {
-            (
-                flush_pending(&mut self.client, &mut self.remote_to_client_pending)?,
-                self.remote_to_client_pending.is_empty(),
-            )
-        } else {
-            pump_direction(
-                &mut self.remote,
-                &mut self.client,
-                &mut self.remote_to_client_pending,
-            )?
-        };
-        self.client_closed = client_closed;
-        self.remote_closed = remote_closed;
+        let client_to_remote_bytes = self
+            .client_to_remote
+            .poll(&mut self.client, &mut self.remote)?;
+        let remote_to_client_bytes = self
+            .remote_to_client
+            .poll(&mut self.remote, &mut self.client)?;
 
         Ok(TunnelCopyStats {
             client_to_remote_bytes,
             remote_to_client_bytes,
-            client_closed: self.client_closed,
-            remote_closed: self.remote_closed,
+            client_closed: self.client_to_remote.finished,
+            remote_closed: self.remote_to_client.finished,
         })
     }
 
@@ -185,7 +212,7 @@ where
     }
 
     pub fn is_closed(&self) -> bool {
-        self.client_closed && self.remote_closed
+        self.client_to_remote.finished && self.remote_to_client.finished
     }
 
     #[cfg(test)]
@@ -278,41 +305,56 @@ impl<C> AcceptedTunnelClient<C> {
 }
 
 pub trait TunnelClientAcceptor {
-    type Client: Read + Write;
+    type Client: TunnelStream;
 
     fn accept(&mut self) -> io::Result<Option<AcceptedTunnelClient<Self::Client>>>;
 }
 
 pub trait TunnelRemoteChannelOpener {
-    type Remote: Read + Write;
+    type Remote: TunnelStream;
 
     fn open_channel(&mut self, request: Libssh2TunnelOpenRequest) -> io::Result<Self::Remote>;
+
+    fn keepalive(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub trait RemoteForwardChannelAcceptor {
-    type Remote: Read + Write;
+    type Remote: TunnelStream;
 
     fn accept(&mut self) -> io::Result<Option<Self::Remote>>;
+
+    fn keepalive(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub trait TunnelTargetConnector {
-    type Target: Read + Write;
+    type Target: TunnelStream;
 
     fn connect(&mut self, host: &str, port: u16) -> io::Result<Self::Target>;
 }
 
 pub struct TcpTunnelClientAcceptor {
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
+    next_listener: usize,
 }
 
 impl TcpTunnelClientAcceptor {
     pub fn bind(host: &str, port: u16) -> io::Result<Self> {
-        Self::from_listener(TcpListener::bind((host, port))?)
+        Ok(Self {
+            listeners: super::bind_listeners(host, port)?,
+            next_listener: 0,
+        })
     }
 
     pub fn from_listener(listener: TcpListener) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
-        Ok(Self { listener })
+        Ok(Self {
+            listeners: vec![listener],
+            next_listener: 0,
+        })
     }
 }
 
@@ -320,28 +362,32 @@ impl TunnelClientAcceptor for TcpTunnelClientAcceptor {
     type Client = TcpStream;
 
     fn accept(&mut self) -> io::Result<Option<AcceptedTunnelClient<Self::Client>>> {
-        match self.listener.accept() {
-            Ok((stream, address)) => {
-                stream.set_nonblocking(true)?;
-                // Tunnel traffic is interactive and commonly consists of
-                // small request/response packets. Disable Nagle buffering so
-                // terminal and database clients do not pay an extra delay.
-                let _ = stream.set_nodelay(true);
-                Ok(Some(AcceptedTunnelClient::new(
-                    stream,
-                    address.ip().to_string(),
-                    address.port(),
-                )))
+        for _ in 0..self.listeners.len() {
+            let index = self.next_listener;
+            self.next_listener = (index + 1) % self.listeners.len();
+            match self.listeners[index].accept() {
+                Ok((stream, address)) => {
+                    stream.set_nonblocking(true)?;
+                    let _ = stream.set_nodelay(true);
+                    return Ok(Some(AcceptedTunnelClient::new(
+                        stream,
+                        address.ip().to_string(),
+                        address.port(),
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => return Err(error),
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            Err(error) => Err(error),
         }
+        Ok(None)
     }
 }
 
 pub struct Libssh2DirectTcpIpOpener {
     session: Option<Libssh2ConnectedSession>,
     opened_count: usize,
+    opening_since: Option<Instant>,
+    abandoned: Option<Libssh2TunnelOpenRequest>,
 }
 
 impl Libssh2DirectTcpIpOpener {
@@ -349,6 +395,8 @@ impl Libssh2DirectTcpIpOpener {
         Self {
             session: Some(session),
             opened_count: 0,
+            opening_since: None,
+            abandoned: None,
         }
     }
 
@@ -357,11 +405,35 @@ impl Libssh2DirectTcpIpOpener {
         Self {
             session: None,
             opened_count: 0,
+            opening_since: None,
+            abandoned: None,
         }
     }
 
     pub fn opened_count(&self) -> usize {
         self.opened_count
+    }
+
+    fn try_open(&self, request: &Libssh2TunnelOpenRequest) -> io::Result<ssh2::Channel> {
+        let Some(session) = self.session.as_ref() else {
+            return Err(io::Error::from(io::ErrorKind::NotConnected));
+        };
+        // Never wait under the shared pump lock, even for an unreachable target.
+        with_temporary_blocking(session.session(), false, || {
+            session.session().channel_direct_tcpip(
+                &request.remote_host,
+                request.remote_port,
+                Some((&request.origin_host, request.origin_port)),
+            )
+        })
+        .map_err(|error| {
+            let error = io::Error::from(error);
+            if is_would_block_io_error(&error) {
+                io::Error::from(io::ErrorKind::WouldBlock)
+            } else {
+                error
+            }
+        })
     }
 }
 
@@ -369,46 +441,39 @@ impl TunnelRemoteChannelOpener for Libssh2DirectTcpIpOpener {
     type Remote = ssh2::Channel;
 
     fn open_channel(&mut self, request: Libssh2TunnelOpenRequest) -> io::Result<Self::Remote> {
-        let Some(session) = self.session.as_ref() else {
-            return Err(io::Error::from(io::ErrorKind::NotConnected));
-        };
+        // The next client must never inherit an unfinished direct-tcpip request.
+        if self.abandoned.is_some() {
+            return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+        }
+        let started = self.opening_since.take().unwrap_or_else(Instant::now);
+        let result = self.try_open(&request);
+        let pending = matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+        if started.elapsed() >= DIRECT_TCPIP_TIMEOUT {
+            if pending {
+                self.abandoned = Some(request);
+            }
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        if pending {
+            self.opening_since = Some(started);
+        } else if result.is_ok() {
+            self.opened_count += 1;
+        }
+        result
+    }
 
-        // A direct-tcpip request is a small SSH handshake of its own. Keep the
-        // tunnel session non-blocking while it completes so one unreachable
-        // browser target cannot hold the whole SOCKS worker for the session's
-        // 60-second libssh2 timeout. The pending SOCKS client is dropped (and
-        // receives a failure response) when this bounded window expires.
-        const DIRECT_TCPIP_TIMEOUT: Duration = Duration::from_secs(8);
-        const DIRECT_TCPIP_RETRY_DELAY: Duration = Duration::from_millis(10);
-        let deadline = Instant::now() + DIRECT_TCPIP_TIMEOUT;
-        loop {
-            let result = with_temporary_blocking(session.session(), false, || {
-                session.session().channel_direct_tcpip(
-                    &request.remote_host,
-                    request.remote_port,
-                    Some((&request.origin_host, request.origin_port)),
-                )
-            });
-            match result {
-                Ok(channel) => {
-                    self.opened_count += 1;
-                    return Ok(channel);
-                }
-                Err(error) => {
-                    let io_error: io::Error = error.into();
-                    if !is_would_block_io_error(&io_error) {
-                        return Err(io_error);
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "direct-tcpip channel open timed out",
-                        ));
-                    }
-                    thread::sleep(DIRECT_TCPIP_RETRY_DELAY);
-                }
+    fn keepalive(&mut self) -> io::Result<()> {
+        // libssh2 has no per-request cancellation. Finish the abandoned open
+        // on later ticks and discard its channel without disturbing live ones.
+        if let Some(request) = self.abandoned.take() {
+            if matches!(self.try_open(&request), Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                self.abandoned = Some(request);
             }
         }
+        if let Some(session) = &self.session {
+            send_tunnel_keepalive(session.session())?;
+        }
+        Ok(())
     }
 }
 
@@ -420,6 +485,20 @@ fn is_would_block_io_error(error: &io::Error) -> bool {
     lowered.contains("would block")
         || lowered.contains("operation would block")
         || lowered.contains("session(-37)")
+}
+
+fn send_tunnel_keepalive(session: &ssh2::Session) -> io::Result<()> {
+    match session.keepalive_send() {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let io_error: io::Error = error.into();
+            if is_would_block_io_error(&io_error) {
+                Ok(())
+            } else {
+                Err(io_error)
+            }
+        }
+    }
 }
 
 pub struct Libssh2RemoteForwardListener {
@@ -471,23 +550,48 @@ impl RemoteForwardChannelAcceptor for Libssh2RemoteForwardListener {
             }
         }
     }
+
+    fn keepalive(&mut self) -> io::Result<()> {
+        send_tunnel_keepalive(self._session.session())
+    }
 }
 
+struct TargetDial {
+    host: String,
+    port: u16,
+    reply: oneshot::Sender<io::Result<TcpStream>>,
+}
+
+impl TargetDial {
+    fn run(&self) -> io::Result<TcpStream> {
+        let mut last_error = io::Error::from(io::ErrorKind::InvalidInput);
+        for address in (self.host.as_str(), self.port).to_socket_addrs()? {
+            // A stopped tunnel can disappear while DNS is in flight.
+            if self.reply.is_closed() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            match TcpStream::connect_timeout(&address, Duration::from_secs(1)) {
+                Ok(stream) => {
+                    stream.set_nonblocking(true)?;
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    }
+}
+
+#[derive(Default)]
 pub struct TcpTunnelTargetConnector {
-    connect_timeout: Duration,
+    dialer: Option<mpsc::Sender<TargetDial>>,
+    pending: Option<oneshot::Receiver<io::Result<TcpStream>>>,
 }
 
 impl TcpTunnelTargetConnector {
     pub fn new() -> Self {
-        Self {
-            connect_timeout: Duration::from_secs(1),
-        }
-    }
-}
-
-impl Default for TcpTunnelTargetConnector {
-    fn default() -> Self {
-        Self::new()
+        Self::default()
     }
 }
 
@@ -495,22 +599,45 @@ impl TunnelTargetConnector for TcpTunnelTargetConnector {
     type Target = TcpStream;
 
     fn connect(&mut self, host: &str, port: u16) -> io::Result<Self::Target> {
-        let addresses = (host, port).to_socket_addrs()?.collect::<Vec<_>>();
-        if addresses.is_empty() {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
-        let mut last_error = None;
-        for address in addresses {
-            match TcpStream::connect_timeout(&address, self.connect_timeout) {
-                Ok(stream) => {
-                    stream.set_nonblocking(true)?;
-                    let _ = stream.set_nodelay(true);
-                    return Ok(stream);
+        // One in-flight dial per reverse listener. DNS and TCP waits must not
+        // hold up the shared pump, including already connected desktops.
+        if let Some(mut pending) = self.pending.take() {
+            return match pending.try_recv() {
+                Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    Err(io::ErrorKind::TimedOut.into())
                 }
-                Err(error) => last_error = Some(error),
-            }
+                Ok(result) => result,
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    self.pending = Some(pending);
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+                Err(oneshot::error::TryRecvError::Closed) => Err(io::ErrorKind::BrokenPipe.into()),
+            };
         }
-        Err(last_error.unwrap_or_else(|| io::Error::from(io::ErrorKind::ConnectionRefused)))
+        if self.dialer.is_none() {
+            let (tx, rx) = mpsc::channel::<TargetDial>();
+            thread::Builder::new()
+                .name("stacio-tunnel-dial".into())
+                .spawn(move || {
+                    for dial in rx {
+                        let result = dial.run();
+                        let _ = dial.reply.send(result);
+                    }
+                })?;
+            self.dialer = Some(tx);
+        }
+        let (reply, pending) = oneshot::channel();
+        let dial = TargetDial {
+            host: host.into(),
+            port,
+            reply,
+        };
+        if self.dialer.as_ref().unwrap().send(dial).is_err() {
+            self.dialer = None;
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.pending = Some(pending);
+        Err(io::ErrorKind::WouldBlock.into())
     }
 }
 
@@ -530,6 +657,7 @@ where
     profile: TunnelProfile,
     acceptor: A,
     opener: O,
+    pending_open: Option<AcceptedTunnelClient<A::Client>>,
     connections: Vec<TunnelCopyPump<A::Client, O::Remote>>,
 }
 
@@ -543,25 +671,32 @@ where
             profile,
             acceptor,
             opener,
+            pending_open: None,
             connections: Vec::new(),
         }
     }
 
     pub fn poll_once(&mut self) -> io::Result<LocalTunnelWorkerStats> {
+        self.opener.keepalive()?;
         let mut accepted_connections = 0;
-        if let Some(accepted) = self.acceptor.accept()? {
-            if self.connections.len() < MAX_TUNNEL_CONNECTIONS {
-                let mut request = Libssh2TunnelOpenRequest::from_profile(&self.profile)
-                    .map_err(|error| io::Error::other(error.to_string()))?;
-                request.origin_host = accepted.origin_host;
-                request.origin_port = accepted.origin_port;
-                if let Ok(remote) = self.opener.open_channel(request) {
-                    // A single client-side SSH channel failure must not stop
-                    // the listening socket or affect other clients.
+        if self.pending_open.is_none() && self.connections.len() < MAX_TUNNEL_CONNECTIONS {
+            self.pending_open = self.acceptor.accept()?;
+        }
+        if let Some(accepted) = self.pending_open.take() {
+            let mut request = Libssh2TunnelOpenRequest::from_profile(&self.profile)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            request.origin_host = accepted.origin_host.clone();
+            request.origin_port = accepted.origin_port;
+            match self.opener.open_channel(request) {
+                Ok(remote) => {
                     self.connections
                         .push(TunnelCopyPump::new(accepted.stream, remote));
                     accepted_connections += 1;
                 }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.pending_open = Some(accepted);
+                }
+                Err(_) => {} // A refused target only affects the requesting client.
             }
         }
 
@@ -606,6 +741,7 @@ where
     profile: TunnelProfile,
     acceptor: A,
     connector: C,
+    pending_remote: Option<A::Remote>,
     connections: Vec<TunnelCopyPump<A::Remote, C::Target>>,
 }
 
@@ -619,22 +755,29 @@ where
             profile,
             acceptor,
             connector,
+            pending_remote: None,
             connections: Vec::new(),
         }
     }
 
     pub fn poll_once(&mut self) -> io::Result<LocalTunnelWorkerStats> {
         debug_assert!(matches!(self.profile.kind, TunnelKind::Remote));
+        self.acceptor.keepalive()?;
         let mut accepted_connections = 0;
-        if let Some(remote) = self.acceptor.accept()? {
-            if self.connections.len() < MAX_TUNNEL_CONNECTIONS {
-                accepted_connections += 1;
-                if let Ok(target) = self
-                    .connector
-                    .connect(&self.profile.local_host, self.profile.local_port)
-                {
-                    self.connections.push(TunnelCopyPump::new(remote, target));
+        if self.pending_remote.is_none() && self.connections.len() < MAX_TUNNEL_CONNECTIONS {
+            self.pending_remote = self.acceptor.accept()?;
+            accepted_connections = usize::from(self.pending_remote.is_some());
+        }
+        if let Some(remote) = self.pending_remote.take() {
+            match self
+                .connector
+                .connect(&self.profile.local_host, self.profile.local_port)
+            {
+                Ok(target) => self.connections.push(TunnelCopyPump::new(remote, target)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.pending_remote = Some(remote)
                 }
+                Err(_) => {} // A local target failure affects only this channel.
             }
         }
 
@@ -708,6 +851,7 @@ where
 
     pub fn poll_once(&mut self) -> io::Result<LocalTunnelWorkerStats> {
         debug_assert!(matches!(self.profile.kind, TunnelKind::Dynamic));
+        self.opener.keepalive()?;
         let mut accepted_connections = 0;
         if let Some(accepted) = self.acceptor.accept()? {
             if self.pending_clients.len() + self.connections.len() < MAX_TUNNEL_CONNECTIONS {
@@ -799,6 +943,12 @@ where
                 .pop_front()
                 .expect("pending handshake budget matches queue length");
             match pending.poll(&mut self.opener) {
+                Ok(DynamicSocksPendingResult::Opening(pending)) => {
+                    // libssh2 retains the current direct-tcpip request on EAGAIN.
+                    // Never assign its response to a different SOCKS client.
+                    self.pending_clients.push_front(pending);
+                    break;
+                }
                 Ok(DynamicSocksPendingResult::Pending(pending)) => {
                     self.pending_clients.push_back(pending);
                 }
@@ -832,6 +982,7 @@ struct DynamicSocksPendingClient<C> {
     origin_port: u16,
     buffer: Vec<u8>,
     auth_response_sent: bool,
+    opening: bool,
     accepted_at: Instant,
     pending_response: Vec<u8>,
     close_after_response: bool,
@@ -839,7 +990,7 @@ struct DynamicSocksPendingClient<C> {
 
 impl<C> DynamicSocksPendingClient<C>
 where
-    C: Read + Write,
+    C: TunnelStream,
 {
     fn new(accepted: AcceptedTunnelClient<C>) -> Self {
         Self {
@@ -848,6 +999,7 @@ where
             origin_port: accepted.origin_port,
             buffer: Vec::new(),
             auth_response_sent: false,
+            opening: false,
             accepted_at: Instant::now(),
             pending_response: Vec::new(),
             close_after_response: false,
@@ -858,7 +1010,7 @@ where
     where
         O: TunnelRemoteChannelOpener,
     {
-        if self.accepted_at.elapsed() >= MAX_TUNNEL_HANDSHAKE_AGE {
+        if !self.opening && self.accepted_at.elapsed() >= MAX_TUNNEL_HANDSHAKE_AGE {
             return Ok(DynamicSocksPendingResult::Completed(self.stream));
         }
         if !self.pending_response.is_empty() {
@@ -936,9 +1088,6 @@ where
         };
 
         let payload_start = hello.consumed + connect.consumed;
-        let buffered_payload = self.buffer[payload_start..].to_vec();
-        self.buffer.clear();
-
         let remote = match opener.open_channel(Libssh2TunnelOpenRequest {
             remote_host: normalized_socks_target_host(connect.target_host()),
             remote_port: connect.target_port,
@@ -946,7 +1095,12 @@ where
             origin_port: self.origin_port,
         }) {
             Ok(remote) => remote,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                self.opening = true;
+                return Ok(DynamicSocksPendingResult::Opening(self));
+            }
             Err(_) => {
+                self.opening = false;
                 self.pending_response
                     .extend_from_slice(&SOCKS5_GENERAL_FAILURE_RESPONSE);
                 self.close_after_response = true;
@@ -960,7 +1114,7 @@ where
         };
         let mut pump = TunnelCopyPump::new(self.stream, remote);
         pump.enqueue_remote_to_client(&SOCKS5_CONNECT_SUCCESS_RESPONSE);
-        pump.enqueue_client_to_remote(&buffered_payload);
+        pump.enqueue_client_to_remote(&self.buffer[payload_start..]);
         Ok(DynamicSocksPendingResult::Connected {
             pump,
             client_to_remote_bytes: 0,
@@ -1025,6 +1179,7 @@ fn normalized_socks_target_host(host: String) -> String {
 
 enum DynamicSocksPendingResult<C, R> {
     Pending(DynamicSocksPendingClient<C>),
+    Opening(DynamicSocksPendingClient<C>),
     Connected {
         pump: TunnelCopyPump<C, R>,
         client_to_remote_bytes: u64,
@@ -1244,8 +1399,15 @@ impl Write for MemoryTunnelStream {
 }
 
 #[cfg(test)]
+impl TunnelStream for MemoryTunnelStream {
+    fn shutdown_write(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tunnel_copy_pump_tests {
-    use crate::infrastructure::tunnel::libssh2_channel::{MemoryTunnelStream, TunnelCopyPump};
+    use super::{MemoryTunnelStream, TunnelCopyPump, TunnelStream};
     use std::collections::VecDeque;
     use std::io::{self, Read, Write};
 
@@ -1291,6 +1453,12 @@ mod tunnel_copy_pump_tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl TunnelStream for PartialWriteStream {
+        fn shutdown_write(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
@@ -1409,6 +1577,7 @@ mod local_tunnel_worker_tests {
         assert_eq!(worker.opener().opened_requests[0].remote_port, 5432);
         assert_eq!(worker.opener().opened_requests[0].origin_host, "127.0.0.1");
         assert_eq!(worker.opener().opened_requests[0].origin_port, 51000);
+        assert_eq!(worker.opener().keepalive_count, 1);
     }
 
     #[test]
@@ -1422,6 +1591,7 @@ mod local_tunnel_worker_tests {
         assert_eq!(stats.accepted_connections, 0);
         assert_eq!(stats.active_connections, 0);
         assert!(worker.opener().opened_requests.is_empty());
+        assert_eq!(worker.opener().keepalive_count, 1);
     }
 
     #[test]
@@ -1465,6 +1635,7 @@ mod local_tunnel_worker_tests {
         assert_eq!(worker.opener().opened_requests[0].remote_port, 5432);
         assert_eq!(worker.opener().opened_requests[0].origin_host, "127.0.0.1");
         assert_eq!(worker.opener().opened_requests[0].origin_port, 51001);
+        assert_eq!(worker.opener().keepalive_count, 1);
         assert_eq!(
             worker.completed_client(0).written_bytes(),
             &[0x05, 0x00, 0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
@@ -1542,6 +1713,35 @@ mod local_tunnel_worker_tests {
             worker.completed_remote(0).written_bytes(),
             vec![b'x'; 4 * 1024]
         );
+    }
+
+    #[test]
+    fn pending_socks_open_preserves_its_origin_target_and_payload_across_ticks() {
+        let client = |value: u8| {
+            AcceptedTunnelClient::new(
+                MemoryTunnelStream::with_read_chunks(vec![vec![
+                    5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, value, value,
+                ]]),
+                "127.0.0.1".into(),
+                51000 + u16::from(value),
+            )
+        };
+        let acceptor = FakeTunnelAcceptor::with_clients(vec![client(1), client(2)]);
+        let mut opener = RecordingRemoteOpener::with_channels(vec![MemoryTunnelStream::new(); 2]);
+        opener.blocked_attempts = 2;
+        let mut worker = DynamicSocksTunnelWorker::new(dynamic_profile(), acceptor, opener);
+        worker.poll_once().unwrap();
+        worker.poll_once().unwrap();
+        worker.poll_once().unwrap();
+        let calls: Vec<_> = worker
+            .opener()
+            .opened_requests
+            .iter()
+            .map(|r| (r.origin_port, r.remote_port))
+            .collect();
+        assert_eq!(calls, [(51001, 1), (51001, 1), (51001, 1), (51002, 2)]);
+        assert_eq!(worker.completed_remote(0).written_bytes(), &[1]);
+        assert_eq!(worker.completed_remote(1).written_bytes(), &[2]);
     }
 
     #[test]
@@ -1878,10 +2078,34 @@ mod local_tunnel_worker_tests {
         assert_eq!(stats.active_connections, 1);
         assert_eq!(stats.client_to_remote_bytes, 12);
         assert_eq!(stats.remote_to_client_bytes, 11);
+        assert_eq!(worker.acceptor.keepalive_count, 1);
         assert_eq!(
             worker.connector().connect_requests,
             vec![("127.0.0.1".to_string(), 15432)]
         );
+    }
+
+    #[test]
+    fn pending_reverse_dial_keeps_the_matching_ssh_channel_and_pumps_existing_traffic() {
+        let acceptor = FakeRemoteForwardAcceptor::with_channels(vec![
+            MemoryTunnelStream::would_blocking(),
+            MemoryTunnelStream::with_read_chunks(vec![b"second".to_vec()]),
+        ]);
+        let connector = RecordingTargetConnector::with_targets(vec![
+            MemoryTunnelStream::would_blocking(),
+            MemoryTunnelStream::with_read_chunks(vec![b"reply".to_vec()]),
+        ]);
+        let mut worker = RemoteTunnelWorker::new(remote_profile(), acceptor, connector);
+        assert_eq!(worker.poll_once().unwrap().active_connections, 1);
+        worker.connector.block_next = true;
+        worker.connections[0].enqueue_client_to_remote(b"first");
+        let pending = worker.poll_once().unwrap();
+        assert_eq!(pending.client_to_remote_bytes, 5);
+        assert_eq!(pending.accepted_connections, 1);
+        let resumed = worker.poll_once().unwrap();
+        assert_eq!(resumed.accepted_connections, 0);
+        assert_eq!(resumed.client_to_remote_bytes, 6);
+        assert_eq!(resumed.remote_to_client_bytes, 5);
     }
 
     #[test]
@@ -1967,6 +2191,8 @@ mod local_tunnel_worker_tests {
     struct RecordingRemoteOpener {
         channels: VecDeque<MemoryTunnelStream>,
         opened_requests: Vec<Libssh2TunnelOpenRequest>,
+        blocked_attempts: usize,
+        keepalive_count: usize,
     }
 
     impl RecordingRemoteOpener {
@@ -1974,6 +2200,8 @@ mod local_tunnel_worker_tests {
             Self {
                 channels: VecDeque::new(),
                 opened_requests: Vec::new(),
+                blocked_attempts: 0,
+                keepalive_count: 0,
             }
         }
 
@@ -1981,6 +2209,8 @@ mod local_tunnel_worker_tests {
             Self {
                 channels: channels.into(),
                 opened_requests: Vec::new(),
+                blocked_attempts: 0,
+                keepalive_count: 0,
             }
         }
     }
@@ -1990,20 +2220,31 @@ mod local_tunnel_worker_tests {
 
         fn open_channel(&mut self, request: Libssh2TunnelOpenRequest) -> io::Result<Self::Remote> {
             self.opened_requests.push(request);
+            if self.blocked_attempts > 0 {
+                self.blocked_attempts -= 1;
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
             self.channels
                 .pop_front()
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
+        }
+
+        fn keepalive(&mut self) -> io::Result<()> {
+            self.keepalive_count += 1;
+            Ok(())
         }
     }
 
     struct FakeRemoteForwardAcceptor {
         channels: VecDeque<MemoryTunnelStream>,
+        keepalive_count: usize,
     }
 
     impl FakeRemoteForwardAcceptor {
         fn with_channels(channels: Vec<MemoryTunnelStream>) -> Self {
             Self {
                 channels: channels.into(),
+                keepalive_count: 0,
             }
         }
     }
@@ -2014,11 +2255,17 @@ mod local_tunnel_worker_tests {
         fn accept(&mut self) -> io::Result<Option<Self::Remote>> {
             Ok(self.channels.pop_front())
         }
+
+        fn keepalive(&mut self) -> io::Result<()> {
+            self.keepalive_count += 1;
+            Ok(())
+        }
     }
 
     struct RecordingTargetConnector {
         targets: VecDeque<MemoryTunnelStream>,
         connect_requests: Vec<(String, u16)>,
+        block_next: bool,
     }
 
     impl RecordingTargetConnector {
@@ -2026,6 +2273,7 @@ mod local_tunnel_worker_tests {
             Self {
                 targets: VecDeque::new(),
                 connect_requests: Vec::new(),
+                block_next: false,
             }
         }
 
@@ -2033,6 +2281,7 @@ mod local_tunnel_worker_tests {
             Self {
                 targets: targets.into(),
                 connect_requests: Vec::new(),
+                block_next: false,
             }
         }
     }
@@ -2042,6 +2291,9 @@ mod local_tunnel_worker_tests {
 
         fn connect(&mut self, host: &str, port: u16) -> io::Result<Self::Target> {
             self.connect_requests.push((host.to_string(), port));
+            if std::mem::take(&mut self.block_next) {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
             self.targets
                 .pop_front()
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
@@ -2055,6 +2307,26 @@ mod tcp_acceptor_tests {
     use crate::infrastructure::tunnel::libssh2_channel::TunnelClientAcceptor;
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn localhost_accepts_clients_on_every_resolved_address() {
+        use std::net::ToSocketAddrs;
+        let mut acceptor = TcpTunnelClientAcceptor::bind("localhost", 0).unwrap();
+        let port = acceptor.listeners[0].local_addr().unwrap().port();
+        let addresses: std::collections::BTreeSet<_> =
+            ("localhost", port).to_socket_addrs().unwrap().collect();
+        let _clients: Vec<_> = addresses
+            .iter()
+            .map(|addr| TcpStream::connect(addr).unwrap())
+            .collect();
+        let origins: std::collections::BTreeSet<_> = (0..addresses.len())
+            .map(|_| acceptor.accept().unwrap().unwrap().origin_host)
+            .collect();
+        assert_eq!(
+            origins,
+            addresses.iter().map(|addr| addr.ip().to_string()).collect()
+        );
+    }
 
     #[test]
     fn accepts_loopback_client_without_blocking_on_empty_queue() {

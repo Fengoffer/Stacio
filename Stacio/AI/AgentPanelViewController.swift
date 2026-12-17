@@ -12,6 +12,10 @@ public final class AgentPanelViewController: NSViewController {
  public var onRequestClose: (() -> Void)?
 
 
+ var savedSessionConnection: AgentSavedSessionConnection? {
+     get { session.savedSessionConnection }
+     set { session.savedSessionConnection = newValue }
+ }
  private let session: AgentSession
  private let rail = AgentConversationRailView()
  private let historyPopover = NSPopover()
@@ -67,8 +71,13 @@ public final class AgentPanelViewController: NSViewController {
 
  private func permissionSettingsChanged() {
  guard isViewLoaded else { return }
- composer.apply(model: session.active.modelSelection, permission: session.active.permissionMode, preferences: session.permissionPreferences)
+ applyComposerSelection()
  composer.applyRunning(session.isRunning)
+ }
+
+ private func applyComposerSelection() {
+     composer.apply(model: session.active.modelSelection, permission: session.active.permissionMode,
+                    preferences: session.permissionPreferences, scope: session.permissionScope)
  }
 
  public required init?(coder: NSCoder) { return nil }
@@ -111,6 +120,8 @@ public final class AgentPanelViewController: NSViewController {
 
  /// The inspector asks for a layout refresh while the user drags its divider.
  public func refreshLayoutDuringInspectorInteractiveResize() {
+ guard isViewLoaded, !view.isHiddenOrHasHiddenAncestor else { return }
+ transcript.resizeVisibleMessages(to: view.bounds.width)
  view.needsLayout = true
  }
 
@@ -446,17 +457,20 @@ public final class AgentPanelViewController: NSViewController {
  self.refreshStreamingItem(itemID)
  }
  }
- case .composer:
+ case .composer, .draftText:
  refreshTerminalScope()
  composer.apply(text: session.active.draftText, chips: session.active.draftChips)
- composer.apply(model: session.active.modelSelection, permission: session.active.permissionMode, preferences: session.permissionPreferences)
- composer.applyRunning(session.isRunning)
+ // Plain typing changes neither the target nor the approval settings.
+ if case .composer = change {
+     applyComposerSelection()
+     composer.applyRunning(session.isRunning)
+ }
  composer.applyEnhancement(session.enhancementState)
  notifyAttention()
  case .phase:
  // A settled turn uses current settings instead of its frozen permission snapshot.
  if !session.isRunning {
- composer.apply(model: session.active.modelSelection, permission: session.active.permissionMode, preferences: session.permissionPreferences)
+ applyComposerSelection()
  }
  composer.applyRunning(session.isRunning)
  refreshActivity()
@@ -492,8 +506,14 @@ public final class AgentPanelViewController: NSViewController {
      guard let request else { return }
      let card = AgentApprovalView(request: request)
      card.translatesAutoresizingMaskIntoConstraints = false
-     card.onApprove = { [weak self] grant in self?.session.approvePending(grant) }
-     card.onReject = { [weak self] in self?.session.rejectPending() }
+     card.onApprove = { [weak self] grant in
+         guard let session = self?.session, session.pendingApproval?.id == request.id else { return }
+         session.approvePending(grant)
+     }
+     card.onReject = { [weak self] in
+         guard let session = self?.session, session.pendingApproval?.id == request.id else { return }
+         session.rejectPending()
+     }
      approvalDock.addArrangedSubview(card)
      card.widthAnchor.constraint(equalTo: approvalDock.widthAnchor).isActive = true
      approvalView = card
@@ -513,7 +533,7 @@ public final class AgentPanelViewController: NSViewController {
  titleLabel.stringValue = session.active.displayTitle
  reloadTranscript()
  composer.apply(text: session.active.draftText, chips: session.active.draftChips)
- composer.apply(model: session.active.modelSelection, permission: session.active.permissionMode, preferences: session.permissionPreferences)
+ applyComposerSelection()
  composer.applyRunning(session.isRunning)
  composer.applyApprovalPending(session.pendingApproval != nil)
  composer.applyEnhancement(session.enhancementState)
@@ -544,42 +564,47 @@ public final class AgentPanelViewController: NSViewController {
  composer.applyTerminalTitle(terminalTitle)
  emptyState.isHidden = !session.active.items.isEmpty
  emptyState.stringValue = terminalTitle == nil
- ? "提问即可开始。需要运行命令时，请先打开一个终端。"
+ ? (session.savedSessionConnection == nil ? "提问即可开始。需要运行命令时，请先打开一个终端。" : "提问即可开始。要访问终端，请告诉助手已保存的会话名称或地址。")
  : "输入你要在这个终端排查的问题。"
  }
 
  private func presentModelMenu(anchor: NSView) {
  session.refreshModels()
  session.discoverSelectedModelIfNeeded()
+ let menu = makeModelMenu(models: session.availableModels, current: session.active.modelSelection)
+ menu.popUp(positioning: nil, at: NSPoint(x:0, y: anchor.bounds.height + 4), in: anchor)
+ }
+
+ func makeModelMenu(models: [AgentModelSelection], current: AgentModelSelection?) -> NSMenu {
  let menu = NSMenu()
- if session.availableModels.isEmpty {
+ if models.isEmpty {
  let empty = NSMenuItem(title: "尚未配置模型", action: nil, keyEquivalent: "")
  empty.isEnabled = false
  menu.addItem(empty)
  }
- for model in session.availableModels {
- let item = NSMenuItem(title: model.menuLabel, action: #selector(selectModel(_:)), keyEquivalent: "")
- item.target = self
- item.representedObject = model
- let title = NSMutableAttributedString()
- if let icon = model.pickerIcon() {
- let attachment = NSTextAttachment()
- attachment.image = icon
- attachment.bounds = NSRect(x: 0, y: -3, width: 16, height: 16)
- title.append(NSAttributedString(attachment: attachment))
- title.append(NSAttributedString(string: "  "))
+ // Preserve settings order and keep each entry's original provider binding.
+ var providerNames: [String] = []
+ var groups: [String: [AgentModelSelection]] = [:]
+ for model in models {
+     let name = model.providerName.trimmingCharacters(in: .whitespacesAndNewlines)
+     let title = name.isEmpty ? "未命名供应商" : name
+     if groups[title] == nil { providerNames.append(title) }
+     groups[title, default: []].append(model)
  }
- title.append(NSAttributedString(string: model.menuLabel))
- if let current = session.active.modelSelection,
- current.providerID == model.providerID, current.modelID == model.modelID {
- item.state = .on
- }
- item.attributedTitle = title
- menu.addItem(item)
+ for name in providerNames {
+     if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+     menu.addItem(.sectionHeader(title: name))
+     let group = groups[name] ?? []
+     let labels = modelMenuLabels(for: group, hosts: session.modelChoices.providerHosts)
+     for (model, label) in zip(group, labels) {
+         let item = modelMenuItem(for: model, label: label, current: current)
+         item.setAccessibilityLabel("\(name)，\(label)")
+         menu.addItem(item)
+     }
  }
  menu.addItem(.separator())
- if let current = session.active.modelSelection,
- let capability = session.availableModels.first(where: { $0.providerID == current.providerID && $0.modelID == current.modelID }) {
+ if let current,
+ let capability = models.first(where: { $0.providerID == current.providerID && $0.modelID == current.modelID }) {
  menu.addItem(withTitle: capability.supportsImages.map { $0 ? "支持图片输入" : "仅文本输入" } ?? "图片能力未确认", action: nil, keyEquivalent: "")
  let efforts = capability.supportedEfforts ?? []
  let strength = NSMenuItem(title: "思考强度", action: nil, keyEquivalent: "")
@@ -605,7 +630,47 @@ public final class AgentPanelViewController: NSViewController {
  let settings = NSMenuItem(title: "添加模型", action: #selector(openSettings), keyEquivalent: "")
  settings.target = self
  menu.addItem(settings)
- menu.popUp(positioning: nil, at: NSPoint(x:0, y: anchor.bounds.height + 4), in: anchor)
+ return menu
+ }
+
+ private func modelMenuLabels(for group: [AgentModelSelection], hosts: [String: String]) -> [String] {
+     let useHost = Dictionary(grouping: group, by: \.menuLabel)
+         .filter { $0.value.count > 1 }
+         .mapValues { models in Set(models.compactMap { hosts[$0.providerID] }).count == models.count }
+     guard !useHost.isEmpty else { return group.map(\.menuLabel) }
+
+     // Use one number per configuration across all repeated models in this section.
+     var numbers: [String: Int] = [:]
+     return group.map { model in
+         let number = numbers[model.providerID] ?? (numbers.count + 1)
+         numbers[model.providerID] = number
+         let label = model.menuLabel
+         guard let hasDistinctHosts = useHost[label] else { return label }
+         if hasDistinctHosts, let host = hosts[model.providerID] {
+             return "\(label) · \(host)"
+         }
+         return "\(label) · 配置 \(number)"
+     }
+ }
+
+ private func modelMenuItem(for model: AgentModelSelection, label: String, current: AgentModelSelection?) -> NSMenuItem {
+ let item = NSMenuItem(title: label, action: #selector(selectModel(_:)), keyEquivalent: "")
+ item.target = self
+ item.representedObject = model
+ let title = NSMutableAttributedString()
+ if let icon = model.pickerIcon() {
+ let attachment = NSTextAttachment()
+ attachment.image = icon
+ attachment.bounds = NSRect(x: 0, y: -3, width: 16, height: 16)
+ title.append(NSAttributedString(attachment: attachment))
+ title.append(NSAttributedString(string: "  "))
+ }
+ title.append(NSAttributedString(string: label))
+ if let current, current.providerID == model.providerID, current.modelID == model.modelID {
+ item.state = .on
+ }
+ item.attributedTitle = title
+ return item
  }
 
  @objc private func selectModel(_ sender: NSMenuItem) {
@@ -620,32 +685,34 @@ public final class AgentPanelViewController: NSViewController {
  }
 
  func makePermissionMenu(preferences: AppSettings) -> NSMenu {
- let menu = NSMenu()
- let heading = NSMenuItem(title: "当前对话权限", action: nil, keyEquivalent: "")
- heading.isEnabled = false
- menu.addItem(heading)
- for mode in AgentPermissionMode.allCases {
- let item = NSMenuItem(title: mode.label, action: #selector(selectPermission(_:)), keyEquivalent: "")
- item.target = self
- item.representedObject = mode.rawValue
- if session.active.permissionMode == mode {
- item.state = .on
- }
- item.toolTip = mode.shortDescription
- item.image = mode.permissionIcon(tint: mode.isDangerous ? .systemRed : nil)
- menu.addItem(item)
- }
- menu.addItem(.separator())
- let globalPolicy = NSMenuItem(title: "全局审批策略：\(preferences.agentConfirmationPolicy.displayName)", action: nil, keyEquivalent: "")
- globalPolicy.isEnabled = false
- menu.addItem(globalPolicy)
- let constraint = NSMenuItem(title: AgentPermissionPolicy.globalConstraintDescription(preferences: preferences), action: nil, keyEquivalent: "")
- constraint.isEnabled = false
- menu.addItem(constraint)
- let settings = NSMenuItem(title: L10n.Settings.openAIExecutionPermissions, action: #selector(openPermissionSettings), keyEquivalent: "")
- settings.target = self
- menu.addItem(settings)
- return menu
+     let menu = NSMenu()
+     menu.identifier = NSUserInterfaceItemIdentifier(session.active.id)
+     let current = session.active.permissionMode
+     let scope = session.permissionScope
+     let summary = current.approvalSummary(preferences: preferences, scope: scope)
+     menu.addItem(.sectionHeader(title: "当前对话权限"))
+     if #unavailable(macOS 14.4) {
+         menu.addItem(withTitle: summary, action: nil, keyEquivalent: "")
+     }
+     for mode in AgentPermissionMode.allCases {
+         let item = NSMenuItem(title: mode.label, action: #selector(selectPermission(_:)), keyEquivalent: "")
+         item.target = self
+         item.representedObject = mode.rawValue
+         if current == mode {
+             item.state = .on
+             if #available(macOS 14.4, *) { item.subtitle = summary }
+         }
+         item.toolTip = mode.approvalSummary(preferences: preferences, scope: scope, detailed: true)
+         item.setAccessibilityHelp(item.toolTip)
+         item.image = mode.permissionIcon(tint: mode.isDangerous ? .systemRed : nil)
+         menu.addItem(item)
+     }
+     menu.addItem(.separator())
+     menu.addItem(.sectionHeader(title: "\(L10n.Settings.aiApprovalSummaryPrefix)：\(preferences.agentConfirmationPolicy.displayName)"))
+     let settings = NSMenuItem(title: L10n.Settings.openAIExecutionPermissions, action: #selector(openPermissionSettings), keyEquivalent: "")
+     settings.target = self
+     menu.addItem(settings)
+     return menu
  }
 
  @objc private func openPermissionSettings() {
@@ -653,36 +720,43 @@ public final class AgentPanelViewController: NSViewController {
  }
 
  @objc private func selectPermission(_ sender: NSMenuItem) {
+ guard let menu = sender.menu, menu.identifier?.rawValue == session.active.id,
+       menu.items.first(where: { $0.state == .on })?.representedObject as? String == session.active.permissionMode.rawValue else { return }
  guard let raw = sender.representedObject as? String else { return }
- guard let mode = AgentPermissionMode(rawValue: raw), mode != session.active.permissionMode, !session.isRunning else { return }
+ guard let mode = AgentPermissionMode(rawValue: raw), !session.isRunning else { return }
+ guard mode != session.active.permissionMode else { return }
  guard mode == .dangerFullAccess else {
  session.setPermissionMode(mode)
  return
  }
  guard let window = view.window, window.attachedSheet == nil else { return }
  let conversationID = session.active.id
+ let previousMode = session.active.permissionMode
  let sheet = AgentFullAccessSheet()
  window.beginSheet(sheet) { [weak self] response in
- guard response == .OK, let self, self.session.active.id == conversationID else { return }
+ guard response == .OK, let self, self.session.active.id == conversationID,
+       self.session.active.permissionMode == previousMode else { return }
  self.session.setPermissionMode(mode)
  }
  }
 
  private func presentContextMenu(anchor: NSView) {
  let menu = NSMenu()
- session.refreshTerminals()
+ session.refreshTerminals(keepActiveConversation: session.active.id)
  let terminals = session.terminals
  if terminals.isEmpty == false {
- let headerItem = NSMenuItem(title: "Terminal", action: nil, keyEquivalent: "")
+ let headerItem = NSMenuItem(title: "附加终端到当前对话", action: nil, keyEquivalent: "")
  headerItem.isEnabled = false
  menu.addItem(headerItem)
- for terminal in terminals.prefix(10) {
+ for terminal in terminals {
  var title = terminal.title
  if terminal.isCurrent {
  title = terminal.title + "（当前）"
  }
  let item = NSMenuItem(title: title, action: #selector(attachTerminal(_:)), keyEquivalent: "")
  item.target = self
+ item.isEnabled = session.canAttachTerminal(runtimeID: terminal.runtimeID)
+ item.state = session.active.draftChips.contains(where: { $0.runtimeID == terminal.runtimeID && $0.connectionGeneration == terminal.connectionGeneration }) ? .on : .off
  item.representedObject = terminal.runtimeID
  item.toolTip = terminal.currentDirectory
  menu.addItem(item)
@@ -706,14 +780,9 @@ public final class AgentPanelViewController: NSViewController {
 
  @objc private func attachTerminal(_ sender: NSMenuItem) {
  guard let runtimeID = sender.representedObject as? String else { return }
- session.refreshTerminals()
- guard let terminal = session.terminals.first(where: { $0.runtimeID == runtimeID }) else { return }
- // Each terminal owns a conversation, so picking one switches the chat to that
- // terminal instead of only attaching a reference to the current chat.
- session.selectTerminal(runtimeID: runtimeID)
- _ = terminal
+ session.refreshTerminals(keepActiveConversation: session.active.id)
+ session.attachTerminal(runtimeID: runtimeID)
  }
-
 
  @objc private func mentionImage(_ sender: NSMenuItem) {
  if let label = sender.representedObject as? String { composer.mentionImage(label) }

@@ -90,8 +90,33 @@ public final class TerminalCommandInputObserver {
                 return TerminalCommandInputObservation(shouldConsumeInput: true, currentLine: currentLine)
             }
             if bytes == [9] {
+                let completionToAccept: TerminalCommandCompletionSuggestion
+                if activeCompletion.selectedChoice.kind == .path {
+                    guard let refreshed = TerminalCommandCompletionEngine.suggestion(
+                        for: currentLine,
+                        settings: settings,
+                        historyCommands: historyCommands,
+                        favoriteCommands: favoriteCommands,
+                        operatingSystem: operatingSystem,
+                        operatingSystemIdentity: operatingSystemIdentity,
+                        pathCompletionProvider: pathCompletionProvider
+                    ),
+                    let refreshedIndex = refreshed.choices.firstIndex(where: {
+                        $0.kind == .path
+                            && $0.deduplicationKey == activeCompletion.selectedChoice.deduplicationKey
+                    }) else {
+                        self.activeCompletion = nil
+                        return TerminalCommandInputObservation(
+                            shouldConsumeInput: true,
+                            currentLine: currentLine
+                        )
+                    }
+                    completionToAccept = refreshed.selecting(index: refreshedIndex)
+                } else {
+                    completionToAccept = activeCompletion
+                }
                 return acceptCompletion(
-                    activeCompletion,
+                    completionToAccept,
                     submits: false,
                     settings: settings,
                     historyCommands: historyCommands,

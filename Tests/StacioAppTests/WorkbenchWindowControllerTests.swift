@@ -621,6 +621,68 @@ final class WorkbenchWindowControllerTests: XCTestCase {
         assertWindowFrame(window, equals: acceptedPreZoomFrame)
     }
 
+    func testWorkbenchEmptyTitlebarDoubleClickTogglesWindowZoom() throws {
+        let actionKey = "AppleActionOnDoubleClick"
+        let previousAction = UserDefaults.standard.object(forKey: actionKey)
+        UserDefaults.standard.set("Maximize", forKey: actionKey)
+        defer {
+            if let previousAction {
+                UserDefaults.standard.set(previousAction, forKey: actionKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: actionKey)
+            }
+        }
+
+        let controller = WorkbenchWindowController()
+        controller.showWindow(nil)
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        let visibleFrame = try XCTUnwrap((window.screen ?? NSScreen.main)?.visibleFrame)
+        let originalFrame = visibleFrame.insetBy(dx: 80, dy: 100)
+        window.setFrame(originalFrame, display: false)
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+
+        func emptyTitlebarPoint() -> NSPoint {
+            let layoutRect = window.contentLayoutRect
+            let topChromeHeight = window.frame.height - layoutRect.maxY
+            XCTAssertGreaterThan(topChromeHeight, 0, "测试需要标题栏/工具栏空白区域")
+            return NSPoint(x: window.frame.width / 2, y: layoutRect.maxY + topChromeHeight / 2)
+        }
+
+        let zoomEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: emptyTitlebarPoint(),
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 2,
+            pressure: 1
+        ))
+        window.sendEvent(zoomEvent)
+
+        XCTAssertTrue(waitUntil { window.isZoomed })
+        assertWindowFrame(window, equals: visibleFrame)
+
+        let restoreEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: emptyTitlebarPoint(),
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime + 0.1,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 2,
+            pressure: 1
+        ))
+        window.sendEvent(restoreEvent)
+
+        XCTAssertTrue(waitUntil { window.isZoomed == false })
+        assertWindowFrame(window, equals: originalFrame)
+    }
+
     func testWorkbenchContentFillsWindowAfterOpeningSSHSession() throws {
         let workspace = WorkspaceViewController(
             autoStartTerminalProcesses: false,
@@ -1445,6 +1507,18 @@ final class WorkbenchWindowControllerTests: XCTestCase {
         aiPanel.loadTranscriptEntriesForPerformanceTesting(count: 100)
         inspectorView.layoutSubtreeIfNeeded()
         let initialAITextWidth = try XCTUnwrap(aiPanel.appliedTranscriptTextWidthForTesting)
+        func firstMessageBody(in node: NSView) -> NSTextView? {
+            if let text = node as? NSTextView, text.string.contains("性能测试条目") { return text }
+            for child in node.subviews {
+                if let result = firstMessageBody(in: child) { return result }
+            }
+            return nil
+        }
+        let message = try XCTUnwrap(firstMessageBody(in: aiPanel.view))
+        let container = try XCTUnwrap(message.textContainer)
+        let initialContainerWidth = container.containerSize.width
+        let selection = NSRange(location: 1, length: 3)
+        message.setSelectedRange(selection)
         let requestedInspectorWidth: CGFloat = 720
         let proposedPosition = splitView.bounds.width
             - requestedInspectorWidth
@@ -1516,6 +1590,8 @@ final class WorkbenchWindowControllerTests: XCTestCase {
                 accuracy: 3,
                 "AI panel bounds must follow its interactive frame"
             )
+            XCTAssertGreaterThan(container.containerSize.width, initialContainerWidth + 100)
+            XCTAssertEqual(message.selectedRange(), selection)
             let widthDuringDrag = aiPanel.appliedTranscriptTextWidthForTesting
             XCTAssertNotNil(widthDuringDrag)
             XCTAssertGreaterThan(
@@ -2411,7 +2487,7 @@ final class WorkbenchWindowControllerTests: XCTestCase {
         updateController.publish(.available(SparkleUpdatePromptInfo(version: "0.14.0", build: "50")))
 
         XCTAssertFalse(updateStatus.isHidden)
-        XCTAssertEqual(updateStatusLabel.stringValue, "发现更新 0.14.0")
+        XCTAssertEqual(updateStatusLabel.stringValue, "发现更新 0.14.0 (50)")
         let clickEvent = try XCTUnwrap(NSEvent.mouseEvent(
             with: .leftMouseDown,
             location: .zero,
@@ -2424,6 +2500,23 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             pressure: 1
         ))
         updateStatus.mouseDown(with: clickEvent)
+        XCTAssertEqual(updateController.installCount, 1)
+
+        // A fast recheck can return a different build before the second mouse-down.
+        updateController.publish(.available(SparkleUpdatePromptInfo(version: "0.14.0", build: "51")))
+        XCTAssertEqual(updateStatusLabel.stringValue, "发现更新 0.14.0 (51)")
+        let secondClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0.18,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 2,
+            pressure: 1
+        ))
+        updateStatus.mouseDown(with: secondClick)
         XCTAssertEqual(updateController.installCount, 1)
 
         updateController.publish(.downloading(progress: 0.12))
@@ -2547,6 +2640,13 @@ final class WorkbenchWindowControllerTests: XCTestCase {
         ])
         XCTAssertFalse(importItem.menu.autoenablesItems)
         XCTAssertTrue(importItem.menu.delegate === SessionImportMenuAvailabilityDelegate.shared)
+        for item in importItem.menu.items {
+            let image = try XCTUnwrap(item.image, item.title)
+            XCTAssertEqual(image.size, NSSize(width: 18, height: 18), item.title)
+            if #available(macOS 27.0, *) {
+                XCTAssertEqual(item.preferredImageVisibility, .visible, item.title)
+            }
+        }
         XCTAssertEqual(importItem.image?.accessibilityDescription, "导入外部会话")
         XCTAssertFalse(importItem.showsIndicator)
         let panelsItem = try XCTUnwrap(
@@ -2683,7 +2783,7 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             "Stacio.Toolbar.aiAssistant": "AI 助手\n快捷键：⇧⌘A"
         ]
 
-        func assertCapabilityItems(enabled: Bool, file: StaticString = #filePath, line: UInt = #line) throws {
+        func assertCapabilityItems(enabled: Bool, tunnelsOnly: Bool = false, file: StaticString = #filePath, line: UInt = #line) throws {
             toolbar.validateVisibleItems()
             for identifier in capabilityIdentifiers {
                 let item = try XCTUnwrap(
@@ -2691,10 +2791,11 @@ final class WorkbenchWindowControllerTests: XCTestCase {
                     file: file,
                     line: line
                 )
-                XCTAssertEqual(item.isEnabled, enabled, identifier, file: file, line: line)
+                let expected = enabled || (tunnelsOnly && identifier == "Stacio.Toolbar.tunnels")
+                XCTAssertEqual(item.isEnabled, expected, identifier, file: file, line: line)
                 XCTAssertEqual(
                     item.toolTip,
-                    enabled ? enabledTooltips[identifier] : L10n.Workbench.sshSessionRequiredTooltip,
+                    expected ? enabledTooltips[identifier] : L10n.Workbench.sshSessionRequiredTooltip,
                     identifier,
                     file: file,
                     line: line
@@ -2717,8 +2818,9 @@ final class WorkbenchWindowControllerTests: XCTestCase {
                 L10n.AI.title
             ] {
                 let item = try XCTUnwrap(menu.item(withTitle: title), file: file, line: line)
-                XCTAssertEqual(item.isEnabled, enabled, title, file: file, line: line)
-                if enabled {
+                let expected = enabled || (tunnelsOnly && title == L10n.Workbench.tunnels)
+                XCTAssertEqual(item.isEnabled, expected, title, file: file, line: line)
+                if expected {
                     XCTAssertTrue(item.toolTip?.contains("快捷键：") == true, title, file: file, line: line)
                 } else {
                     XCTAssertEqual(item.toolTip, L10n.Workbench.sshSessionRequiredTooltip, title, file: file, line: line)
@@ -2755,13 +2857,15 @@ final class WorkbenchWindowControllerTests: XCTestCase {
         )
         try assertCapabilityItems(enabled: false)
 
-        _ = workspace.openConnectingGraphicsSession(
-            title: "VNC",
-            protocolName: "VNC",
-            host: "vnc.example.com",
-            port: 5900
-        )
-        try assertCapabilityItems(enabled: false)
+        for (name, port) in [("VNC", UInt16(5900)), ("RDP", UInt16(3389))] {
+            _ = workspace.openConnectingGraphicsSession(
+                title: name,
+                protocolName: name,
+                host: "\(name.lowercased()).example.com",
+                port: port
+            )
+            try assertCapabilityItems(enabled: false, tunnelsOnly: true)
+        }
 
         workspace.openRemoteShell(
             status: LiveShellStatus(runtimeId: "term_ssh", status: "running", diagnostic: "running"),
@@ -2939,8 +3043,8 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             remoteTerminalBridgeFactory: { RecordingWorkbenchRemoteTerminalBridge() },
             startsRemoteTerminalPollingAutomatically: false
         )
-        let controller = WorkbenchWindowController(workspaceViewController: workspace)
         let filesBridge = RecordingWorkbenchRemoteFilesBridge(entries: [])
+        let controller = WorkbenchWindowController(workspaceViewController: workspace, remoteFilesBridge: filesBridge)
 
         controller.loadWindow()
         let inspector = try XCTUnwrap(controller.inspectorViewControllerForTesting)
@@ -3042,7 +3146,12 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             host: "vnc-guard.example.com",
             port: 5900
         )
-        try assertRestrictedCapabilitiesBlocked("vnc")
+        let tunnelIndex = try XCTUnwrap(inspector.sectionLabelsForTesting.firstIndex(of: L10n.Inspector.tunnels))
+        XCTAssertTrue(inspector.sectionControlForTesting.isEnabled(forSegment: tunnelIndex))
+        for label in restrictedSections where label != L10n.Inspector.tunnels {
+            let index = try XCTUnwrap(inspector.sectionLabelsForTesting.firstIndex(of: label))
+            XCTAssertFalse(inspector.sectionControlForTesting.isEnabled(forSegment: index), label)
+        }
 
         workspace.openRemoteShell(
             status: LiveShellStatus(runtimeId: "term_ssh_guard", status: "running", diagnostic: "running"),
@@ -4931,6 +5040,7 @@ final class WorkbenchWindowControllerTests: XCTestCase {
         let inspector = controller.contentSplitViewController
             .splitViewItems[2]
             .viewController as? InspectorViewController
+        defer { TunnelRuntimeCoordinator.shared.remove(profileID: "tun_workbench_context") }
         let status = try inspector?.tunnelsViewControllerForTesting.startForTesting(
             profile: TunnelProfile(
                 id: "tun_workbench_context",
@@ -4972,6 +5082,7 @@ final class WorkbenchWindowControllerTests: XCTestCase {
         let inspector = controller.contentSplitViewController
             .splitViewItems[2]
             .viewController as? InspectorViewController
+        defer { TunnelRuntimeCoordinator.shared.remove(profileID: "tun_workbench_store") }
         let status = try inspector?.tunnelsViewControllerForTesting.startForTesting(
             profile: TunnelProfile(
                 id: "tun_workbench_store",
@@ -5013,6 +5124,7 @@ final class WorkbenchWindowControllerTests: XCTestCase {
 
         XCTAssertEqual(controller.runningTunnelCount, 0)
 
+        defer { TunnelRuntimeCoordinator.shared.remove(profileID: "tun_quit_guard") }
         let status = try inspector?.tunnelsViewControllerForTesting.startForTesting(
             profile: TunnelProfile(
                 id: "tun_quit_guard",
@@ -5544,6 +5656,50 @@ final class WorkbenchWindowControllerTests: XCTestCase {
         XCTAssertFalse(pane.terminalDisplaySnapshotForTesting.contains("SSH 无法到达主机"))
         XCTAssertTrue(waitUntil { pane.lifecycleState == .running })
         XCTAssertEqual(pane.runtimeID, "term_saved_delayed")
+    }
+
+    func testAgentOpensSavedTerminalThroughLoginAndPendingRuntime() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".sqlite")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let record = try CoreBridge.createSessionRecord(databasePath: url.path, draft: SessionDraft(
+            folderId: nil, name: "QA", protocol: "ssh", host: "qa.invalid", port: 22,
+            username: nil, privateKeyPath: nil, credentialId: nil, tags: [], configJson: nil))
+        let workspace = WorkspaceViewController(autoStartTerminalProcesses: false, startsRemoteTerminalPollingAutomatically: false)
+        let auth = RecordingSavedSessionAuthenticationPromptPresenter(input: SavedSessionAuthenticationInput(username: "tester", password: "fixture-password"))
+        let starter = RemoteSSHSessionCoordinator(contextBuilder: HostMappedTunnelContextBuilder(),
+            liveShellStarter: DelayedWorkbenchLiveShellStarter(status: LiveShellStatus(runtimeId: "term_agent_ready", status: "running", diagnostic: ""), delay: 0.12, identifyByHost: true),
+            contextStore: TunnelLiveSessionStore(), workspace: workspace, databasePathProvider: { url.path })
+        let controller = WorkbenchWindowController(workspaceViewController: workspace, remoteSessionStarter: starter,
+            savedSessionAuthenticationPromptPresenter: auth,
+            savedSessionPasswordSavingConfirmation: FixedSavedSessionPasswordSavingConfirmation(shouldSave: true),
+            savedSessionCredentialSaver: KeychainSessionSidebarCredentialSaver(databasePath: url.path,
+                keychainStore: KeychainCredentialStore(backend: InMemoryKeychainBackend())), databasePathProvider: { url.path })
+        controller.loadWindow()
+        let connector = controller.makeAgentSavedSessionConnection()
+        let destination = try XCTUnwrap(try connector.destinations().first)
+        let live = try await connector.open(destination)
+        XCTAssertEqual(auth.hosts, ["qa.invalid"])
+        XCTAssertEqual(live.savedSessionID, record.id)
+        XCTAssertEqual(live.runtimeID, "term_agent_ready-qa.invalid")
+        let persisted = try XCTUnwrap(try CoreBridge.listAllSessionRecords(databasePath: url.path).first)
+        XCTAssertNotNil(persisted.credentialId)
+        XCTAssertEqual(persisted.username, "tester")
+        let pane = workspace.remoteTerminalPaneForTesting(runtimeID: live.runtimeID)
+        // Saving login information changed the record. Only a fresh match
+        // can authorize another open; the live pane is still reusable.
+        do { _ = try await connector.open(destination); XCTFail("stale profile reused") } catch {}
+        let reused = try await connector.open(XCTUnwrap(try connector.destinations().first))
+        XCTAssertEqual(reused.runtimeID, live.runtimeID)
+        XCTAssertTrue(pane === workspace.remoteTerminalPaneForTesting(runtimeID: reused.runtimeID))
+        XCTAssertEqual(auth.hosts.count, 1)
+        _ = try CoreBridge.updateSessionRecord(databasePath: url.path, id: record.id, update: SessionUpdate(
+            name: nil, protocol: nil, folderId: nil, host: "replacement.invalid", port: nil, username: nil,
+            privateKeyPath: nil, credentialId: nil, tags: nil, configJson: nil))
+        let changed = try XCTUnwrap(try connector.destinations().first)
+        let replacement = try await connector.open(changed)
+        XCTAssertEqual(auth.hosts, ["qa.invalid"])
+        XCTAssertNotEqual(replacement.runtimeID, live.runtimeID)
+        withExtendedLifetime(controller) {}
     }
 
     func testWorkbenchOpenSavedSSHSessionAppliesManualIconBeforeAndAfterConnect() throws {
@@ -6103,14 +6259,16 @@ final class WorkbenchWindowControllerTests: XCTestCase {
                 diagnostic: "unexpected graphics runtime"
             )
         )
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: db) }
         let controller = WorkbenchWindowController(
             workspaceViewController: workspace,
             remoteSessionStarter: starter,
+            databasePathProvider: { db.path },
             graphicsRuntimeManager: graphicsRuntime,
             graphicsAdapterPathProvider: { "/Applications/Stacio.app/Contents/Adapters/\($0)" }
         )
-        let session = SessionRecord(
-            id: "session_rdp",
+        let session = try CoreBridge.createSessionRecord(databasePath: db.path, draft: SessionDraft(
             folderId: nil,
             name: "Windows Host",
             protocol: "rdp",
@@ -6120,8 +6278,8 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             privateKeyPath: nil,
             credentialId: nil,
             tags: [],
-            lastOpenedAt: nil
-        )
+            configJson: nil
+        ))
 
         controller.loadWindow()
 
@@ -6136,6 +6294,70 @@ final class WorkbenchWindowControllerTests: XCTestCase {
     }
 #endif
 
+    func testWorkbenchPersistsRDPDisplayPreferencesWhenTheConnectionFormIsSubmitted() throws {
+        let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let graphicsRuntime = RecordingGraphicsRuntimeManager(
+            status: GraphicsRuntimeStatus(
+                runtimeID: "graphics_rdp_preferences_test",
+                status: "running",
+                diagnostic: "connecting"
+            )
+        )
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: db) }
+        let submitted = RDPSessionFormResult(
+            user: "Administrator",
+            password: "temporary-secret",
+            domain: "CORP",
+            security: .tls,
+            ignoreCert: false,
+            width: 1680,
+            height: 1050,
+            quality: 5
+        )
+        var presentedDisplay: RDPDisplaySettings?
+        let controller = WorkbenchWindowController(
+            workspaceViewController: workspace,
+            databasePathProvider: { db.path },
+            graphicsRuntimeManager: graphicsRuntime,
+            rdpSessionFormPresenter: { _, prefill, completion in
+                presentedDisplay = prefill.display
+                completion(submitted)
+            },
+            graphicsAdapterPathProvider: { "/Applications/Stacio.app/Contents/Adapters/\($0)" }
+        )
+        let session = try CoreBridge.createSessionRecord(databasePath: db.path, draft: SessionDraft(
+            folderId: nil,
+            name: "Windows Host",
+            protocol: "rdp",
+            host: "windows.example.com",
+            port: 3389,
+            username: "Administrator",
+            privateKeyPath: nil,
+            credentialId: nil,
+            tags: [],
+            configJson: #"{"rdpDomain":"CORP","rdpSecurity":"tls"}"#
+        ))
+
+        controller.loadWindow()
+        _ = try controller.openSavedSession(session)
+
+        XCTAssertTrue(waitUntil { graphicsRuntime.requests.count == 1 })
+        XCTAssertEqual(presentedDisplay, RDPDisplaySettings())
+        let savedJSON = try XCTUnwrap(CoreBridge.getSessionConfigJSON(databasePath: db.path, id: session.id))
+        let saved = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(savedJSON.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(saved["rdpWidth"] as? Int, 1680)
+        XCTAssertEqual(saved["rdpHeight"] as? Int, 1050)
+        XCTAssertEqual(saved["rdpQuality"] as? Int, 5)
+        XCTAssertEqual(saved["rdpDomain"] as? String, "CORP")
+        XCTAssertEqual(saved["rdpSecurity"] as? String, "tls")
+        XCTAssertFalse(savedJSON.contains("temporary-secret"))
+        _ = workspace.closeAllTerminals()
+        controller.window?.close()
+    }
+
     func testWorkbenchOpenSavedVNCSessionStartsPackagedAdapterRuntime() throws {
         let starter = RecordingRemoteSessionStarter(
             status: LiveShellStatus(runtimeId: "term_wrong", status: "running", diagnostic: "running")
@@ -6148,14 +6370,16 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             )
         )
         let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: db) }
         let controller = WorkbenchWindowController(
             workspaceViewController: workspace,
             remoteSessionStarter: starter,
+            databasePathProvider: { db.path },
             graphicsRuntimeManager: graphicsRuntime,
             graphicsAdapterPathProvider: { _ in "/Applications/Stacio.app/Contents/Adapters/vnc" }
         )
-        let session = SessionRecord(
-            id: "session_vnc",
+        let session = try CoreBridge.createSessionRecord(databasePath: db.path, draft: SessionDraft(
             folderId: nil,
             name: "VNC 桌面",
             protocol: "vnc",
@@ -6165,8 +6389,8 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             privateKeyPath: nil,
             credentialId: nil,
             tags: [],
-            lastOpenedAt: nil
-        )
+            configJson: nil
+        ))
 
         controller.loadWindow()
         let status = try controller.openSavedSession(session)
@@ -6206,16 +6430,18 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             startError: TestWorkbenchError.failed
         )
         let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: db) }
         let controller = WorkbenchWindowController(
             workspaceViewController: workspace,
             remoteSessionStarter: RecordingRemoteSessionStarter(
                 status: LiveShellStatus(runtimeId: "term_wrong", status: "running", diagnostic: "running")
             ),
+            databasePathProvider: { db.path },
             graphicsRuntimeManager: graphicsRuntime,
             graphicsAdapterPathProvider: { _ in "/Applications/Stacio.app/Contents/Adapters/vnc" }
         )
-        let session = SessionRecord(
-            id: "session_vnc_failure_state",
+        let session = try CoreBridge.createSessionRecord(databasePath: db.path, draft: SessionDraft(
             folderId: nil,
             name: "VNC 桌面",
             protocol: "vnc",
@@ -6225,8 +6451,8 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             privateKeyPath: nil,
             credentialId: nil,
             tags: [],
-            lastOpenedAt: nil
-        )
+            configJson: nil
+        ))
 
         controller.loadWindow()
         _ = try controller.openSavedSession(session)
@@ -6249,16 +6475,18 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             )
         )
         let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: db) }
         let controller = WorkbenchWindowController(
             workspaceViewController: workspace,
             remoteSessionStarter: RecordingRemoteSessionStarter(
                 status: LiveShellStatus(runtimeId: "term_wrong", status: "running", diagnostic: "running")
             ),
+            databasePathProvider: { db.path },
             graphicsRuntimeManager: graphicsRuntime,
             graphicsAdapterPathProvider: { _ in "/Applications/Stacio.app/Contents/Adapters/vnc" }
         )
-        let session = SessionRecord(
-            id: "session_vnc_failed_status",
+        let session = try CoreBridge.createSessionRecord(databasePath: db.path, draft: SessionDraft(
             folderId: nil,
             name: "VNC 桌面",
             protocol: "vnc",
@@ -6268,8 +6496,8 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             privateKeyPath: nil,
             credentialId: nil,
             tags: [],
-            lastOpenedAt: nil
-        )
+            configJson: nil
+        ))
 
         controller.loadWindow()
         _ = try controller.openSavedSession(session)
@@ -6293,16 +6521,18 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             startGate: startGate
         )
         let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: db) }
         let controller = WorkbenchWindowController(
             workspaceViewController: workspace,
             remoteSessionStarter: RecordingRemoteSessionStarter(
                 status: LiveShellStatus(runtimeId: "term_wrong", status: "running", diagnostic: "running")
             ),
+            databasePathProvider: { db.path },
             graphicsRuntimeManager: graphicsRuntime,
             graphicsAdapterPathProvider: { _ in "/Applications/Stacio.app/Contents/Adapters/vnc" }
         )
-        let session = SessionRecord(
-            id: "session_vnc_late",
+        let session = try CoreBridge.createSessionRecord(databasePath: db.path, draft: SessionDraft(
             folderId: nil,
             name: "VNC 桌面",
             protocol: "vnc",
@@ -6312,8 +6542,8 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             privateKeyPath: nil,
             credentialId: nil,
             tags: [],
-            lastOpenedAt: nil
-        )
+            configJson: nil
+        ))
 
         controller.loadWindow()
         let status = try controller.openSavedSession(session)
@@ -6341,9 +6571,15 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             )
         )
         let keychainStore = KeychainCredentialStore(backend: InMemoryKeychainBackend())
+        let db = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: db) }
+        let credential = try CoreBridge.saveCredentialRecord(databasePath: db.path, draft: CredentialDraft(
+            kind: "password", label: "test", keychainService: KeychainCredentialStore.serviceName,
+            keychainAccount: "admin@desktop.example.com"
+        ))
         try keychainStore.save(
             KeychainCredential(
-                id: "vnc-password-ref",
+                id: credential.id,
                 account: "admin@desktop.example.com",
                 secret: "vnc-secret"
             )
@@ -6353,11 +6589,11 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             workspaceViewController: workspace,
             remoteSessionStarter: starter,
             graphicsCredentialStore: keychainStore,
+            databasePathProvider: { db.path },
             graphicsRuntimeManager: graphicsRuntime,
             graphicsAdapterPathProvider: { _ in "/Applications/Stacio.app/Contents/Adapters/vnc" }
         )
-        let session = SessionRecord(
-            id: "session_vnc_password",
+        let session = try CoreBridge.createSessionRecord(databasePath: db.path, draft: SessionDraft(
             folderId: nil,
             name: "VNC 桌面",
             protocol: "vnc",
@@ -6365,10 +6601,10 @@ final class WorkbenchWindowControllerTests: XCTestCase {
             port: 5900,
             username: "admin",
             privateKeyPath: nil,
-            credentialId: "vnc-password-ref",
+            credentialId: credential.id,
             tags: [],
-            lastOpenedAt: nil
-        )
+            configJson: nil
+        ))
 
         controller.loadWindow()
         let status = try controller.openSavedSession(session)
@@ -10324,8 +10560,11 @@ private final class DelayedWorkbenchLiveShellStarter: LiveShellStarting {
     private let status: LiveShellStatus
     private let delay: TimeInterval
 
-    init(status: LiveShellStatus, delay: TimeInterval) {
+    private let identifyByHost: Bool
+
+    init(status: LiveShellStatus, delay: TimeInterval, identifyByHost: Bool = false) {
         self.status = status
+        self.identifyByHost = identifyByHost
         self.delay = delay
     }
 
@@ -10337,6 +10576,7 @@ private final class DelayedWorkbenchLiveShellStarter: LiveShellStarting {
         rows: UInt32
     ) throws -> LiveShellStatus {
         Thread.sleep(forTimeInterval: delay)
+        if identifyByHost { return LiveShellStatus(runtimeId: status.runtimeId + "-" + config.host, status: status.status, diagnostic: status.diagnostic) }
         return status
     }
 }
@@ -11401,11 +11641,11 @@ private extension TunnelsViewController {
     func startForTesting(profile: TunnelProfile) throws -> TunnelRuntimeStatus {
         setTunnelProfiles([profile])
         performTunnelActionDirectlyForTesting(at: 0)
-        return TunnelRuntimeStatus(
-            profileId: profile.id,
-            state: runningTunnelCount == 1 ? .running : .failed,
-            message: ""
-        )
+        let deadline = Date().addingTimeInterval(2)
+        while TunnelRuntimeCoordinator.shared.status(profileID: profile.id)?.state == .starting && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        return try XCTUnwrap(TunnelRuntimeCoordinator.shared.status(profileID: profile.id))
     }
 }
 

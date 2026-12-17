@@ -63,7 +63,7 @@ public enum AppKitSessionImportSourcePicker {
     public static let supportedSources: [SessionImportSourceDescriptor] = [
         .init(type: .stacioJSON, name: "Stacio", hint: ".json / .stacio-session", symbolName: "terminal", iconResourceName: nil),
         .init(type: .xShell, name: "Xshell", hint: ".xsh / .xts / .zip", symbolName: "chevron.left.forwardslash.chevron.right", iconResourceName: "xshell.svg"),
-        .init(type: .xterminal, name: "XTerminal", hint: "文本导出", symbolName: "terminal", iconResourceName: "xterminal.icns"),
+        .init(type: .xterminal, name: "XTerminal", hint: "剪贴板导入", symbolName: "terminal", iconResourceName: "xterminal.icns"),
         .init(type: .mobaXterm, name: "MobaXterm", hint: ".mxtsessions", symbolName: "rectangle.connected.to.line.below", iconResourceName: "mobaxterm.svg"),
         .init(type: .windTerm, name: "WindTerm", hint: ".sessions", symbolName: "wind", iconResourceName: "windterm.svg"),
         .init(type: .secureCRT, name: "SecureCRT", hint: ".xml / .ini / .zip", symbolName: "lock.shield", iconResourceName: "securecrt.svg"),
@@ -76,6 +76,15 @@ public enum AppKitSessionImportSourcePicker {
 }
 
 enum SessionImportSourceIconCatalog {
+    static func configure(_ item: NSMenuItem, for source: SessionImportSourceDescriptor) {
+        item.image = image(for: source)
+        // macOS 27 hides most menu images when visibility is left automatic.
+        // Source logos identify import formats in both import menus.
+        if #available(macOS 27.0, *) {
+            item.preferredImageVisibility = .visible
+        }
+    }
+
     static func image(for source: SessionImportSourceDescriptor, size: NSSize = NSSize(width: 18, height: 18)) -> NSImage? {
         if source.type == .stacioJSON,
            let image = NSApplication.shared.applicationIconImage.copy() as? NSImage {
@@ -1240,8 +1249,30 @@ public final class SessionImportCoordinator: SessionImportCoordinating {
     }
 }
 
+enum SessionImportClipboardError: Error, Equatable, LocalizedError {
+    case empty
+    case invalidXTerminalContent
+
+    var errorDescription: String? {
+        switch self {
+        case .empty:
+            return L10n.Import.clipboardEmpty
+        case .invalidXTerminalContent:
+            return L10n.Import.xterminalClipboardInvalid
+        }
+    }
+}
+
 public struct AppKitSessionImportFilePicker: SessionImportFilePicking {
-    public init() {}
+    private let clipboardTextProvider: () -> String?
+
+    public init() {
+        clipboardTextProvider = { NSPasteboard.general.string(forType: .string) }
+    }
+
+    init(clipboardTextProvider: @escaping () -> String?) {
+        self.clipboardTextProvider = clipboardTextProvider
+    }
 
     public func pickImportFile(parentWindow: NSWindow?) throws -> SessionImportFile? {
         try pickImportFile(sourceType: .genericJSON, parentWindow: parentWindow)
@@ -1255,6 +1286,9 @@ public struct AppKitSessionImportFilePicker: SessionImportFilePicking {
             return try DispatchQueue.main.sync {
                 try pickImportFile(sourceType: sourceType, parentWindow: parentWindow)
             }
+        }
+        if sourceType == .xterminal {
+            return try readXTerminalClipboard()
         }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = sourceType == .finalShell || sourceType == .xShell || sourceType == .bastionHost
@@ -1282,6 +1316,28 @@ public struct AppKitSessionImportFilePicker: SessionImportFilePicking {
             sourceType: sourceType,
             contents: contents,
             sourceURL: url
+        )
+    }
+
+    private func readXTerminalClipboard() throws -> SessionImportFile {
+        guard let contents = clipboardTextProvider(),
+              !contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            throw SessionImportClipboardError.empty
+        }
+        do {
+            _ = try ExternalSessionImportParser.parseText(
+                contents,
+                sourceType: .xterminal,
+                sourceName: L10n.Import.xterminalClipboardSource
+            )
+        } catch is ExternalSessionImportParserError {
+            throw SessionImportClipboardError.invalidXTerminalContent
+        }
+        return SessionImportFile(
+            sourceName: L10n.Import.xterminalClipboardSource,
+            sourceType: .xterminal,
+            contents: contents
         )
     }
 

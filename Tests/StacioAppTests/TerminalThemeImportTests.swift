@@ -81,6 +81,24 @@ final class TerminalThemeImportTests: XCTestCase {
         XCTAssertTrue(result.tokens.contains { $0.kind == .heredocMarker && $0.text == "EOF" })
     }
 
+    func testRepeatedLinesPreserveExactUnicodeLineEndingsAndIncompleteLineRules() {
+        for profile in [TerminalSemanticHighlightProfile.generalPurpose, .networkDeviceConsole] {
+            let lines = [
+                "error caf\u{e9}\r\n", "error cafe\u{301}\n", "error cafe\u{301}\r\n",
+                "\u{1b}[32muser@host\u{1b}[0m:~$ echo hello\n",
+                "\u{1b}[32muser@host\u{1b}[0m:~$ echo hello\r\n",
+                "https://example.test\n", "https://example.test"
+            ]
+            func render(_ source: String) -> [UInt8] {
+                TerminalSemanticOutputHighlighter.highlight(
+                    Array(source.utf8), level: .commandLineEnhanced,
+                    profile: profile, highlightsIncompleteLines: false
+                )
+            }
+            XCTAssertEqual(render(lines.joined()), lines.flatMap(render))
+        }
+    }
+
     func testTerminalSemanticOutputHighlighterColorsPlainOpsOutput() {
         let text = """
         ● docker.service - Docker Application Container Engine
@@ -184,6 +202,86 @@ final class TerminalThemeImportTests: XCTestCase {
         ).apply(to: Array(art.utf8))
 
         XCTAssertEqual(highlighted, Array(art.utf8))
+    }
+
+    func testTableOutputKeepsItsBytesButHighlightsTheFollowingPrompt() {
+        let table = "+--------------------------------------+\r\n| GPU  PID  Process name                |\r\n| No running processes found            |\r\n+--------------------------------------+\r\n"
+        for prompt in ["root@fixture:~# ", "[root@fixture ~]# "] {
+            for level: TerminalHighlightLevelPreference in [.ansiOnly, .commandLineEnhanced] {
+                let configuration = TerminalSemanticHighlightConfiguration(
+                    level: level, richHighlightingEnabled: true, theme: .tokyoNight,
+                    highlightsIncompleteLines: false
+                )
+                let raw = table + prompt
+                let result = String(decoding: configuration.apply(to: Array(raw.utf8)), as: UTF8.self)
+                XCTAssertTrue(result.hasPrefix(table))
+                XCTAssertTrue(result.dropFirst(table.count).contains("StacioHighlight=start"))
+                XCTAssertEqual(TerminalSemanticOutputHighlighter.strippingStacioDisplayMarkup(from: result), raw)
+            }
+        }
+    }
+
+    func testPromptStylingIsSharedAcrossProfilesAndHonorsHighlightSettings() {
+        let prompt = "root@fixture:~# "
+        let table = "+----------------+\r\n| ERROR 192.0.2.1|\r\n+----------------+\r\n"
+        for profile: TerminalSemanticHighlightProfile in [.generalPurpose, .networkDeviceConsole] {
+            for level: TerminalHighlightLevelPreference in [.off, .ansiOnly, .commandLineEnhanced] {
+                for richHighlightingEnabled in [false, true] {
+                    for highlightsIncompleteLines in [false, true] {
+                        let configuration = TerminalSemanticHighlightConfiguration(
+                            level: level, richHighlightingEnabled: richHighlightingEnabled,
+                            theme: .tokyoNight, profile: profile,
+                            highlightsIncompleteLines: highlightsIncompleteLines
+                        )
+                        for prefix in ["", table] {
+                            let raw = prefix + prompt
+                            let highlighted = String(decoding: configuration.apply(to: Array(raw.utf8)), as: UTF8.self)
+                            XCTAssertTrue(highlighted.hasPrefix(prefix))
+                            XCTAssertEqual(highlighted.containsBackgroundStyledToken(prompt), level != .off)
+                            XCTAssertEqual(TerminalSemanticOutputHighlighter.strippingStacioDisplayMarkup(from: highlighted), raw)
+                        }
+                        if level != .commandLineEnhanced || richHighlightingEnabled == false {
+                            let raw = Array("ERROR 192.0.2.1".utf8)
+                            XCTAssertEqual(configuration.apply(to: raw), raw)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testPromptAfterTableAndBootstrapRedrawReachesLocalAndRemoteTerminalCells() {
+        let suiteName = "StacioPromptRegressions-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settingsStore = AppSettingsStore(defaults: defaults)
+        settingsStore.update { settings in
+            settings.terminalHighlightLevel = .commandLineEnhanced
+            settings.terminalRichHighlightingEnabled = true
+        }
+        let table = "+--------------------------------------+\r\n| No running processes found            |\r\n+--------------------------------------+\r\n"
+        for prompt in ["root@fixture:~# ", "[root@fixture ~]# "] {
+            for raw in [table + prompt, table + prompt + TerminalPromptPresentation.redrawMarker + "\u{1b}]7;file://fixture/root\u{1b}\\" + prompt] {
+                let local = StacioLocalTerminalView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+                local.fontZoomSettingsStore = settingsStore
+                local.dataReceived(slice: ArraySlice(Array(raw.utf8)))
+                let remote = StacioRemoteTerminalView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+                remote.fontZoomSettingsStore = settingsStore
+                remote.feedRemoteOutput(Array(raw.utf8))
+                for terminal in [local.getTerminal(), remote.getTerminal()] {
+                    let text = String(decoding: terminal.getBufferAsData(kind: .active, encoding: .utf8), as: UTF8.self)
+                    XCTAssertEqual(text.components(separatedBy: prompt).count - 1, 1)
+                    XCTAssertTrue(text.contains("No running processes found"))
+                    for (column, character) in prompt.enumerated() {
+                        let cell = terminal.getCharData(col: column, row: 3)
+                        XCTAssertEqual(cell.map { String(terminal.getCharacter(for: $0)) }, String(character))
+                        XCTAssertTrue(cell.map { isPromptBlueBackground($0.attribute.bg) } ?? false)
+                    }
+                    XCTAssertEqual(terminal.buffer.x, prompt.count)
+                    XCTAssertEqual(terminal.buffer.y, 3)
+                }
+            }
+        }
     }
 
     func testTerminalSemanticOutputHighlighterHighlightsShellPromptsWithBackground() {
@@ -443,6 +541,13 @@ final class TerminalThemeImportTests: XCTestCase {
         ].forEach { token in
             XCTAssertTrue(highlighted.containsStyledToken(token), token)
         }
+    }
+
+    func testPromptHighlightingRetainsUTF16PathLimitsWithSupplementaryCharacters() {
+        let withinLimit = "u@h ~/" + String(repeating: "😎", count: 80) + " $ ls"
+        let outsideLimit = "u@h ~/" + String(repeating: "😎", count: 81) + " $ ls"
+        XCTAssertNotEqual(TerminalSemanticOutputHighlighter.highlight(withinLimit, level: .ansiOnly), withinLimit)
+        XCTAssertEqual(TerminalSemanticOutputHighlighter.highlight(outsideLimit, level: .ansiOnly), outsideLimit)
     }
 
     func testNetworkDeviceConsoleHighlighterCanColorIncompleteConsoleOutput() {

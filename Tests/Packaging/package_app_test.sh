@@ -164,9 +164,13 @@ for path, file_type, payload in [
     (swift / "StacioVNCAdapter", 2, b"fake VNC adapter\n"),
     (core / "libstacio_core.dylib", 6, b"fake dylib\n"),
 ]:
-    header = struct.pack("<8I", 0xfeedfacf, 0x0100000C, 0, file_type, 1, 24, 0, 0)
+    header = struct.pack("<8I", 0xfeedfacf, 0x0100000C, 0, file_type, 2, 48, 0, 0)
     version = struct.pack("<6I", 0x32, 24, 1, 0x000E0000, sdk_version, 0)
-    path.write_bytes(header + version + payload)
+    # LC_SYMTAB with no symbols and an aligned, null-terminated string pool.
+    pool_offset = len(header) + len(version) + 24
+    pool = b"\0" + payload + b"\0"
+    symtab = struct.pack("<6I", 2, 24, pool_offset, 0, pool_offset, len(pool))
+    path.write_bytes(header + version + symtab + pool)
     path.chmod(0o755)
 PY
 printf 'fake sparkle framework\n' >"$SWIFT_BIN_DIR/Sparkle.framework/Sparkle"
@@ -205,6 +209,14 @@ done
 printf '\n' >>"$STACIO_PACKAGE_TEST_LOG"
 EOF
 chmod +x "$FAKE_BIN_DIR/install_name_tool"
+
+# The fixture strings identify the copied binaries. Real strip discards
+# unreferenced strings in these synthetic symbol tables.
+cat >"$FAKE_BIN_DIR/strip" <<'EOF'
+#!/usr/bin/env bash
+printf 'strip %s\n' "$*" >>"$STACIO_PACKAGE_TEST_LOG"
+EOF
+chmod +x "$FAKE_BIN_DIR/strip"
 
 cat >"$FAKE_BIN_DIR/codesign" <<'EOF'
 #!/usr/bin/env bash
@@ -558,6 +570,9 @@ grep -q 'fake Stacio' "$EXECUTABLE"
 grep -q 'fake stacio CLI' "$CLI_HELPER"
 grep -q 'fake VNC adapter' "$VNC_ADAPTER"
 test -f "$DYLIB"
+for binary in "$EXECUTABLE" "$CLI_HELPER" "$VNC_ADAPTER" "$DYLIB"; do
+  grep -Fxq "strip -S -X $binary" "$LOG_FILE"
+done
 test -d "$SPARKLE_FRAMEWORK"
 grep -q 'fake sparkle framework' "$SPARKLE_FRAMEWORK/Sparkle"
 test -f "$SWIFTTERM_SHADER"

@@ -2450,6 +2450,195 @@ final class WorkspaceLocalShellTests: XCTestCase {
         XCTAssertTrue(pane.copiedDiagnosticSummaryForTesting.contains("windows.example.com:5900"))
     }
 
+    func testGraphicsFullScreenIgnoresBarsAndReleasesDragAtVisibleEdge() throws {
+        let frame = NSRect(x: 0, y: 0, width: 680, height: 420)
+        let window = NSWindow(contentRect: frame, styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.orderBack(nil)
+        defer { window.close() }
+        let surface = GraphicsRenderSurfaceView(frame: frame)
+        window.contentView?.addSubview(surface)
+        let screen = try XCTUnwrap(window.screen)
+        var events: [GraphicsInputEvent] = []
+        surface.inputHandler = { events.append($0) }
+        XCTAssertTrue(surface.display(GraphicsFrame(width: 4, height: 16, bytesPerRow: 16,
+                                                   pixelFormat: .bgra8Unorm, pixels: Data(repeating: 255, count: 256))))
+        var exits = 0
+        surface.presentDesktopFullScreen(on: screen) { exits += 1 }
+        defer { surface.dismissDesktopFullScreen() }
+        let full = try XCTUnwrap(surface.window)
+        XCTAssertTrue(surface.isInFullScreenMode)
+        let center = NSPoint(x: surface.bounds.midX, y: surface.bounds.midY)
+        let bar = NSPoint(x: surface.bounds.maxX - 2, y: center.y)
+        XCTAssertFalse(surface.desktopRect.contains(bar))
+        func mouse(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: surface.convert(point, to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: full.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        events.removeAll()
+        surface.mouseMoved(with: try mouse(.mouseMoved, at: bar))
+        surface.mouseDown(with: try mouse(.leftMouseDown, at: bar))
+        surface.mouseDragged(with: try mouse(.leftMouseDragged, at: center))
+        surface.mouseUp(with: try mouse(.leftMouseUp, at: center))
+        XCTAssertTrue(events.isEmpty)
+        surface.mouseDown(with: try mouse(.leftMouseDown, at: center))
+        surface.mouseDragged(with: try mouse(.leftMouseDragged, at: bar))
+        surface.mouseUp(with: try mouse(.leftMouseUp, at: bar))
+        XCTAssertEqual(events, [
+            .mouseButton(button: .left, isPressed: true, x: 2, y: 8),
+            .mouseMoved(x: 3, y: 8),
+            .mouseButton(button: .left, isPressed: false, x: 3, y: 8)
+        ])
+        let previousCursor = NSCursor.current
+        defer { previousCursor.set() }
+        surface.setRemotePointerBitmap(GraphicsPointerBitmap(width: 3, height: 3, hotspotX: 1, hotspotY: 1,
+                                                           rgbaPixels: Data(repeating: 255, count: 36)))
+        surface.cursorUpdate(with: try mouse(.mouseMoved, at: center))
+        XCTAssertTrue(NSCursor.current === surface.desktopCursor)
+        surface.cursorUpdate(with: try mouse(.mouseMoved, at: bar))
+        XCTAssertTrue(NSCursor.current === NSCursor.arrow)
+        events.removeAll()
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            let key = try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: 1,
+                windowNumber: full.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                isARepeat: false, keyCode: 53))
+            full.sendEvent(key)
+        }
+        XCTAssertTrue(surface.isInFullScreenMode)
+        XCTAssertEqual(events, [.key(scancode: 1, isExtended: false, isPressed: true),
+                                .key(scancode: 1, isExtended: false, isPressed: false)])
+        window.close()
+        XCTAssertFalse(surface.isInFullScreenMode)
+        XCTAssertEqual(exits, 1)
+    }
+
+    func testGraphicsFullScreenEndsWhenSwitchingTabsAndRetainsDesktop() throws {
+        let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let window = NSWindow(contentViewController: workspace)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 760, height: 480))
+        window.orderBack(nil)
+        defer { window.close() }
+        let session = RecordingWorkspaceLifecycleGraphicsSession()
+        session.emitFrame(GraphicsFrame(width: 2, height: 2, bytesPerRow: 8, pixelFormat: .bgra8Unorm,
+                                        pixels: Data(repeating: 255, count: 16)))
+        workspace.openGraphicsSession(title: "VNC", diagnostic: GraphicsSessionDiagnostic(protocolName: "VNC",
+            host: "desktop.example.com", port: 5900, adapterPath: nil, launchArguments: [], status: ""),
+            runtimeID: "vnc", attachment: GraphicsRuntimeAttachment(runtimeID: "vnc", kind: .embeddedGraphics, session: session))
+        let pane = try XCTUnwrap(workspace.currentTerminalPane as? GraphicsSessionPaneViewController)
+        let surface = try XCTUnwrap(pane.view.allSubviews(ofType: GraphicsRenderSurfaceView.self).first)
+        pane.enterDesktopFullScreen()
+        defer { pane.exitDesktopFullScreen() }
+        XCTAssertTrue(surface.isInFullScreenMode)
+        pane.simulateEmbeddedGraphicsInputForTesting(.mouseButton(button: .left, isPressed: true, x: 1, y: 1))
+        XCTAssertTrue(session.isClipboardSynchronizationEnabled)
+        try workspace.openLocalShell()
+        XCTAssertFalse(surface.isInFullScreenMode)
+        XCTAssertTrue(waitUntil { !session.isClipboardSynchronizationEnabled })
+        workspace.selectTabForTesting(0)
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(surface.window === window)
+        XCTAssertTrue(pane.hasRenderedImageForTesting)
+        XCTAssertEqual(surface.frame, pane.view.bounds)
+        workspace.closeAllTerminals()
+    }
+
+    func testGraphicsFullScreenMovesOnlyTheLiveDesktopAndRestoresFocus() throws {
+        let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let window = NSWindow(contentViewController: workspace)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 860, height: 540))
+        window.orderBack(nil)
+        defer { window.close() }
+        let presentation = NSApplication.shared.presentationOptions
+        for kind in ["RDP", "VNC"] {
+            let session = RecordingWorkspaceLifecycleGraphicsSession()
+            let attachment = GraphicsRuntimeAttachment(runtimeID: kind, kind: .embeddedGraphics, session: session)
+            let diagnostic = GraphicsSessionDiagnostic(protocolName: kind, host: "desktop.example.com",
+                port: kind == "VNC" ? 5900 : 3389, adapterPath: nil, launchArguments: [], status: "")
+            var closed: [String] = []
+            workspace.openGraphicsSession(title: kind, diagnostic: diagnostic, runtimeID: kind,
+                                          attachment: attachment, onClose: { closed.append($0) })
+            let pane = try XCTUnwrap(workspace.currentTerminalPane as? GraphicsSessionPaneViewController)
+            pane.onRDPTool = { _ in XCTFail("Full screen must not open the RDP settings") }
+            window.contentView?.layoutSubtreeIfNeeded()
+            func find(_ identifier: String) -> NSButton? {
+                workspace.view.allSubviews(ofType: NSButton.self).first { $0.identifier?.rawValue == identifier }
+            }
+            let button = try XCTUnwrap(find("Stacio.Graphics.tools.fullScreen"))
+            XCTAssertTrue(button.isHiddenOrHasHiddenAncestor)
+            session.emitFrame(GraphicsFrame(width: 16, height: 8, bytesPerRow: 64, pixelFormat: .bgra8Unorm,
+                                            pixels: Data(repeating: 255, count: 512)))
+            window.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertFalse(button.isHiddenOrHasHiddenAncestor)
+            XCTAssertNotNil(button.image)
+            XCTAssertGreaterThan(button.bounds.width, 12)
+            XCTAssertEqual(find("Stacio.RDP.tools.usb")?.isHiddenOrHasHiddenAncestor == false, kind == "RDP")
+            for width in [408, 860] {
+                window.setContentSize(NSSize(width: width, height: 540))
+                window.contentView?.layoutSubtreeIfNeeded()
+                let plus = try XCTUnwrap(workspace.view.firstSubview(withIdentifier: "Stacio.Workspace.tabs.addLocalTerminal"))
+                let controls = try XCTUnwrap(button.superview)
+                XCTAssertLessThan(plus.convert(plus.bounds, to: nil).maxX, controls.convert(controls.bounds, to: nil).minX)
+                XCTAssertEqual(button.imagePosition, width < 550 ? .imageOnly : .imageLeading)
+                try captureRDPLayout(window, name: "desktop-\(kind)-\(width)")
+            }
+            let surface = try XCTUnwrap(pane.view.subviews.compactMap { $0 as? GraphicsRenderSurfaceView }.first)
+            let original = surface.frame
+            defer { pane.exitDesktopFullScreen() }
+            button.performClick(nil)
+            let full = try XCTUnwrap(surface.window)
+            XCTAssertTrue(surface.isInFullScreenMode)
+            XCTAssertFalse(full === window)
+            XCTAssertTrue(full.firstResponder === surface)
+            XCTAssertTrue(full.acceptsMouseMovedEvents)
+            XCTAssertTrue(pane.view.window === window)
+            XCTAssertEqual(surface.bounds.size, full.frame.size)
+            XCTAssertGreaterThan(surface.bounds.width, original.width)
+            XCTAssertTrue(surface.hasRenderedImageForTesting)
+            XCTAssertEqual(closed, [])
+            let exit = try XCTUnwrap(surface.subviews.first { $0.identifier?.rawValue == "Stacio.Graphics.tools.exitFullScreen" } as? NSButton)
+            XCTAssertTrue(exit.isHidden)
+            XCTAssertNotNil(exit.image)
+            let hover = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved,
+                location: surface.convert(NSPoint(x: surface.bounds.midX, y: 3), to: nil), modifierFlags: [],
+                timestamp: 0, windowNumber: full.windowNumber, context: nil, eventNumber: 1, clickCount: 0, pressure: 0))
+            surface.mouseMoved(with: hover)
+            XCTAssertFalse(exit.isHidden)
+            try captureRDPLayout(full, name: "desktop-\(kind)-full")
+            XCTAssertEqual(surface.layer?.contentsGravity, .resizeAspect)
+            XCTAssertEqual(surface.desktopRect.width / surface.desktopRect.height, 2, accuracy: 0.001)
+            exit.performClick(nil)
+            XCTAssertFalse(surface.isInFullScreenMode)
+            XCTAssertTrue(surface.superview === pane.view)
+            XCTAssertEqual(surface.layer?.contentsGravity, .resize)
+            XCTAssertTrue(surface.window === window)
+            XCTAssertTrue(window.firstResponder === surface)
+            XCTAssertEqual(surface.frame, original)
+            XCTAssertEqual(NSApplication.shared.presentationOptions, presentation)
+            XCTAssertEqual(closed, [])
+            try workspace.performTabContextActionForTesting(.toggleFullscreen, index: 0)
+            XCTAssertTrue(surface.isInFullScreenMode)
+            let shortcut = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: [.control, .command], timestamp: 0, windowNumber: try XCTUnwrap(surface.window).windowNumber,
+                context: nil, characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3))
+            XCTAssertTrue(surface.performKeyEquivalent(with: shortcut))
+            XCTAssertFalse(surface.isInFullScreenMode)
+            XCTAssertEqual(surface.frame, original)
+            button.performClick(nil)
+            XCTAssertTrue(surface.isInFullScreenMode)
+            if kind == "RDP" {
+                session.emitDisconnected("Fixture disconnected")
+                XCTAssertTrue(waitUntil { pane.isConnectionStateVisibleForTesting })
+            }
+            workspace.closeCurrentTerminal()
+            XCTAssertFalse(surface.isInFullScreenMode)
+            XCTAssertEqual(NSApplication.shared.presentationOptions, presentation)
+            XCTAssertEqual(closed, [kind])
+        }
+    }
+
     func testOpenGraphicsSessionHostsEmbeddedGraphicsSurfaceAndRoutesInput() throws {
         let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
         let embeddedSession = RecordingWorkspaceEmbeddedGraphicsSession()
@@ -2538,7 +2727,7 @@ final class WorkspaceLocalShellTests: XCTestCase {
         XCTAssertEqual(embeddedSession.inputEvents.last, .mouseMoved(x: 1, y: 0))
     }
 
-    func testConnectedEmbeddedGraphicsSessionShowsPerformanceStatusBarOnExistingSurface() throws {
+    func testConnectedEmbeddedGraphicsSessionLeavesDesktopUnobstructed() throws {
         let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
         let embeddedSession = RecordingWorkspaceLifecycleGraphicsSession()
         let attachment = GraphicsRuntimeAttachment(
@@ -2572,14 +2761,103 @@ final class WorkspaceLocalShellTests: XCTestCase {
         )
 
         embeddedSession.emitConnected(width: 1280, height: 720, name: "Desktop")
+        embeddedSession.emitFrame(GraphicsFrame(width: 1, height: 1, bytesPerRow: 4,
+                                               pixelFormat: .bgra8Unorm, pixels: Data([0, 0, 0, 255])))
+        embeddedSession.onNetworkStatus?(45, "auto")
+        XCTAssertTrue(waitUntil { surface.layer?.contents != nil })
+        XCTAssertFalse(surface.layer?.sublayers?.contains { layer in
+            guard let textLayer = layer as? CATextLayer else { return false }
+            return !textLayer.isHidden && (textLayer.string as? String)?.contains("▌") == true
+        } == true)
+    }
+
+    func testEmbeddedGraphicsShowsConnectingStateUntilFirstFrameArrives() throws {
+        let session = RecordingWorkspaceLifecycleGraphicsSession()
+        let pane = GraphicsSessionPaneViewController(
+            runtimeID: "graphics_waiting_for_first_frame",
+            title: "RDP 桌面",
+            diagnostic: GraphicsSessionDiagnostic(
+                protocolName: "RDP",
+                host: "desktop.example.com",
+                port: 3389,
+                adapterPath: nil,
+                launchArguments: [],
+                status: L10n.TerminalLifecycle.connecting,
+                presentation: .embeddedSurface
+            ),
+            attachment: GraphicsRuntimeAttachment(
+                runtimeID: "graphics_waiting_for_first_frame",
+                kind: .embeddedGraphics,
+                session: session
+            )
+        )
+
+        _ = pane.view
+
+        XCTAssertTrue(pane.isConnectionStateVisibleForTesting)
+        XCTAssertTrue(pane.hasEmbeddedRenderSurfaceForTesting)
+        XCTAssertFalse(pane.hasRenderedImageForTesting)
+
+        session.emitFrame(GraphicsFrame(
+            width: 1,
+            height: 1,
+            bytesPerRow: 4,
+            pixelFormat: .bgra8Unorm,
+            pixels: Data([0, 0, 0, 255])
+        ))
 
         XCTAssertTrue(waitUntil {
-            surface.layer?.sublayers?.contains { layer in
-                guard let textLayer = layer as? CATextLayer else { return false }
-                return textLayer.isHidden == false
-                    && (textLayer.string as? String)?.contains("▌") == true
-            } == true
+            pane.hasRenderedImageForTesting && !pane.isConnectionStateVisibleForTesting
         })
+    }
+
+    func testEmbeddedGraphicsKeepsConnectingStateWhenLifecycleConnectsBeforeFirstFrame() throws {
+        let session = RecordingWorkspaceLifecycleGraphicsSession()
+        session.emitConnected(width: 1280, height: 720, name: "Desktop")
+        let pane = makeConnectedVNCPane(session)
+        _ = pane.view
+
+        XCTAssertTrue(pane.isConnectionStateVisibleForTesting)
+        XCTAssertTrue(pane.hasEmbeddedRenderSurfaceForTesting)
+        XCTAssertFalse(pane.hasRenderedImageForTesting)
+
+        session.emitFrame(GraphicsFrame(
+            width: 1, height: 1, bytesPerRow: 4,
+            pixelFormat: .bgra8Unorm, pixels: Data([0, 0, 0, 255])
+        ))
+        XCTAssertTrue(waitUntil {
+            pane.hasRenderedImageForTesting && !pane.isConnectionStateVisibleForTesting
+        })
+    }
+
+    func testCachedFirstFrameArrivingBetweenAttachmentAndViewLoadClearsConnectingState() {
+        let session = RecordingWorkspaceLifecycleGraphicsSession()
+        let pane = makeConnectedVNCPane(session)
+        session.emitFrame(GraphicsFrame(
+            width: 1, height: 1, bytesPerRow: 4,
+            pixelFormat: .bgra8Unorm, pixels: Data([0, 0, 0, 255])
+        ))
+
+        _ = pane.view
+        XCTAssertTrue(pane.hasRenderedImageForTesting)
+        XCTAssertFalse(pane.isConnectionStateVisibleForTesting)
+    }
+
+    private func makeConnectedVNCPane(
+        _ session: RecordingWorkspaceLifecycleGraphicsSession
+    ) -> GraphicsSessionPaneViewController {
+        GraphicsSessionPaneViewController(
+            runtimeID: "graphics_connected_without_frame",
+            title: "VNC Desktop",
+            diagnostic: GraphicsSessionDiagnostic(
+                protocolName: "VNC", host: "desktop.example.com", port: 5900,
+                adapterPath: nil, launchArguments: [], status: "connected",
+                presentation: .embeddedSurface
+            ),
+            attachment: GraphicsRuntimeAttachment(
+                runtimeID: "graphics_connected_without_frame", kind: .embeddedGraphics, session: session
+            )
+        )
     }
 
     func testGraphicsUploadSuccessToastUsesReturnedRemotePathWithoutAddingTmpAgain() throws {
@@ -2785,6 +3063,31 @@ final class WorkspaceLocalShellTests: XCTestCase {
                     && trackingArea.options.contains(.activeInKeyWindow)
             }
         )
+    }
+
+    func testEmbeddedGraphicsTracksMovesOnlyWhileDesktopIsVisible() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let first = GraphicsRenderSurfaceView(frame: .zero)
+        let second = GraphicsRenderSurfaceView(frame: .zero)
+        window.acceptsMouseMovedEvents = false
+        window.contentView?.addSubview(first)
+        window.contentView?.addSubview(second)
+        XCTAssertTrue(window.acceptsMouseMovedEvents)
+        first.isHidden = true
+        XCTAssertTrue(window.acceptsMouseMovedEvents)
+        second.removeFromSuperview()
+        XCTAssertFalse(window.acceptsMouseMovedEvents)
+        first.isHidden = false
+        XCTAssertTrue(window.acceptsMouseMovedEvents)
+        first.removeFromSuperview()
+        XCTAssertFalse(window.acceptsMouseMovedEvents)
+        window.acceptsMouseMovedEvents = true
+        window.contentView?.addSubview(second)
+        second.removeFromSuperview()
+        XCTAssertTrue(window.acceptsMouseMovedEvents)
     }
 
     func testEmbeddedGraphicsSurfaceMapsFileDropBeforeFirstFrameUsingInitialResize() throws {
@@ -3139,23 +3442,20 @@ final class WorkspaceLocalShellTests: XCTestCase {
         XCTAssertEqual(surface.layer?.contentsScale, expectedScale)
     }
 
-    func testEmbeddedGraphicsSurfaceUsesBackingScaleForRemotePointerRendering() throws {
+    func testEmbeddedGraphicsSurfaceDisplaysOneNativeCursorWithRemoteHotspot() throws {
         let surface = GraphicsRenderSurfaceView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
-        let expectedScale = try XCTUnwrap(NSScreen.main?.backingScaleFactor)
-
-        surface.setRemotePointerBitmap(
-            GraphicsPointerBitmap(
-                width: 1,
-                height: 1,
-                hotspotX: 0,
-                hotspotY: 0,
-                rgbaPixels: Data([255, 255, 255, 255])
-            )
-        )
+        let bitmap = GraphicsPointerBitmap(width: 24, height: 16, hotspotX: 5, hotspotY: 3,
+                                           rgbaPixels: Data(repeating: 255, count: 24 * 16 * 4))
+        surface.setRemotePointerBitmap(bitmap)
         surface.updateRemotePointerPosition(x: 10, y: 10)
-
-        let pointerLayer = try XCTUnwrap(surface.layer?.sublayers?.last)
-        XCTAssertEqual(pointerLayer.contentsScale, expectedScale)
+        let cursor = surface.desktopCursor
+        XCTAssertEqual(cursor.image.size, NSSize(width: 24, height: 16))
+        XCTAssertEqual(cursor.hotSpot, NSPoint(x: 5, y: 3))
+        XCTAssertFalse(surface.layer?.sublayers?.contains { $0.contents != nil } ?? false)
+        surface.setRemotePointerVisible(false)
+        XCTAssertFalse(surface.desktopCursor === cursor)
+        surface.setRemotePointerVisible(true)
+        XCTAssertTrue(surface.desktopCursor === NSCursor.arrow)
     }
 
     func testEmbeddedGraphicsSurfaceTreatsPointerBitmapAsStraightAlphaRGBA() throws {
@@ -3170,9 +3470,12 @@ final class WorkspaceLocalShellTests: XCTestCase {
             )
         )
 
-        let pointerLayer = try XCTUnwrap(surface.layer?.sublayers?.last)
-        let image = pointerLayer.contents as! CGImage
-        XCTAssertEqual(image.alphaInfo, .last)
+        let image = try XCTUnwrap(surface.desktopCursor.image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let color = try XCTUnwrap(NSBitmapImageRep(cgImage: image).colorAt(x: 0, y: 0)?.usingColorSpace(.deviceRGB))
+        XCTAssertEqual(color.alphaComponent, 128.0 / 255, accuracy: 0.01)
+        XCTAssertEqual(color.redComponent, 200.0 / 255, accuracy: 0.02)
+        XCTAssertEqual(color.greenComponent, 100.0 / 255, accuracy: 0.02)
+        XCTAssertEqual(color.blueComponent, 50.0 / 255, accuracy: 0.02)
     }
 
     func testEmbeddedGraphicsSurfaceTurnsCommandVIntoClipboardTextPaste() throws {
@@ -3845,7 +4148,7 @@ final class WorkspaceLocalShellTests: XCTestCase {
 
         XCTAssertTrue(surface.isRemotePointerVisibleForTesting)
         XCTAssertFalse(surface.usesLocalDefaultPointerForTesting)
-        XCTAssertTrue(surface.isSystemCursorHiddenForTesting)
+        XCTAssertFalse(surface.isSystemCursorHiddenForTesting)
     }
 
     func testClosingGraphicsSessionRunsRuntimeCloseHandler() throws {
@@ -3945,6 +4248,37 @@ final class WorkspaceLocalShellTests: XCTestCase {
         XCTAssertEqual(closedRuntimeIDs, ["graphics_retry_replacement"])
     }
 
+    func testRDPConnectionFailurePaneHidesIronRDPSourceDetails() {
+        let rawFailure = "RDP 连接失败：[TCP connect @ Vendor/ironrdp-client/src/rdp.rs:613] custom error"
+        let pane = GraphicsSessionPaneViewController(
+            connectingRuntimeID: "rdp_connect_failure",
+            title: "RDP desktop",
+            protocolName: "RDP",
+            host: "desktop.example.test",
+            port: 3389
+        )
+        _ = pane.view
+        pane.displayConnectionFailure(
+            GraphicsSessionDiagnostic(
+                protocolName: "RDP",
+                host: "desktop.example.test",
+                port: 3389,
+                adapterPath: nil,
+                launchArguments: [],
+                status: rawFailure
+            )
+        )
+
+        let visibleText = pane.visibleTextSnapshotForTesting
+        XCTAssertEqual(
+            visibleText,
+            "连接失败：无法连接到 RDP 服务器。请检查设备是否在线、已启用远程桌面，并确认目标端口可访问。\nRDP · desktop.example.test:3389"
+        )
+        XCTAssertFalse(visibleText.contains("Vendor/"))
+        XCTAssertFalse(visibleText.contains("rdp.rs"))
+        XCTAssertFalse(visibleText.contains("custom error"))
+    }
+
     func testClosingGraphicsRuntimeReleasesInMemoryRetryClosure() {
         let pane = GraphicsSessionPaneViewController(
             connectingRuntimeID: "pending_graphics_secret",
@@ -4001,6 +4335,7 @@ final class WorkspaceLocalShellTests: XCTestCase {
         retryButton.performClick(nil)
 
         let replacementSession = RecordingWorkspaceLifecycleGraphicsSession()
+        replacementSession.emitConnected(width: 1280, height: 720, name: "Desktop")
         XCTAssertTrue(
             pane.attachRuntime(
                 runtimeID: "graphics_replacement",
@@ -4014,6 +4349,7 @@ final class WorkspaceLocalShellTests: XCTestCase {
             )
         )
         XCTAssertTrue(pane.hasEmbeddedRenderSurfaceForTesting)
+        XCTAssertTrue(pane.isConnectionStateVisibleForTesting)
 
         oldSession.emitDisconnected("late old disconnect")
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
@@ -6141,6 +6477,12 @@ private final class RecordingWorkspaceLifecycleGraphicsSession: EmbeddedGraphics
     func emitConnected(width: Int, height: Int, name: String) {
         lifecycleState = .connected(width: width, height: height, name: name)
         onConnected?(width, height, name)
+    }
+
+    func emitFrame(_ frame: GraphicsFrame) {
+        latestFrame = frame
+        emitConnected(width: frame.width, height: frame.height, name: "Desktop")
+        onFrame?(frame)
     }
 
     func emitDisconnected(_ reason: String) {

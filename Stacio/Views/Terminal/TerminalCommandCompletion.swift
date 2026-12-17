@@ -428,6 +428,10 @@ public enum TerminalCommandCompletionEngine {
             return []
         }
         let limit = max(limit, 1)
+        let context = completionContext(
+            for: line,
+            wordSeparators: settings.terminalCommandSuggestionWordSeparators
+        )
         let favoriteChoices = favoriteChoices(
             for: line,
             limit: limit,
@@ -440,7 +444,8 @@ public enum TerminalCommandCompletionEngine {
             limit: limit,
             settings: settings,
             historyCommands: historyCommands,
-            operatingSystem: operatingSystem
+            operatingSystem: operatingSystem,
+            context: context
         )
         let pathChoices = pathSuggestion(
             for: line,
@@ -448,10 +453,6 @@ public enum TerminalCommandCompletionEngine {
             settings: settings,
             pathCompletionProvider: pathCompletionProvider
         )?.choices ?? []
-        let context = completionContext(
-            for: line,
-            wordSeparators: settings.terminalCommandSuggestionWordSeparators
-        )
         var choices = favoriteChoices + historyChoices + pathChoices
         if let context {
             let matchingCandidates = candidates(for: context, operatingSystem: operatingSystem).filter {
@@ -504,53 +505,6 @@ public enum TerminalCommandCompletionEngine {
         case subcommand
     }
 
-    private static func historySuggestion(
-        for line: String,
-        limit: Int,
-        settings: AppSettings,
-        historyCommands: [String]
-    ) -> TerminalCommandCompletionSuggestion? {
-        let prefix = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard prefix.isEmpty == false,
-              line.last?.isWhitespace == false
-        else {
-            return nil
-        }
-        var seen = Set<String>()
-        let candidates = historyCommands.compactMap { command -> String? in
-            let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.count >= settings.terminalCommandSuggestionHistoryMinLength,
-                  trimmed.count <= settings.terminalCommandSuggestionHistoryMaxLength,
-                  trimmed.range(of: prefix, options: [.caseInsensitive, .anchored]) != nil,
-                  trimmed.caseInsensitiveCompare(prefix) != .orderedSame,
-                  seen.insert(trimmed).inserted
-            else {
-                return nil
-            }
-            return trimmed
-        }
-        let choices = candidates.prefix(limit).map { command in
-            TerminalCommandCompletionChoice(
-                replacement: command,
-                displayCommand: command,
-                detail: "历史记录",
-                insertion: String(command.dropFirst(prefix.count)),
-                kind: .history
-            )
-        }
-        guard let first = choices.first else {
-            return nil
-        }
-        return TerminalCommandCompletionSuggestion(
-            replacement: first.replacement,
-            insertion: first.insertion,
-            displayCommand: first.displayCommand,
-            detail: first.detail,
-            choices: choices,
-            kind: .history
-        )
-    }
-
     private static func favoriteChoices(
         for line: String,
         limit: Int,
@@ -586,25 +540,38 @@ public enum TerminalCommandCompletionEngine {
         limit: Int,
         settings: AppSettings,
         historyCommands: [String],
-        operatingSystem: TerminalCommandOperatingSystem?
+        operatingSystem: TerminalCommandOperatingSystem?,
+        context: CompletionContext?
     ) -> [TerminalCommandCompletionChoice] {
-        let prefix = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard prefix.isEmpty == false else { return [] }
+        guard let context,
+              context.tokenRole == .command,
+              context.token.text == context.prefix,
+              context.token.text.contains("/") == false
+        else {
+            return []
+        }
+        let prefix = context.prefix
         var seen = Set<String>()
         return historyCommands.compactMap { command -> TerminalCommandCompletionChoice? in
             let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let commandName = trimmed.split(whereSeparator: \.isWhitespace).first.map(String.init),
+                  commandName.contains("/") == false,
+                  commandName.contains("=") == false
+            else {
+                return nil
+            }
             guard trimmed.count >= settings.terminalCommandSuggestionHistoryMinLength,
                   trimmed.count <= settings.terminalCommandSuggestionHistoryMaxLength,
-                  trimmed.range(of: prefix, options: [.caseInsensitive, .anchored]) != nil,
-                  trimmed.caseInsensitiveCompare(prefix) != .orderedSame,
-                  seen.insert(trimmed.lowercased()).inserted else { return nil }
+                  commandName.range(of: prefix, options: [.caseInsensitive, .anchored]) != nil,
+                  commandName.caseInsensitiveCompare(prefix) != .orderedSame,
+                  seen.insert(commandName.lowercased()).inserted else { return nil }
             return TerminalCommandCompletionChoice(
-                replacement: trimmed,
-                displayCommand: trimmed,
-                detail: operatingSystem.map { "历史记录 · 适用系统：\($0.displayName)" } ?? "历史记录",
-                insertion: insertion(for: trimmed, prefix: prefix, line: line),
+                replacement: commandName,
+                displayCommand: commandName,
+                detail: operatingSystem.map { "历史命令 · 适用系统：\($0.displayName)" } ?? "历史命令",
+                insertion: insertion(for: commandName, prefix: prefix, line: line) + " ",
                 kind: .history,
-                deduplicationKey: trimmed
+                deduplicationKey: commandName
             )
         }.prefix(limit).map { $0 }
     }

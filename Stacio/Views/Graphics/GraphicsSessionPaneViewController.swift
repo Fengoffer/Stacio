@@ -1,4 +1,5 @@
 import AppKit
+import StacioCoreBindings
 
 public struct GraphicsSessionDiagnostic: Equatable {
     public let protocolName: String
@@ -66,13 +67,28 @@ public final class GraphicsSessionPaneViewController: NSViewController {
     public private(set) var runtimeID: String
     public private(set) var diagnostic: GraphicsSessionDiagnostic
     private var onClose: ((String) -> Void)?
-    private var attachment: GraphicsRuntimeAttachment?
+    private var attachment: GraphicsRuntimeAttachment? { didSet { onDesktopToolsChanged?() } }
     private var attachmentGeneration: UInt64 = 1
-    private var isConnecting = false
+    private var isConnecting = false { didSet { onDesktopToolsChanged?() } }
+    var onDesktopToolsChanged: (() -> Void)?
+    var onRDPTool: ((RDPDesktopTool) -> Void)? { didSet { onDesktopToolsChanged?() } }
+    var showsDesktopTools: Bool {
+        attachment != nil && !didCloseRuntime && !presentsConnectionState && pendingCertificate == nil
+            && renderSurfaceView?.hasRenderedImage == true
+            && ["RDP", "VNC"].contains(diagnostic.protocolName.uppercased())
+    }
+    var showsRDPTools: Bool {
+        showsDesktopTools && diagnostic.protocolName == "RDP" && onRDPTool != nil
+    }
     private var connectionFailureMessage: String?
+    private var pendingCertificate: RDPCertificateChallenge?
+    private var trustedCertificate: RDPCertificateChallenge?
     private var didCloseRuntime = false
+    // A closed tab may still be retained by AppKit during a transition.
+    let launchCancellation = Progress(totalUnitCount: 1)
     private var copiedDiagnosticSummary = ""
-    private var renderSurfaceView: GraphicsRenderSurfaceView?
+    private var renderSurfaceView: GraphicsRenderSurfaceView? { didSet { onDesktopToolsChanged?() } }
+    private var redirectionEdited = false
     private let frameDeliveryLock = NSLock()
     private var pendingFrameDelivery: (
         frame: GraphicsFrame,
@@ -99,6 +115,7 @@ public final class GraphicsSessionPaneViewController: NSViewController {
 
     public var visibleTextSnapshotForTesting: String {
         _ = view
+        if let pendingCertificate { return pendingCertificate.reason }
         if connectionStateView.isHidden == false, presentsConnectionState {
             return connectionStateView.visibleTextForTesting
         }
@@ -204,6 +221,7 @@ public final class GraphicsSessionPaneViewController: NSViewController {
         self.runtimeID = runtimeID
         self.diagnostic = diagnostic
         self.attachment = attachment
+        self.isConnecting = Self.isAwaitingInitialFrame(in: attachment)
         self.onClose = onClose
         self.connectionStateView = SessionConnectionStateView(
             protocolName: diagnostic.protocolName,
@@ -222,6 +240,7 @@ public final class GraphicsSessionPaneViewController: NSViewController {
     }
 
     deinit {
+        launchCancellation.cancel()
         NotificationCenter.default.removeObserver(self)
         deactivateClipboardSynchronization()
     }
@@ -263,6 +282,9 @@ public final class GraphicsSessionPaneViewController: NSViewController {
     public func closeGraphicsRuntime() {
         guard !didCloseRuntime else { return }
         didCloseRuntime = true
+        trustedCertificate = nil
+        onRDPTool = nil
+        launchCancellation.cancel()
         let closingRuntimeID = runtimeID
         advanceAttachmentGeneration()
         attachment = nil
@@ -281,6 +303,12 @@ public final class GraphicsSessionPaneViewController: NSViewController {
         )
     }
 
+    func certificatePin(host: String, port: UInt16) -> Data? {
+        guard let trustedCertificate, !didCloseRuntime,
+              trustedCertificate.host == host, trustedCertificate.port == port else { return nil }
+        return trustedCertificate.sha256
+    }
+
     @discardableResult
     public func attachRuntime(
         runtimeID: String,
@@ -296,9 +324,10 @@ public final class GraphicsSessionPaneViewController: NSViewController {
         self.diagnostic = diagnostic
         advanceAttachmentGeneration()
         self.attachment = attachment
+        redirectionEdited = false
         self.onClose = onClose
-        isConnecting = false
         connectionFailureMessage = nil
+        isConnecting = Self.isAwaitingInitialFrame(in: attachment)
         refreshDiagnosticLabels()
         if isViewLoaded {
             rebuildPresentation(animated: view.window != nil)
@@ -370,26 +399,53 @@ public final class GraphicsSessionPaneViewController: NSViewController {
     }
 
     public override func viewDidDisappear() {
+        exitDesktopFullScreen()
+        renderSurfaceView?.releaseActiveInputForFocusLoss()
         deactivateClipboardSynchronization()
         super.viewDidDisappear()
     }
 
+    func enterDesktopFullScreen() {
+        guard showsDesktopTools, let surface = renderSurfaceView,
+              let window = view.window, window.attachedSheet == nil, surface.window === window,
+              isPaneVisibleInWindow, let screen = window.screen else { return }
+        surface.presentDesktopFullScreen(on: screen) { [weak self] in
+            self?.updateClipboardSynchronizationForWindowState()
+        }
+        updateClipboardSynchronizationForWindowState()
+    }
+
+    func exitDesktopFullScreen() {
+        renderSurfaceView?.dismissDesktopFullScreen()
+    }
+
     private func installCurrentPresentation(in container: NSView) {
         renderSurfaceView = nil
-        if presentsConnectionState {
-            if let connectionFailureMessage {
-                connectionStateView.update(phase: .failed(message: connectionFailureMessage))
-            } else {
-                connectionStateView.update(phase: .connecting)
+        if let challenge = pendingCertificate {
+            let generation = attachmentGeneration
+            let review = RDPCertificateTrustView(challenge: challenge) { [weak self] approved in
+                guard let self, !self.didCloseRuntime, self.attachmentGeneration == generation,
+                      self.pendingCertificate == challenge else { return }
+                self.pendingCertificate = nil
+                if approved {
+                    self.trustedCertificate = challenge
+                    self.retryFromConnectionState()
+                } else {
+                    self.connectionFailureMessage = "已取消连接，未信任此证书。"
+                    self.rebuildPresentation(animated: self.view.window != nil)
+                }
             }
-            container.addSubview(connectionStateView)
+            container.addSubview(review)
             NSLayoutConstraint.activate([
-                connectionStateView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                connectionStateView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                connectionStateView.topAnchor.constraint(equalTo: container.topAnchor),
-                connectionStateView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+                review.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                review.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                review.topAnchor.constraint(equalTo: container.topAnchor),
+                review.bottomAnchor.constraint(equalTo: container.bottomAnchor)
             ])
-            connectionStateView.setPresented(true, animated: false)
+            return
+        }
+        if connectionFailureMessage != nil || (attachment == nil && isConnecting) {
+            installConnectionState(in: container)
             return
         }
 
@@ -398,14 +454,26 @@ public final class GraphicsSessionPaneViewController: NSViewController {
                 for: attachment,
                 generation: attachmentGeneration
             )
+            // AppKit moves just this view into its full-screen window. A flexible
+            // frame continues to follow the pane when AppKit puts the view back.
+            surface.autoresizingMask = [.width, .height]
+            surface.frame = container.bounds
             container.addSubview(surface)
             renderSurfaceView = surface
-            NSLayoutConstraint.activate([
-                surface.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                surface.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                surface.topAnchor.constraint(equalTo: container.topAnchor),
-                surface.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-            ])
+            // The first frame can arrive after attachment but before the view loads.
+            // A static desktop may never send another frame to dismiss the overlay.
+            if isConnecting && surface.hasRenderedImage {
+                isConnecting = false
+            }
+            if let client = activeRDPClient { reportRestoredDevices(client) }
+            if isConnecting {
+                installConnectionState(in: container)
+            }
+            return
+        }
+
+        if presentsConnectionState {
+            installConnectionState(in: container)
             return
         }
 
@@ -475,13 +543,13 @@ public final class GraphicsSessionPaneViewController: NSViewController {
             engineLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
 
             summaryHeader.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            summaryHeader.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -24),
+            diagnosticTrailingInset(summaryHeader, in: container, inset: 24),
             summaryHeader.topAnchor.constraint(equalTo: engineLabel.bottomAnchor, constant: 22),
             statusIconView.widthAnchor.constraint(equalToConstant: 28),
             statusIconView.heightAnchor.constraint(equalToConstant: 28),
 
             stack.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -24),
+            diagnosticTrailingInset(stack, in: container, inset: 24),
 
             copyButton.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
             copyButton.widthAnchor.constraint(equalToConstant: 96),
@@ -495,6 +563,22 @@ public final class GraphicsSessionPaneViewController: NSViewController {
 
         NSLayoutConstraint.activate(constraints)
 
+    }
+
+    private func installConnectionState(in container: NSView) {
+        if let connectionFailureMessage {
+            connectionStateView.update(phase: .failed(message: connectionFailureMessage))
+        } else {
+            connectionStateView.update(phase: .connecting)
+        }
+        container.addSubview(connectionStateView)
+        NSLayoutConstraint.activate([
+            connectionStateView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            connectionStateView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            connectionStateView.topAnchor.constraint(equalTo: container.topAnchor),
+            connectionStateView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+        connectionStateView.setPresented(true, animated: false)
     }
 
     private func rebuildPresentation(animated: Bool) {
@@ -526,12 +610,70 @@ public final class GraphicsSessionPaneViewController: NSViewController {
         isConnecting || connectionFailureMessage != nil
     }
 
+    private static func isAwaitingInitialFrame(
+        in attachment: GraphicsRuntimeAttachment?
+    ) -> Bool {
+        guard let lifecycle = attachment?.session as? any EmbeddedGraphicsSessionLifecycle,
+              lifecycle.latestFrame == nil else {
+            return false
+        }
+        // VNC can finish its handshake before sending any pixels.
+        switch lifecycle.lifecycleState {
+        case .connecting, .connected:
+            return true
+        case .disconnected:
+            return false
+        }
+    }
+
     private func retryFromConnectionState() {
         guard didCloseRuntime == false,
               connectionFailureMessage != nil,
               let retryAction
         else { return }
 
+        showReconnectingState()
+        retryAction()
+    }
+
+    var activeRDPClient: EmbeddedRDPGraphicsSession? {
+        guard showsRDPTools else { return nil }
+        return attachment?.session as? EmbeddedRDPGraphicsSession
+    }
+
+    /// A restored share can be rejected independently of the desktop login.
+    /// Stop watching as soon as the user applies a new selection on this tab.
+    private func reportRestoredDevices(_ client: EmbeddedRDPGraphicsSession, attempts: Int = 22) {
+        guard client.hasInitialRedirection, !redirectionEdited else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak client] in
+            guard let self, let client, self.activeRDPClient === client, !self.redirectionEdited else { return }
+            let pending = client.initialRedirectionIssues()
+            if attempts > 1 && pending.contains(where: { $0 == .Pending || $0 == .UsbUnavailable || $0 == .DriveUnavailable }) {
+                self.reportRestoredDevices(client, attempts: attempts - 1)
+                return
+            }
+            if !pending.isEmpty {
+                let messages = pending.map { RDPDesktopOptionsViewController.message(for: $0 == .Pending ? RdpRedirectError.Timeout : $0) }
+                self.showRDPStatus(messages.joined(separator: " "), duration: 8)
+            }
+        }
+    }
+
+    func showRDPStatus(_ message: String, duration: TimeInterval = 5) {
+        redirectionEdited = true
+        renderSurfaceView?.showStatusToast(message, duration: duration)
+    }
+
+    func prepareRDPReconfiguration() -> Bool {
+        guard showsRDPTools else { return false }
+        let stop = onClose
+        let previous = runtimeID
+        showReconnectingState()
+        stop?(previous)
+        return true
+    }
+
+    private func showReconnectingState() {
         connectionFailureMessage = nil
         advanceAttachmentGeneration()
         attachment = nil
@@ -555,7 +697,13 @@ public final class GraphicsSessionPaneViewController: NSViewController {
         if isViewLoaded {
             rebuildPresentation(animated: view.window != nil)
         }
-        retryAction()
+    }
+
+    private func diagnosticTrailingInset(_ row: NSView, in container: NSView, inset: CGFloat) -> NSLayoutConstraint {
+        // A tab can have a zero-width frame while AppKit attaches its split pane.
+        let constraint = row.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -inset)
+        constraint.priority = NSLayoutConstraint.Priority(999)
+        return constraint
     }
 
     private func configureExternalClientLayout(in container: NSView) {
@@ -593,7 +741,7 @@ public final class GraphicsSessionPaneViewController: NSViewController {
         container.addSubview(row)
         NSLayoutConstraint.activate([
             row.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 28),
-            row.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -28),
+            diagnosticTrailingInset(row, in: container, inset: 28),
             row.centerYAnchor.constraint(equalTo: container.centerYAnchor),
             statusIconView.widthAnchor.constraint(equalToConstant: 32),
             statusIconView.heightAnchor.constraint(equalToConstant: 32),
@@ -606,7 +754,11 @@ public final class GraphicsSessionPaneViewController: NSViewController {
         generation: UInt64
     ) -> GraphicsRenderSurfaceView {
         let surface = GraphicsRenderSurfaceView(frame: .zero)
-        surface.translatesAutoresizingMaskIntoConstraints = false
+        surface.preserveInitialDesktopSize = attachment.session is EmbeddedRDPGraphicsSession
+        surface.onDisplayRefreshRateChanged = { [weak self, weak session = attachment.session] fps in
+            guard self?.isCurrentAttachment(generation: generation) == true else { return }
+            session?.setDisplayRefreshRate(fps)
+        }
         surface.inputHandler = { [weak self, weak session = attachment.session] event in
             guard self?.isCurrentAttachment(generation: generation) == true else { return }
             if Self.inputClaimsClipboardSynchronization(event),
@@ -618,6 +770,19 @@ public final class GraphicsSessionPaneViewController: NSViewController {
         attachment.session.onFrame = { [weak self, weak surface] frame in
             guard let surface else { return }
             self?.enqueueLatestFrame(frame, generation: generation, surface: surface)
+        }
+        if let source = attachment.session as? DesktopFrameSource {
+            source.setDisplayUpdateHandler { [weak self, weak source, weak surface] in
+                DispatchQueue.main.async { [weak self, weak source, weak surface] in
+                    guard self?.isCurrentAttachment(generation: generation) == true,
+                          let surface, self?.renderSurfaceView === surface else { return }
+                    surface.requestPresentation { [weak self, weak source, weak surface] in
+                        guard self?.isCurrentAttachment(generation: generation) == true,
+                              self?.renderSurfaceView === surface else { return nil }
+                        return source?.takeDisplayFrame()
+                    }
+                }
+            }
         }
         if let latestFrame = (attachment.session as? EmbeddedGraphicsSessionLifecycle)?.latestFrame {
             // A cached frame is part of the initial view state. Render it
@@ -702,12 +867,6 @@ public final class GraphicsSessionPaneViewController: NSViewController {
                     DispatchQueue.main.async(execute: updatePasteboard)
                 }
             }
-            lifecycle.onNetworkStatus = { [weak self] rttMs, mode in
-                DispatchQueue.main.async {
-                    guard self?.isCurrentAttachment(generation: generation) == true else { return }
-                    self?.handleNetworkStatusChanged(rttMs: rttMs, mode: mode)
-                }
-            }
             lifecycle.onError = { [weak self] message in
                 DispatchQueue.main.async {
                     guard self?.isCurrentAttachment(generation: generation) == true else { return }
@@ -726,11 +885,43 @@ public final class GraphicsSessionPaneViewController: NSViewController {
                 disconnectedHandler(reason)
             }
         }
+        if diagnostic.protocolName.lowercased() == "rdp" {
+            surface.onFileDrop = { [weak self, weak surface] paths in
+                guard let self, let surface, self.isCurrentAttachment(generation: generation) else { return }
+                surface.window?.makeKey()
+                surface.window?.makeFirstResponder(surface)
+                self.pasteRDPFiles(paths, surface: surface, generation: generation, fromClipboard: false)
+            }
+            surface.onPasteFiles = { [weak self, weak surface] paths in
+                guard let self, let surface, self.isCurrentAttachment(generation: generation) else { return }
+                self.pasteRDPFiles(paths, surface: surface, generation: generation, fromClipboard: true)
+            }
+            return surface
+        }
         surface.onFileDrop = { [weak self] paths in
             guard self?.isCurrentAttachment(generation: generation) == true else { return }
             self?.handleFileDrop(paths: paths, generation: generation)
         }
         return surface
+    }
+
+    private func pasteRDPFiles(_ paths: [String], surface: GraphicsRenderSurfaceView, generation: UInt64, fromClipboard: Bool) {
+        guard let session = attachment?.session as? EmbeddedRDPGraphicsSession, !isConnecting else {
+            surface.showStatusToast("当前远程桌面暂时无法粘贴文件。", duration: 4)
+            return
+        }
+        let ticket = surface.beginFilePaste()
+        let pasteboard = fromClipboard ? surface.filePasteboardProvider() : nil
+        let changeCount = pasteboard?.changeCount
+        session.pasteFiles(paths, isCurrent: { [weak self, weak surface] in
+            guard let self, let surface, self.isCurrentAttachment(generation: generation),
+                  self.renderSurfaceView === surface, self.isPaneVisibleInWindow,
+                  surface.window?.firstResponder === surface,
+                  surface.pasteGeneration == ticket, pasteboard?.changeCount == changeCount else { return false }
+            return true
+        }, onError: { [weak surface] message in
+            surface?.showStatusToast(message, duration: 5)
+        })
     }
 
     private func handleFileDrop(paths: [String], generation: UInt64) {
@@ -761,31 +952,29 @@ public final class GraphicsSessionPaneViewController: NSViewController {
         if renderSurfaceView == nil {
             rebuildPresentation(animated: view.window != nil)
         }
-        renderSurfaceView?.setStatusBarVisible(true)
     }
 
     private func handleVNCGraphicsDisconnected(reason: String, generation: UInt64) {
         guard isCurrentAttachment(generation: generation) else { return }
+        let challenge = (attachment?.session as? EmbeddedRDPGraphicsSession)?.certificateChallenge
         // 断线时恢复诊断面板
-        renderSurfaceView?.setStatusBarVisible(false)
         let message = RuntimeDiagnosticFormatter.userMessage(reason)
         connectionFailureMessage = message.hasPrefix(L10n.TerminalLifecycle.connectionFailed)
             ? message
             : L10n.TerminalLifecycle.connectionFailedMessage(message)
         advanceAttachmentGeneration()
+        if let challenge, retryAction != nil, diagnostic.protocolName == "RDP",
+           diagnostic.host == challenge.host, diagnostic.port == challenge.port {
+            pendingCertificate = challenge
+        }
         attachment = nil
+        let stop = onClose
+        onClose = nil
+        stop?(runtimeID)
         refreshDiagnosticLabels()
         if isViewLoaded {
             rebuildPresentation(animated: view.window != nil)
         }
-    }
-
-    // MARK: - PERF-1：网络状态 + 自适应质量
-
-    private func handleNetworkStatusChanged(rttMs: Int, mode: String) {
-        renderSurfaceView?.updateNetworkStatus(rttMs: rttMs, mode: mode)
-        // VNC/RDP 会话各自在协议层应用网络策略。Pane 只展示状态，
-        // 避免第二套控制器覆盖用户选择的目标画质。
     }
 
     private func enqueueLatestFrame(
@@ -794,6 +983,12 @@ public final class GraphicsSessionPaneViewController: NSViewController {
         surface: GraphicsRenderSurfaceView
     ) {
         frameDeliveryLock.lock()
+        // A retired connection can still finish decoding after a reconnect.
+        // It must not displace the new connection's only pending picture.
+        guard attachmentGeneration == generation else {
+            frameDeliveryLock.unlock()
+            return
+        }
         pendingFrameDelivery = (frame, generation, surface)
         let shouldSchedule = frameDeliveryScheduled == false
         if shouldSchedule {
@@ -824,14 +1019,25 @@ public final class GraphicsSessionPaneViewController: NSViewController {
         guard let delivery,
               isCurrentAttachment(generation: delivery.generation),
               renderSurfaceView === delivery.surface else { return }
-        delivery.surface.display(delivery.frame)
+        let firstFrame = !delivery.surface.hasRenderedImage
+        guard delivery.surface.submit(delivery.frame) else { return }
+        if firstFrame && !isConnecting { onDesktopToolsChanged?() }
+        if isConnecting {
+            isConnecting = false
+            connectionFailureMessage = nil
+            connectionStateView.setPresented(false, animated: view.window != nil)
+            if let client = activeRDPClient { reportRestoredDevices(client) }
+            updateClipboardSynchronizationForWindowState()
+        }
     }
 
     private func advanceAttachmentGeneration() {
+        exitDesktopFullScreen()
+        pendingCertificate = nil
         deactivateClipboardSynchronization()
         frameDeliveryLock.lock()
         pendingFrameDelivery = nil
-        frameDeliveryLock.unlock()
+        defer { frameDeliveryLock.unlock() }
         attachmentGeneration &+= 1
         if attachmentGeneration == 0 {
             attachmentGeneration = 1
@@ -872,7 +1078,7 @@ public final class GraphicsSessionPaneViewController: NSViewController {
 
     @objc private func graphicsWindowKeyStateChanged(_ notification: Notification) {
         if let window = notification.object as? NSWindow,
-           window !== view.window { return }
+           window !== renderSurfaceView?.window { return }
         if notification.name == NSWindow.didResignKeyNotification
             || notification.name == NSApplication.didResignActiveNotification {
             renderSurfaceView?.releaseActiveInputForFocusLoss()
@@ -881,7 +1087,7 @@ public final class GraphicsSessionPaneViewController: NSViewController {
     }
 
     private func updateClipboardSynchronizationForWindowState() {
-        guard view.window?.isKeyWindow == true,
+        guard renderSurfaceView?.window?.isKeyWindow == true,
               isPaneVisibleInWindow,
               presentsConnectionState == false,
               let lifecycle = attachment?.session as? any EmbeddedGraphicsSessionLifecycle else {
@@ -892,8 +1098,8 @@ public final class GraphicsSessionPaneViewController: NSViewController {
     }
 
     private var isPaneVisibleInWindow: Bool {
-        guard view.window != nil else { return false }
-        var candidate: NSView? = view
+        guard let surface = renderSurfaceView, surface.window != nil else { return false }
+        var candidate: NSView? = surface
         while let current = candidate {
             if current.isHidden { return false }
             candidate = current.superview

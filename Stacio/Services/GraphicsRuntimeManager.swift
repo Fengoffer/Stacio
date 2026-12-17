@@ -1,12 +1,60 @@
 import Foundation
+import StacioCoreBindings
 
-public struct GraphicsRuntimeStartRequest: Equatable {
+/// Each option owns its following value even when that value looks like a flag.
+/// Keep the same boundaries for transport settings and diagnostic redaction.
+struct GraphicsLaunchArguments: Equatable, CustomDebugStringConvertible {
+    var debugDescription: String { "GraphicsLaunchArguments(options: \(values.keys.sorted()))" }
+    private(set) var values: [String: String] = [:]
+    private(set) var ignoreCertificate = false
+    private(set) var redacted: [String]
+    private(set) var secrets: [String] = []
+
+    init(_ arguments: [String]) {
+        redacted = arguments
+        var index = 0
+        while index < arguments.count {
+            let key = arguments[index]
+            index += 1
+            switch key {
+            case "--ignore-cert":
+                ignoreCertificate = true
+            case "--host", "--port", "--user", "--password", "-p", "--gw-pass", "--domain",
+                 "--security", "--width", "--height", "--quality", "--max-fps", "--drive":
+                guard index < arguments.count else { return }
+                let value = arguments[index]
+                let name = key == "-p" ? "--password" : key
+                if values[name] == nil { values[name] = value }
+                if name == "--password" || name == "--gw-pass" {
+                    redacted[index] = "<redacted>"
+                    secrets.append(value)
+                }
+                index += 1
+            default:
+                continue
+            }
+        }
+    }
+}
+
+public struct GraphicsRuntimeStartRequest: Equatable, CustomDebugStringConvertible {
+    public var debugDescription: String { "GraphicsRuntimeStartRequest(protocol: \(protocolName), tunneled: \(desktopForwardID != nil))" }
     public let protocolName: String
     public let adapterPath: String
     public let arguments: [String]
+    let parsedArguments: GraphicsLaunchArguments
+    var sensitiveValues: [String] {
+        parsedArguments.secrets + [environment["STACIO_VNC_PASSWORD"]].compactMap { $0 }
+    }
     public let host: String
     public let port: UInt16
+    public var desktopForwardID: String? = nil
+    var rdpCertificatePin: Data?
+    var rdpSelectedDrive: ValidatedRDPDrive?
+    var rdpScalePercent: UInt32 = 100
+    var rdpFitsWindow = false
     public let environment: [String: String]
+    public let rdpUSBDevices: [RdpUsbSelection]
 
     public init(
         protocolName: String,
@@ -14,14 +62,17 @@ public struct GraphicsRuntimeStartRequest: Equatable {
         arguments: [String],
         host: String,
         port: UInt16,
-        environment: [String: String] = [:]
+        environment: [String: String] = [:],
+        rdpUSBDevices: [RdpUsbSelection] = []
     ) {
         self.protocolName = protocolName
         self.adapterPath = adapterPath
         self.arguments = arguments
+        self.parsedArguments = GraphicsLaunchArguments(arguments)
         self.host = host
         self.port = port
         self.environment = environment
+        self.rdpUSBDevices = rdpUSBDevices
     }
 }
 
@@ -302,10 +353,11 @@ public final class DefaultGraphicsRuntimeManager: GraphicsRuntimeManaging {
 
         // VNC 协议：创建嵌入式图形会话，由 session 管理适配器进程和 stdin/stdout 管道
         if normalizedProtocol == "VNC" {
-            let password = request.environment["STACIO_VNC_PASSWORD"]
-                ?? Self.extractPassword(from: request.arguments)
-            let quality = Self.extractQuality(from: request.arguments)
-            let maxFps = Self.extractMaxFps(from: request.arguments)
+            let values = request.parsedArguments.values
+            let password = request.environment["STACIO_VNC_PASSWORD"] ?? values["--password"]
+            let quality = max(1, min(10, values["--quality"].flatMap(Int.init) ?? 7))
+            let maxFps = values["--max-fps"].flatMap(Int.init).map(DesktopRefreshRate.limit)
+                ?? DesktopRefreshRate.maximum
             let session = sessionFactory.makeSession(
                 host: request.host,
                 port: request.port,
@@ -313,10 +365,13 @@ public final class DefaultGraphicsRuntimeManager: GraphicsRuntimeManaging {
                 quality: quality,
                 maxFps: maxFps,
                 adapterExecutablePath: request.adapterPath,
-                appLog: appLog
+                appLog: appLog,
+                desktopForwardID: request.desktopForwardID
             )
             do {
                 try session.start()
+                // Use the default pacing until the pane is attached to a display.
+                session.setDisplayRefreshRate(30)
                 storeVNCRuntimeSession(session, runtimeID: runtimeID)
                 let attachment = GraphicsRuntimeAttachment(
                     runtimeID: runtimeID,
@@ -485,15 +540,16 @@ public final class DefaultGraphicsRuntimeManager: GraphicsRuntimeManaging {
         L10n.Graphics.adapterLaunchFailed(
             request.protocolName,
             exitCode: exitCode,
-            output: redactedDiagnosticOutput(output, arguments: request.arguments)
+            output: redactedDiagnosticOutput(output, sensitiveValues: request.sensitiveValues)
         )
     }
 
-    private func redactedDiagnosticOutput(_ output: String, arguments: [String]) -> String {
-        var sanitized = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        for value in sensitiveArgumentValues(arguments) where !value.isEmpty {
+    private func redactedDiagnosticOutput(_ output: String, sensitiveValues: [String]) -> String {
+        var sanitized = output
+        for value in sensitiveValues.sorted(by: { $0.count > $1.count }) where !value.isEmpty {
             sanitized = sanitized.replacingOccurrences(of: value, with: "<redacted>")
         }
+        sanitized = sanitized.trimmingCharacters(in: .whitespacesAndNewlines)
         let maxLength = 1_200
         if sanitized.count > maxLength {
             let end = sanitized.index(sanitized.startIndex, offsetBy: maxLength)
@@ -531,10 +587,9 @@ public final class DefaultGraphicsRuntimeManager: GraphicsRuntimeManaging {
                 "graphics.start",
                 "protocol=\(request.protocolName)",
                 "endpoint=\(request.host):\(request.port)",
-                "adapter=\(request.adapterPath)",
-                "arguments=\(StacioLogStore.redactedArguments(request.arguments).joined(separator: " "))"
+                "adapter=\(request.adapterPath)"
             ].joined(separator: " "),
-            sensitiveValues: sensitiveArgumentValues(request.arguments)
+            sensitiveValues: request.sensitiveValues
         )
     }
 
@@ -543,12 +598,8 @@ public final class DefaultGraphicsRuntimeManager: GraphicsRuntimeManaging {
             level: .error,
             category: "Graphics",
             message: "graphics.failed protocol=\(request.protocolName) endpoint=\(request.host):\(request.port) runtime=\(status.runtimeID) diagnostic=\(status.diagnostic)",
-            sensitiveValues: sensitiveArgumentValues(request.arguments)
+            sensitiveValues: request.sensitiveValues
         )
-    }
-
-    private func sensitiveArgumentValues(_ arguments: [String]) -> [String] {
-        StacioLogStore.sensitiveArgumentValues(arguments)
     }
 
     private func store(handle: GraphicsAdapterLaunchHandle, runtimeID: String) {
@@ -595,101 +646,37 @@ public final class DefaultGraphicsRuntimeManager: GraphicsRuntimeManaging {
         return session
     }
 
-    // MARK: - 参数提取
-
-    private static func extractPassword(from arguments: [String]) -> String? {
-        var shouldCaptureNext = false
-        for argument in arguments {
-            if shouldCaptureNext {
-                return argument
-            }
-            if argument == "--password" || argument == "-p" {
-                shouldCaptureNext = true
-            }
-        }
-        return nil
-    }
-
-    private static func extractQuality(from arguments: [String]) -> Int {
-        var shouldCaptureNext = false
-        for argument in arguments {
-            if shouldCaptureNext, let value = Int(argument) {
-                return max(1, min(10, value))
-            }
-            if argument == "--quality" {
-                shouldCaptureNext = true
-            }
-        }
-        return 7
-    }
-
-    private static func extractMaxFps(from arguments: [String]) -> Int {
-        var shouldCaptureNext = false
-        for argument in arguments {
-            if shouldCaptureNext, let value = Int(argument) {
-                return max(1, min(60, value))
-            }
-            if argument == "--max-fps" {
-                shouldCaptureNext = true
-            }
-        }
-        return 30
-    }
-
     // MARK: - RDP 参数提取
 
     private static func makeRDPSessionOptions(
         from request: GraphicsRuntimeStartRequest
     ) throws -> EmbeddedRDPSessionOptions {
-        let user = extractStringArgument("--user", from: request.arguments) ?? ""
-        let password = extractStringArgument("--password", from: request.arguments) ?? ""
-        let domain = extractStringArgument("--domain", from: request.arguments)
-        let width = extractIntArgument("--width", from: request.arguments, defaultValue: 1280)
-        let height = extractIntArgument("--height", from: request.arguments, defaultValue: 800)
-        let quality = extractQuality(from: request.arguments)
-        let ignoreCert = request.arguments.contains("--ignore-cert")
-        let securityString = extractStringArgument("--security", from: request.arguments) ?? "nla"
+        let values = request.parsedArguments.values
+        let securityString = values["--security"] ?? "nla"
         let normalizedSecurity = securityString
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         guard let security = RDPSecurityType(rawValue: normalizedSecurity) else {
             throw GraphicsRuntimeError.invalidRDPSecurity(securityString)
         }
-        let drive = extractStringArgument("--drive", from: request.arguments)
-        return EmbeddedRDPSessionOptions(
-            host: request.host,
+        var options = EmbeddedRDPSessionOptions(
+            host: request.host, desktopForwardID: request.desktopForwardID,
             port: request.port,
-            user: user,
-            password: password,
-            domain: domain,
-            width: width,
-            height: height,
-            quality: quality,
-            ignoreCert: ignoreCert,
+            user: values["--user"] ?? "",
+            password: values["--password"] ?? "",
+            domain: values["--domain"],
+            width: values["--width"].flatMap(Int.init) ?? 1280,
+            height: values["--height"].flatMap(Int.init) ?? 800,
+            quality: values["--quality"].flatMap(Int.init) ?? 7,
+            scalePercent: request.rdpScalePercent,
+            fitsWindow: request.rdpFitsWindow,
+            ignoreCert: request.parsedArguments.ignoreCertificate,
+            certificatePin: request.rdpCertificatePin,
             security: security,
-            drive: drive
+            drive: values["--drive"],
+            usbDevices: request.rdpUSBDevices
         )
-    }
-
-    private static func extractStringArgument(_ flag: String, from arguments: [String]) -> String? {
-        var shouldCaptureNext = false
-        for argument in arguments {
-            if shouldCaptureNext {
-                return argument
-            }
-            if argument == flag {
-                shouldCaptureNext = true
-            }
-        }
-        return nil
-    }
-
-    private static func extractIntArgument(_ flag: String, from arguments: [String], defaultValue: Int) -> Int {
-        guard let stringValue = extractStringArgument(flag, from: arguments),
-              let value = Int(stringValue)
-        else {
-            return defaultValue
-        }
-        return value
+        options.selectedDrive = request.rdpSelectedDrive
+        return options
     }
 }

@@ -654,6 +654,7 @@ elif mode == "bounded-client-input":
         "Stacio Bounded Client Input RFB",
     )
     pointer_event = None
+    received_clipboard = False
     for _ in range(20):
         message_type = recv_exact(conn, 1)
         if message_type == bytes([5]):
@@ -665,10 +666,16 @@ elif mode == "bounded-client-input":
         if message_type == bytes([6]):
             recv_exact(conn, 3)
             length = int.from_bytes(recv_exact(conn, 4), "big")
-            raise RuntimeError(f"adapter forwarded oversized ClientCutText ({length} bytes)")
+            assert_equal(length, 1_048_576, "bounded ClientCutText byte count")
+            assert_equal(received_clipboard, False, "duplicate clipboard event")
+            if recv_exact(conn, length) != b"\t" * length:
+                raise RuntimeError("ClientCutText changed during JSON unescaping")
+            received_clipboard = True
+            continue
         if message_type == bytes([251]):
             raise RuntimeError("adapter forwarded oversized SetDesktopSize")
         raise RuntimeError(f"unexpected client message {message_type!r}")
+    assert_equal(received_clipboard, True, "valid escaped clipboard before pointer")
     assert_equal(pointer_event, bytes([5, 1, 0, 12, 0, 34]), "pointer after bounded stdin lines")
     send_raw_1x1_update(conn)
     write_standard_success_log(client_version, selected_security, shared_flag)
@@ -1781,7 +1788,8 @@ import sys
 
 with open(sys.argv[1], "w", encoding="utf-8") as handle:
     handle.write(json.dumps({"type": "clipboard", "text": "x" * 1_048_577}) + "\n")
-    handle.write("z" * 2_097_153 + "\n")
+    handle.write("z" * (6 * 1_048_576 + 1025) + "\n")
+    handle.write(json.dumps({"type": "clipboard", "text": "\t" * 1_048_576}) + "\n")
     handle.write(json.dumps({"type": "resize_request", "width": 8_193, "height": 1}) + "\n")
     handle.write(json.dumps({"type": "pointer", "x": 12, "y": 34, "buttons": 1}) + "\n")
 PY

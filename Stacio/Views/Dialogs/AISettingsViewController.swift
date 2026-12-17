@@ -207,6 +207,10 @@ final class AISettingsViewController: NSViewController {
         scrollView.documentView = documentView
         scrollView.setAccessibilityIdentifier(identifier)
 
+        // The settings forms have their own width. Allow extra space at
+        // the trailing edge, including when the vertical scroller appears.
+        let trailing = content.trailingAnchor.constraint(equalTo: documentView.trailingAnchor, constant: -28)
+        trailing.priority = .defaultHigh
         NSLayoutConstraint.activate([
             documentView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
             documentView.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
@@ -215,7 +219,7 @@ final class AISettingsViewController: NSViewController {
             documentView.heightAnchor.constraint(greaterThanOrEqualTo: scrollView.contentView.heightAnchor),
 
             content.leadingAnchor.constraint(equalTo: documentView.leadingAnchor, constant: 28),
-            content.trailingAnchor.constraint(equalTo: documentView.trailingAnchor, constant: -28),
+            trailing,
             content.topAnchor.constraint(equalTo: documentView.topAnchor, constant: 18),
             content.bottomAnchor.constraint(lessThanOrEqualTo: documentView.bottomAnchor, constant: -28)
         ])

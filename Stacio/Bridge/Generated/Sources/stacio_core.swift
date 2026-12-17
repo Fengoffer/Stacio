@@ -602,6 +602,143 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
+ * Keeps the original socket bound until a client can no longer dial it.
+ */
+public protocol DesktopForwardLeaseProtocol: AnyObject, Sendable {
+
+    func isReady()  -> Bool
+
+    func port()  -> UInt16
+
+}
+/**
+ * Keeps the original socket bound until a client can no longer dial it.
+ */
+open class DesktopForwardLease: DesktopForwardLeaseProtocol, @unchecked Sendable {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_stacio_core_fn_clone_desktopforwardlease(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_stacio_core_fn_free_desktopforwardlease(pointer, $0) }
+    }
+
+
+
+
+open func isReady() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_stacio_core_fn_method_desktopforwardlease_is_ready(self.uniffiClonePointer(),$0
+    )
+})
+}
+
+open func port() -> UInt16  {
+    return try!  FfiConverterUInt16.lift(try! rustCall() {
+    uniffi_stacio_core_fn_method_desktopforwardlease_port(self.uniffiClonePointer(),$0
+    )
+})
+}
+
+
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDesktopForwardLease: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = DesktopForwardLease
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> DesktopForwardLease {
+        return DesktopForwardLease(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: DesktopForwardLease) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DesktopForwardLease {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: DesktopForwardLease, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDesktopForwardLease_lift(_ pointer: UnsafeMutableRawPointer) throws -> DesktopForwardLease {
+    return try FfiConverterTypeDesktopForwardLease.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDesktopForwardLease_lower(_ value: DesktopForwardLease) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeDesktopForwardLease.lower(value)
+}
+
+
+
+
+
+
+/**
  * UniFFI object wrapping a live IronRDP client task.
  */
 public protocol RdpSessionProtocol: AnyObject, Sendable {
@@ -614,12 +751,24 @@ public protocol RdpSessionProtocol: AnyObject, Sendable {
     /**
      * Start the connection. Returns immediately; progress is reported via `delegate`.
      */
-    func connect(host: String, port: UInt16, username: String, password: String, domain: String?, width: UInt16, height: UInt16, quality: UInt8, security: RdpSecurityMode, ignoreCertificate: Bool, driveName: String?, drivePath: String?, delegate: RdpSessionDelegate)
+    func connect(host: String, port: UInt16, username: String, password: String, domain: String?, width: UInt16, height: UInt16, scalePercent: UInt32, quality: UInt8, security: RdpSecurityMode, ignoreCertificate: Bool, certificatePin: Data?, driveName: String?, drivePath: String?, usbDevices: [RdpUsbSelection], delegate: RdpSessionDelegate)
+
+    /**
+     * Only the originating, still focused surface may commit this paste.
+     */
+    func finishFilePaste(offer: UInt64, paste: Bool)  -> Bool
+
+    /**
+     * Wait for the remote format-list acknowledgement on the caller's worker queue.
+     */
+    func prepareFilePaste(paths: [String]) throws  -> UInt64
+
+    func redirectedUsbIds() throws  -> [String]
 
     /**
      * Ask the server to resize the desktop (Display Control channel).
      */
-    func requestResize(width: UInt32, height: UInt32)
+    func requestResize(width: UInt32, height: UInt32, scalePercent: UInt32)
 
     /**
      * Advertise bounded Unicode text on the local clipboard through CLIPRDR.
@@ -651,6 +800,12 @@ public protocol RdpSessionProtocol: AnyObject, Sendable {
      * the new color depth and performance flags are negotiated with Windows.
      */
     func setQuality(quality: UInt8)
+
+    func setSharedDrive(name: String?, path: String?) throws
+
+    func setUsbDevices(devices: [RdpUsbSelection]) throws
+
+    func sharedDrive() throws  -> String?
 
 }
 /**
@@ -713,6 +868,22 @@ public convenience init() {
     }
 
 
+public static func viaDesktopForward(runtimeId: String) -> RdpSession  {
+    return try!  FfiConverterTypeRdpSession_lift(try! rustCall() {
+    uniffi_stacio_core_fn_constructor_rdpsession_via_desktop_forward(
+        FfiConverterString.lower(runtimeId),$0
+    )
+})
+}
+
+public static func viaLocalForward(port: UInt16) -> RdpSession  {
+    return try!  FfiConverterTypeRdpSession_lift(try! rustCall() {
+    uniffi_stacio_core_fn_constructor_rdpsession_via_local_forward(
+        FfiConverterUInt16.lower(port),$0
+    )
+})
+}
+
 
 
     /**
@@ -727,7 +898,7 @@ open func close()  {try! rustCall() {
     /**
      * Start the connection. Returns immediately; progress is reported via `delegate`.
      */
-open func connect(host: String, port: UInt16, username: String, password: String, domain: String?, width: UInt16, height: UInt16, quality: UInt8, security: RdpSecurityMode, ignoreCertificate: Bool, driveName: String?, drivePath: String?, delegate: RdpSessionDelegate)  {try! rustCall() {
+open func connect(host: String, port: UInt16, username: String, password: String, domain: String?, width: UInt16, height: UInt16, scalePercent: UInt32, quality: UInt8, security: RdpSecurityMode, ignoreCertificate: Bool, certificatePin: Data?, driveName: String?, drivePath: String?, usbDevices: [RdpUsbSelection], delegate: RdpSessionDelegate)  {try! rustCall() {
     uniffi_stacio_core_fn_method_rdpsession_connect(self.uniffiClonePointer(),
         FfiConverterString.lower(host),
         FfiConverterUInt16.lower(port),
@@ -736,23 +907,57 @@ open func connect(host: String, port: UInt16, username: String, password: String
         FfiConverterOptionString.lower(domain),
         FfiConverterUInt16.lower(width),
         FfiConverterUInt16.lower(height),
+        FfiConverterUInt32.lower(scalePercent),
         FfiConverterUInt8.lower(quality),
         FfiConverterTypeRdpSecurityMode_lower(security),
         FfiConverterBool.lower(ignoreCertificate),
+        FfiConverterOptionData.lower(certificatePin),
         FfiConverterOptionString.lower(driveName),
         FfiConverterOptionString.lower(drivePath),
+        FfiConverterSequenceTypeRdpUsbSelection.lower(usbDevices),
         FfiConverterCallbackInterfaceRdpSessionDelegate_lower(delegate),$0
     )
 }
 }
 
     /**
+     * Only the originating, still focused surface may commit this paste.
+     */
+open func finishFilePaste(offer: UInt64, paste: Bool) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_stacio_core_fn_method_rdpsession_finish_file_paste(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(offer),
+        FfiConverterBool.lower(paste),$0
+    )
+})
+}
+
+    /**
+     * Wait for the remote format-list acknowledgement on the caller's worker queue.
+     */
+open func prepareFilePaste(paths: [String])throws  -> UInt64  {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeRdpFilePasteError_lift) {
+    uniffi_stacio_core_fn_method_rdpsession_prepare_file_paste(self.uniffiClonePointer(),
+        FfiConverterSequenceString.lower(paths),$0
+    )
+})
+}
+
+open func redirectedUsbIds()throws  -> [String]  {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeRdpRedirectError_lift) {
+    uniffi_stacio_core_fn_method_rdpsession_redirected_usb_ids(self.uniffiClonePointer(),$0
+    )
+})
+}
+
+    /**
      * Ask the server to resize the desktop (Display Control channel).
      */
-open func requestResize(width: UInt32, height: UInt32)  {try! rustCall() {
+open func requestResize(width: UInt32, height: UInt32, scalePercent: UInt32)  {try! rustCall() {
     uniffi_stacio_core_fn_method_rdpsession_request_resize(self.uniffiClonePointer(),
         FfiConverterUInt32.lower(width),
-        FfiConverterUInt32.lower(height),$0
+        FfiConverterUInt32.lower(height),
+        FfiConverterUInt32.lower(scalePercent),$0
     )
 }
 }
@@ -821,6 +1026,28 @@ open func setQuality(quality: UInt8)  {try! rustCall() {
         FfiConverterUInt8.lower(quality),$0
     )
 }
+}
+
+open func setSharedDrive(name: String?, path: String?)throws   {try rustCallWithError(FfiConverterTypeRdpRedirectError_lift) {
+    uniffi_stacio_core_fn_method_rdpsession_set_shared_drive(self.uniffiClonePointer(),
+        FfiConverterOptionString.lower(name),
+        FfiConverterOptionString.lower(path),$0
+    )
+}
+}
+
+open func setUsbDevices(devices: [RdpUsbSelection])throws   {try rustCallWithError(FfiConverterTypeRdpRedirectError_lift) {
+    uniffi_stacio_core_fn_method_rdpsession_set_usb_devices(self.uniffiClonePointer(),
+        FfiConverterSequenceTypeRdpUsbSelection.lower(devices),$0
+    )
+}
+}
+
+open func sharedDrive()throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeRdpRedirectError_lift) {
+    uniffi_stacio_core_fn_method_rdpsession_shared_drive(self.uniffiClonePointer(),$0
+    )
+})
 }
 
 
@@ -3716,6 +3943,149 @@ public func FfiConverterTypeCredentialRecord_lift(_ buf: RustBuffer) throws -> C
 #endif
 public func FfiConverterTypeCredentialRecord_lower(_ value: CredentialRecord) -> RustBuffer {
     return FfiConverterTypeCredentialRecord.lower(value)
+}
+
+
+/**
+ * A desktop forward keeps the same loopback listener until explicitly closed.
+ */
+public struct DesktopForward {
+    public var runtimeId: String
+    public var port: UInt16
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(runtimeId: String, port: UInt16) {
+        self.runtimeId = runtimeId
+        self.port = port
+    }
+}
+
+#if compiler(>=6)
+extension DesktopForward: Sendable {}
+#endif
+
+
+extension DesktopForward: Equatable, Hashable {
+    public static func ==(lhs: DesktopForward, rhs: DesktopForward) -> Bool {
+        if lhs.runtimeId != rhs.runtimeId {
+            return false
+        }
+        if lhs.port != rhs.port {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(runtimeId)
+        hasher.combine(port)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDesktopForward: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DesktopForward {
+        return
+            try DesktopForward(
+                runtimeId: FfiConverterString.read(from: &buf),
+                port: FfiConverterUInt16.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DesktopForward, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.runtimeId, into: &buf)
+        FfiConverterUInt16.write(value.port, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDesktopForward_lift(_ buf: RustBuffer) throws -> DesktopForward {
+    return try FfiConverterTypeDesktopForward.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDesktopForward_lower(_ value: DesktopForward) -> RustBuffer {
+    return FfiConverterTypeDesktopForward.lower(value)
+}
+
+
+public struct DesktopRouteSession {
+    public var session: SessionRecord
+    public var configJson: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(session: SessionRecord, configJson: String?) {
+        self.session = session
+        self.configJson = configJson
+    }
+}
+
+#if compiler(>=6)
+extension DesktopRouteSession: Sendable {}
+#endif
+
+
+extension DesktopRouteSession: Equatable, Hashable {
+    public static func ==(lhs: DesktopRouteSession, rhs: DesktopRouteSession) -> Bool {
+        if lhs.session != rhs.session {
+            return false
+        }
+        if lhs.configJson != rhs.configJson {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(session)
+        hasher.combine(configJson)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDesktopRouteSession: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DesktopRouteSession {
+        return
+            try DesktopRouteSession(
+                session: FfiConverterTypeSessionRecord.read(from: &buf),
+                configJson: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DesktopRouteSession, into buf: inout [UInt8]) {
+        FfiConverterTypeSessionRecord.write(value.session, into: &buf)
+        FfiConverterOptionString.write(value.configJson, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDesktopRouteSession_lift(_ buf: RustBuffer) throws -> DesktopRouteSession {
+    return try FfiConverterTypeDesktopRouteSession.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDesktopRouteSession_lower(_ value: DesktopRouteSession) -> RustBuffer {
+    return FfiConverterTypeDesktopRouteSession.lower(value)
 }
 
 
@@ -7341,6 +7711,84 @@ public func FfiConverterTypeQuickConnectTarget_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeQuickConnectTarget_lower(_ value: QuickConnectTarget) -> RustBuffer {
     return FfiConverterTypeQuickConnectTarget.lower(value)
+}
+
+
+public struct RdpUsbSelection {
+    public var vendorId: UInt16
+    public var productId: UInt16
+    public var serial: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(vendorId: UInt16, productId: UInt16, serial: String) {
+        self.vendorId = vendorId
+        self.productId = productId
+        self.serial = serial
+    }
+}
+
+#if compiler(>=6)
+extension RdpUsbSelection: Sendable {}
+#endif
+
+
+extension RdpUsbSelection: Equatable, Hashable {
+    public static func ==(lhs: RdpUsbSelection, rhs: RdpUsbSelection) -> Bool {
+        if lhs.vendorId != rhs.vendorId {
+            return false
+        }
+        if lhs.productId != rhs.productId {
+            return false
+        }
+        if lhs.serial != rhs.serial {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(vendorId)
+        hasher.combine(productId)
+        hasher.combine(serial)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRdpUsbSelection: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RdpUsbSelection {
+        return
+            try RdpUsbSelection(
+                vendorId: FfiConverterUInt16.read(from: &buf),
+                productId: FfiConverterUInt16.read(from: &buf),
+                serial: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RdpUsbSelection, into buf: inout [UInt8]) {
+        FfiConverterUInt16.write(value.vendorId, into: &buf)
+        FfiConverterUInt16.write(value.productId, into: &buf)
+        FfiConverterString.write(value.serial, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRdpUsbSelection_lift(_ buf: RustBuffer) throws -> RdpUsbSelection {
+    return try FfiConverterTypeRdpUsbSelection.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRdpUsbSelection_lower(_ value: RdpUsbSelection) -> RustBuffer {
+    return FfiConverterTypeRdpUsbSelection.lower(value)
 }
 
 
@@ -11432,6 +11880,323 @@ extension MultiExecError: Foundation.LocalizedError {
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
+public enum RdpCertificateIssue {
+
+    case unknownIssuer
+    case nameMismatch
+    case changed
+}
+
+
+#if compiler(>=6)
+extension RdpCertificateIssue: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRdpCertificateIssue: FfiConverterRustBuffer {
+    typealias SwiftType = RdpCertificateIssue
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RdpCertificateIssue {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        case 1: return .unknownIssuer
+
+        case 2: return .nameMismatch
+
+        case 3: return .changed
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: RdpCertificateIssue, into buf: inout [UInt8]) {
+        switch value {
+
+
+        case .unknownIssuer:
+            writeInt(&buf, Int32(1))
+
+
+        case .nameMismatch:
+            writeInt(&buf, Int32(2))
+
+
+        case .changed:
+            writeInt(&buf, Int32(3))
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRdpCertificateIssue_lift(_ buf: RustBuffer) throws -> RdpCertificateIssue {
+    return try FfiConverterTypeRdpCertificateIssue.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRdpCertificateIssue_lower(_ value: RdpCertificateIssue) -> RustBuffer {
+    return FfiConverterTypeRdpCertificateIssue.lower(value)
+}
+
+
+extension RdpCertificateIssue: Equatable, Hashable {}
+
+
+
+
+
+
+
+public enum RdpFilePasteError: Swift.Error {
+
+
+
+    case Unsupported
+    case Unreadable
+    case TooManyItems
+    case TooLarge
+    case InvalidName
+    case Rejected
+    case Superseded
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRdpFilePasteError: FfiConverterRustBuffer {
+    typealias SwiftType = RdpFilePasteError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RdpFilePasteError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+
+
+
+        case 1: return .Unsupported
+        case 2: return .Unreadable
+        case 3: return .TooManyItems
+        case 4: return .TooLarge
+        case 5: return .InvalidName
+        case 6: return .Rejected
+        case 7: return .Superseded
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: RdpFilePasteError, into buf: inout [UInt8]) {
+        switch value {
+
+
+
+
+
+        case .Unsupported:
+            writeInt(&buf, Int32(1))
+
+
+        case .Unreadable:
+            writeInt(&buf, Int32(2))
+
+
+        case .TooManyItems:
+            writeInt(&buf, Int32(3))
+
+
+        case .TooLarge:
+            writeInt(&buf, Int32(4))
+
+
+        case .InvalidName:
+            writeInt(&buf, Int32(5))
+
+
+        case .Rejected:
+            writeInt(&buf, Int32(6))
+
+
+        case .Superseded:
+            writeInt(&buf, Int32(7))
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRdpFilePasteError_lift(_ buf: RustBuffer) throws -> RdpFilePasteError {
+    return try FfiConverterTypeRdpFilePasteError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRdpFilePasteError_lower(_ value: RdpFilePasteError) -> RustBuffer {
+    return FfiConverterTypeRdpFilePasteError.lower(value)
+}
+
+
+extension RdpFilePasteError: Equatable, Hashable {}
+
+
+
+
+extension RdpFilePasteError: Foundation.LocalizedError {
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+}
+
+
+
+
+
+public enum RdpRedirectError: Swift.Error {
+
+
+
+    case Disconnected
+    case LocalAccess
+    case DriveUnavailable
+    case DriveRejected
+    case UsbUnavailable
+    case Certificate
+    case UsbMissing
+    case UsbBusy
+    case UsbClosed
+    case Pending
+    case Timeout
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRdpRedirectError: FfiConverterRustBuffer {
+    typealias SwiftType = RdpRedirectError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RdpRedirectError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+
+
+
+        case 1: return .Disconnected
+        case 2: return .LocalAccess
+        case 3: return .DriveUnavailable
+        case 4: return .DriveRejected
+        case 5: return .UsbUnavailable
+        case 6: return .Certificate
+        case 7: return .UsbMissing
+        case 8: return .UsbBusy
+        case 9: return .UsbClosed
+        case 10: return .Pending
+        case 11: return .Timeout
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: RdpRedirectError, into buf: inout [UInt8]) {
+        switch value {
+
+
+
+
+
+        case .Disconnected:
+            writeInt(&buf, Int32(1))
+
+
+        case .LocalAccess:
+            writeInt(&buf, Int32(2))
+
+
+        case .DriveUnavailable:
+            writeInt(&buf, Int32(3))
+
+
+        case .DriveRejected:
+            writeInt(&buf, Int32(4))
+
+
+        case .UsbUnavailable:
+            writeInt(&buf, Int32(5))
+
+
+        case .Certificate:
+            writeInt(&buf, Int32(6))
+
+
+        case .UsbMissing:
+            writeInt(&buf, Int32(7))
+
+
+        case .UsbBusy:
+            writeInt(&buf, Int32(8))
+
+
+        case .UsbClosed:
+            writeInt(&buf, Int32(9))
+
+
+        case .Pending:
+            writeInt(&buf, Int32(10))
+
+
+        case .Timeout:
+            writeInt(&buf, Int32(11))
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRdpRedirectError_lift(_ buf: RustBuffer) throws -> RdpRedirectError {
+    return try FfiConverterTypeRdpRedirectError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRdpRedirectError_lower(_ value: RdpRedirectError) -> RustBuffer {
+    return FfiConverterTypeRdpRedirectError.lower(value)
+}
+
+
+extension RdpRedirectError: Equatable, Hashable {}
+
+
+
+
+extension RdpRedirectError: Foundation.LocalizedError {
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+}
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 public enum RdpSecurityMode {
 
     case nla
@@ -12387,6 +13152,7 @@ public enum TunnelError: Swift.Error {
     case LocalPortInUse
     case SshFailed
     case InvalidTransition
+    case LocalBindFailed
 }
 
 
@@ -12407,6 +13173,7 @@ public struct FfiConverterTypeTunnelError: FfiConverterRustBuffer {
         case 2: return .LocalPortInUse
         case 3: return .SshFailed
         case 4: return .InvalidTransition
+        case 5: return .LocalBindFailed
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -12433,6 +13200,10 @@ public struct FfiConverterTypeTunnelError: FfiConverterRustBuffer {
 
         case .InvalidTransition:
             writeInt(&buf, Int32(4))
+
+
+        case .LocalBindFailed:
+            writeInt(&buf, Int32(5))
 
         }
     }
@@ -12670,6 +13441,12 @@ public protocol RdpSessionDelegate: AnyObject, Sendable {
     func onNetworkStatus(rttMs: UInt32, mode: String)
 
     /**
+     * This dial ended before authentication. Only an explicit decision may
+     * start a fresh connection with this certificate's SHA-256 pin.
+     */
+    func onCertificateRequired(issue: RdpCertificateIssue, sha256: Data)
+
+    /**
      * The session ended (gracefully or via error). `reason` is user-facing.
      */
     func onDisconnected(reason: String)
@@ -12843,6 +13620,32 @@ fileprivate struct UniffiCallbackInterfaceRdpSessionDelegate {
                 return uniffiObj.onNetworkStatus(
                      rttMs: try FfiConverterUInt32.lift(rttMs),
                      mode: try FfiConverterString.lift(mode)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onCertificateRequired: { (
+            uniffiHandle: UInt64,
+            issue: RustBuffer,
+            sha256: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceRdpSessionDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onCertificateRequired(
+                     issue: try FfiConverterTypeRdpCertificateIssue_lift(issue),
+                     sha256: try FfiConverterData.lift(sha256)
                 )
             }
 
@@ -13290,6 +14093,30 @@ fileprivate struct FfiConverterOptionTypeSettingValueSnapshot: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeSshProxyJumpRuntimeConfig: FfiConverterRustBuffer {
+    typealias SwiftType = SshProxyJumpRuntimeConfig?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeSshProxyJumpRuntimeConfig.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeSshProxyJumpRuntimeConfig.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionSequenceString: FfiConverterRustBuffer {
     typealias SwiftType = [String]?
 
@@ -13630,6 +14457,31 @@ fileprivate struct FfiConverterSequenceTypeCredentialRecord: FfiConverterRustBuf
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeCredentialRecord.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeDesktopRouteSession: FfiConverterRustBuffer {
+    typealias SwiftType = [DesktopRouteSession]
+
+    public static func write(_ value: [DesktopRouteSession], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeDesktopRouteSession.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [DesktopRouteSession] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [DesktopRouteSession]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeDesktopRouteSession.read(from: &buf))
         }
         return seq
     }
@@ -14113,6 +14965,31 @@ fileprivate struct FfiConverterSequenceTypeProjectionValue: FfiConverterRustBuff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeRdpUsbSelection: FfiConverterRustBuffer {
+    typealias SwiftType = [RdpUsbSelection]
+
+    public static func write(_ value: [RdpUsbSelection], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRdpUsbSelection.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RdpUsbSelection] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [RdpUsbSelection]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRdpUsbSelection.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeRemoteFileEntry: FfiConverterRustBuffer {
     typealias SwiftType = [RemoteFileEntry]
 
@@ -14383,6 +15260,13 @@ fileprivate struct FfiConverterSequenceTypeTunnelProfileRecord: FfiConverterRust
         }
         return seq
     }
+}
+public func acquireDesktopForward(runtimeId: String)throws  -> DesktopForwardLease  {
+    return try  FfiConverterTypeDesktopForwardLease_lift(try rustCallWithError(FfiConverterTypeTunnelError_lift) {
+    uniffi_stacio_core_fn_func_acquire_desktop_forward(
+        FfiConverterString.lower(runtimeId),$0
+    )
+})
 }
 public func appendAiConversationHistoryItem(databasePath: String, item: AiConversationHistoryItemDraft)throws  -> AiConversationHistoryItemRecord  {
     return try  FfiConverterTypeAIConversationHistoryItemRecord_lift(try rustCallWithError(FfiConverterTypeSshRuntimeError_lift) {
@@ -14658,6 +15542,20 @@ public func configurationUpsert(handle: UInt64, configurationId: String, expecte
         FfiConverterString.lower(credentialReference),$0
     )
 }
+}
+/**
+ * Every connection (including the first) uses the already-reserved listener.
+ */
+public func connectDesktopForward(runtimeId: String, config: SshConnectionConfig, secret: SshAuthSecret, expectedFingerprintSha256: String, proxyJump: SshProxyJumpRuntimeConfig?)throws  -> TunnelRuntimeStatus  {
+    return try  FfiConverterTypeTunnelRuntimeStatus_lift(try rustCallWithError(FfiConverterTypeSshRuntimeError_lift) {
+    uniffi_stacio_core_fn_func_connect_desktop_forward(
+        FfiConverterString.lower(runtimeId),
+        FfiConverterTypeSshConnectionConfig_lower(config),
+        FfiConverterTypeSshAuthSecret_lower(secret),
+        FfiConverterString.lower(expectedFingerprintSha256),
+        FfiConverterOptionTypeSshProxyJumpRuntimeConfig.lower(proxyJump),$0
+    )
+})
 }
 public func connectLiveSsh(config: SshConnectionConfig, secret: SshAuthSecret, expectedFingerprintSha256: String)throws  -> SshConnectionStatus  {
     return try  FfiConverterTypeSshConnectionStatus_lift(try rustCallWithError(FfiConverterTypeSshRuntimeError_lift) {
@@ -15217,6 +16115,14 @@ public func hostKeyTrustDecisionLabel(decision: HostKeyTrustDecision) -> String 
     )
 })
 }
+public func insertTunnelProfileRecord(databasePath: String, record: TunnelProfileRecord)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeSshRuntimeError_lift) {
+    uniffi_stacio_core_fn_func_insert_tunnel_profile_record(
+        FfiConverterString.lower(databasePath),
+        FfiConverterTypeTunnelProfileRecord_lower(record),$0
+    )
+})
+}
 public func listAgentActionEvents(databasePath: String, limit: UInt32)throws  -> [AgentActionAuditRecord]  {
     return try  FfiConverterSequenceTypeAgentActionAuditRecord.lift(try rustCallWithError(FfiConverterTypeSshRuntimeError_lift) {
     uniffi_stacio_core_fn_func_list_agent_action_events(
@@ -15268,6 +16174,14 @@ public func listCredentialRecords(databasePath: String)throws  -> [CredentialRec
     return try  FfiConverterSequenceTypeCredentialRecord.lift(try rustCallWithError(FfiConverterTypeSessionError_lift) {
     uniffi_stacio_core_fn_func_list_credential_records(
         FfiConverterString.lower(databasePath),$0
+    )
+})
+}
+public func listDesktopRouteSessions(databasePath: String, includeGateways: Bool)throws  -> [DesktopRouteSession]  {
+    return try  FfiConverterSequenceTypeDesktopRouteSession.lift(try rustCallWithError(FfiConverterTypeSessionError_lift) {
+    uniffi_stacio_core_fn_func_list_desktop_route_sessions(
+        FfiConverterString.lower(databasePath),
+        FfiConverterBool.lower(includeGateways),$0
     )
 })
 }
@@ -15847,6 +16761,14 @@ public func requestDeleteFinishedScpTransferJob(databasePath: String, jobId: Str
     )
 }
 }
+public func reserveDesktopForward(host: String, port: UInt16)throws  -> DesktopForward  {
+    return try  FfiConverterTypeDesktopForward_lift(try rustCallWithError(FfiConverterTypeTunnelError_lift) {
+    uniffi_stacio_core_fn_func_reserve_desktop_forward(
+        FfiConverterString.lower(host),
+        FfiConverterUInt16.lower(port),$0
+    )
+})
+}
 public func resolveScpConflictPath(destinationPath: String, policy: ScpConflictPolicy) -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
     uniffi_stacio_core_fn_func_resolve_scp_conflict_path(
@@ -16341,6 +17263,9 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_stacio_core_checksum_func_acquire_desktop_forward() != 65393) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_stacio_core_checksum_func_append_ai_conversation_history_item() != 4414) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -16426,6 +17351,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_stacio_core_checksum_func_configuration_upsert() != 8424) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_stacio_core_checksum_func_connect_desktop_forward() != 24448) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_stacio_core_checksum_func_connect_live_ssh() != 13080) {
@@ -16611,6 +17539,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_stacio_core_checksum_func_host_key_trust_decision_label() != 407) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_stacio_core_checksum_func_insert_tunnel_profile_record() != 37737) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_stacio_core_checksum_func_list_agent_action_events() != 733) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -16630,6 +17561,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_stacio_core_checksum_func_list_credential_records() != 38852) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_stacio_core_checksum_func_list_desktop_route_sessions() != 54810) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_stacio_core_checksum_func_list_import_reports() != 42873) {
@@ -16827,6 +17761,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_stacio_core_checksum_func_request_delete_finished_scp_transfer_job() != 25600) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_stacio_core_checksum_func_reserve_desktop_forward() != 27242) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_stacio_core_checksum_func_resolve_scp_conflict_path() != 34249) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -16977,13 +17914,28 @@ private let initializationResult: InitializationResult = {
     if (uniffi_stacio_core_checksum_func_x11_forwarding_arguments() != 64224) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_stacio_core_checksum_method_desktopforwardlease_is_ready() != 54219) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_stacio_core_checksum_method_desktopforwardlease_port() != 53399) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_stacio_core_checksum_method_rdpsession_close() != 26752) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_stacio_core_checksum_method_rdpsession_connect() != 32112) {
+    if (uniffi_stacio_core_checksum_method_rdpsession_connect() != 43503) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_stacio_core_checksum_method_rdpsession_request_resize() != 23755) {
+    if (uniffi_stacio_core_checksum_method_rdpsession_finish_file_paste() != 24387) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_stacio_core_checksum_method_rdpsession_prepare_file_paste() != 49122) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_stacio_core_checksum_method_rdpsession_redirected_usb_ids() != 43005) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_stacio_core_checksum_method_rdpsession_request_resize() != 9912) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_stacio_core_checksum_method_rdpsession_send_clipboard_text() != 14220) {
@@ -17004,7 +17956,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_stacio_core_checksum_method_rdpsession_set_quality() != 2965) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_stacio_core_checksum_method_rdpsession_set_shared_drive() != 55527) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_stacio_core_checksum_method_rdpsession_set_usb_devices() != 60952) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_stacio_core_checksum_method_rdpsession_shared_drive() != 41640) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_stacio_core_checksum_constructor_rdpsession_new() != 6267) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_stacio_core_checksum_constructor_rdpsession_via_desktop_forward() != 22976) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_stacio_core_checksum_constructor_rdpsession_via_local_forward() != 63157) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_stacio_core_checksum_method_rdpsessiondelegate_on_frame() != 60014) {
@@ -17025,7 +17992,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_stacio_core_checksum_method_rdpsessiondelegate_on_network_status() != 47420) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_stacio_core_checksum_method_rdpsessiondelegate_on_disconnected() != 48605) {
+    if (uniffi_stacio_core_checksum_method_rdpsessiondelegate_on_certificate_required() != 31815) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_stacio_core_checksum_method_rdpsessiondelegate_on_disconnected() != 61252) {
         return InitializationResult.apiChecksumMismatch
     }
 

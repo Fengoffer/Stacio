@@ -73,6 +73,7 @@ public final class InspectorViewController: NSViewController {
     private let transferHistoryStore: SCPTransferHistoryStoring?
     private let tunnelProfileStore: TunnelProfileStoring?
     private let tunnelLiveSessionContextProvider: () -> TunnelLiveSessionContext?
+    private let tunnelOriginSessionIDProvider: () -> String?
     private let workspaceSessionProtocolProvider: () -> WorkspaceSessionProtocol
     private let remoteFilePathTerminalSender: (String) -> Void
     private weak var remoteEditorPresentation: (any RemoteEditorPresentationRouting)?
@@ -148,6 +149,7 @@ public final class InspectorViewController: NSViewController {
         aiAssistantViewController: AgentPanelViewController? = nil,
         workspaceSessionProtocolProvider: @escaping () -> WorkspaceSessionProtocol = { .noSession },
         tunnelLiveSessionContextProvider: @escaping () -> TunnelLiveSessionContext? = { nil },
+        tunnelOriginSessionIDProvider: @escaping () -> String? = { nil },
         remoteFilePathTerminalSender: @escaping (String) -> Void = { _ in },
         tunnelLiveBridge: LiveTunnelCoreBridging = CoreLiveTunnelBridge(),
         remoteBrowserRuntimeBridge: TunnelRuntimeBridging? = nil,
@@ -186,6 +188,7 @@ public final class InspectorViewController: NSViewController {
         self.aiAssistantViewController = aiAssistantViewController
         self.workspaceSessionProtocolProvider = workspaceSessionProtocolProvider
         self.tunnelLiveSessionContextProvider = tunnelLiveSessionContextProvider
+        self.tunnelOriginSessionIDProvider = tunnelOriginSessionIDProvider
         self.remoteFilePathTerminalSender = remoteFilePathTerminalSender
         self.remoteEditorPresentation = remoteEditorPresentation
         self.tunnelLiveBridge = tunnelLiveBridge
@@ -355,9 +358,13 @@ public final class InspectorViewController: NSViewController {
                 liveBridge: tunnelLiveBridge,
                 endpointSessionResolver: tunnelEndpointSessionResolver ?? makeDefaultTunnelEndpointSessionResolver(),
                 endpointContextBuilder: tunnelEndpointContextBuilder ?? makeDefaultTunnelEndpointContextBuilder(),
+                licenseAccess: licenseAccess,
                 databasePathProvider: databasePathProvider
             ),
-            profileStore: tunnelProfileStore ?? makeDefaultTunnelProfileStore()
+            profileStore: tunnelProfileStore ?? makeDefaultTunnelProfileStore(),
+            endpointSessionStore: (try? databasePathProvider()).map(CoreBridgeSessionSidebarStore.init(databasePath:)),
+            originSessionIDProvider: tunnelOriginSessionIDProvider,
+            runtimeCoordinator: .shared
         )
         tunnelsViewController = tunnels
 
@@ -366,6 +373,7 @@ public final class InspectorViewController: NSViewController {
             liveBridge: tunnelLiveBridge,
             endpointSessionResolver: tunnelEndpointSessionResolver ?? makeDefaultTunnelEndpointSessionResolver(),
             endpointContextBuilder: tunnelEndpointContextBuilder ?? makeDefaultTunnelEndpointContextBuilder(),
+            licenseAccess: licenseAccess,
             databasePathProvider: databasePathProvider
         )
         let remoteBrowser = RemoteNetworkBrowserViewController(

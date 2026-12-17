@@ -137,6 +137,7 @@ final class LocalAgentSettingsViewController: NSViewController,
         reconcileButton.setAccessibilityIdentifier("Stacio.Settings.localAgent.reconcile")
         reconcileButton.isHidden = true
 
+        listStatusLabel.translatesAutoresizingMaskIntoConstraints = false
         listStatusLabel.font = .systemFont(ofSize: 11)
         listStatusLabel.textColor = .secondaryLabelColor
         listStatusLabel.lineBreakMode = .byTruncatingTail

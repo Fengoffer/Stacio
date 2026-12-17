@@ -54,6 +54,7 @@ rustls-aws-lc-rs = [
 rustls-no-provider = [
     "dep:tokio-rustls",
     "dep:rustls-native-certs",
+    "dep:sha2",
     "dep:x509-cert",
     "tokio/io-util",
     "tokio-rustls/logging",
@@ -73,6 +74,10 @@ doctest = false
 
 [dependencies.rustls-native-certs]
 version = "0.8"
+optional = true
+
+[dependencies.sha2]
+version = "0.11"
 optional = true
 
 [dependencies.tokio]

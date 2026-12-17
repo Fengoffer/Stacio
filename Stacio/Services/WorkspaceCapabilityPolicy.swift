@@ -16,6 +16,7 @@ public enum WorkspaceSessionProtocol: Equatable, Sendable {
     case ssh
     case scp
     case sftp
+    case rdp
     case vnc
     case serial
     case console
@@ -29,6 +30,7 @@ public enum WorkspaceSessionProtocol: Equatable, Sendable {
         case "ssh": self = .ssh
         case "scp": self = .scp
         case "sftp": self = .sftp
+        case "rdp": self = .rdp
         case "vnc": self = .vnc
         case "serial": self = .serial
         case "console": self = .console
@@ -48,7 +50,9 @@ public enum WorkspaceCapabilityPolicy {
             return true
         case .console:
             return capability == .ai || capability == .diagnostics
-        case .scp, .sftp, .vnc, .serial, .telnet, .unsupportedRemote:
+        case .vnc, .rdp:
+            return capability == .tunnels
+        case .scp, .sftp, .serial, .telnet, .unsupportedRemote:
             return false
         }
     }

@@ -70,6 +70,9 @@ package struct VNCAdaptiveQualityState: Equatable {
     package private(set) var effectiveQuality: Int
     package private(set) var effectiveMaxFPS: Int
     package let configuredMaxFPS: Int
+    private var displayFPS: Int
+
+    package static func limitFPS(_ fps: Int) -> Int { min(240, max(1, fps)) }
 
     private var networkMode = "normal"
 
@@ -77,8 +80,14 @@ package struct VNCAdaptiveQualityState: Equatable {
         let quality = Self.clampQuality(desiredQuality)
         self.desiredQuality = quality
         self.effectiveQuality = quality
-        self.configuredMaxFPS = max(1, min(60, configuredMaxFPS))
-        self.effectiveMaxFPS = max(1, min(60, configuredMaxFPS))
+        self.configuredMaxFPS = Self.limitFPS(configuredMaxFPS)
+        displayFPS = self.configuredMaxFPS
+        effectiveMaxFPS = displayFPS
+    }
+
+    package mutating func setDisplayRefreshRate(_ fps: Int) {
+        displayFPS = min(configuredMaxFPS, Self.limitFPS(fps))
+        _ = recompute()
     }
 
     @discardableResult
@@ -103,13 +112,13 @@ package struct VNCAdaptiveQualityState: Equatable {
         switch networkMode {
         case "poor":
             effectiveQuality = min(desiredQuality, 5)
-            effectiveMaxFPS = min(configuredMaxFPS, 15)
+            effectiveMaxFPS = min(displayFPS, 15)
         case "very_poor":
             effectiveQuality = min(desiredQuality, 2)
-            effectiveMaxFPS = min(configuredMaxFPS, 8)
+            effectiveMaxFPS = min(displayFPS, 8)
         default:
             effectiveQuality = desiredQuality
-            effectiveMaxFPS = configuredMaxFPS
+            effectiveMaxFPS = displayFPS
         }
         return effectiveQuality != previousQuality
     }

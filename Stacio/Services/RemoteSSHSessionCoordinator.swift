@@ -26,7 +26,8 @@ public extension TunnelLiveSessionContextBuilding {
         proxyJumpSelection: SSHProxyJumpSelection,
         proxyJumpSessionResolver: (String) throws -> SessionRecord?
     ) throws -> TunnelLiveSessionContext {
-        try makeTunnelLiveSessionContext(
+        guard proxyJumpSelection == .disabled else { throw SSHProxyJumpConfigError.unsupportedRoute }
+        return try makeTunnelLiveSessionContext(
             config: config,
             databasePath: databasePath
         )

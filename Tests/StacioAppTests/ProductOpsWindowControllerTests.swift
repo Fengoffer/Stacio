@@ -674,17 +674,17 @@ final class ProductOpsWindowControllerTests: XCTestCase {
     }
 
     func testReleaseNotesRestoreEscapedLineBreaksAndRenderItemsAsAList() {
-        let releaseNotes = "支持导入会话和分组。\\n新增单个会话加密导出与导入。\\r\\n优化 SSH 启动与凭据重试。"
+        let releaseNotes = "- 支持导入会话和分组。\\n* 新增单个会话加密导出与导入。\\r\\n+ 优化 SSH 启动与凭据重试。"
 
         XCTAssertEqual(
-            releaseNotes.stacioPlainReleaseNotesForDisplay(),
+            UpdateReleaseNotesRenderer.attributedString(from: releaseNotes).string,
             "• 支持导入会话和分组。\n• 新增单个会话加密导出与导入。\n• 优化 SSH 启动与凭据重试。"
         )
     }
 
     func testReleaseNotesKeepExistingListMarkers() {
         let releaseNotes = "<ul><li>修复终端刷新</li><li>改善工作台稳定性</li></ul>"
-        let rendered = releaseNotes.stacioPlainReleaseNotesForDisplay()
+        let rendered = UpdateReleaseNotesRenderer.attributedString(from: releaseNotes).string
 
         XCTAssertFalse(rendered.contains("<li>"))
         XCTAssertTrue(rendered.contains("修复终端刷新"))

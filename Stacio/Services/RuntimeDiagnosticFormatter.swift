@@ -3,6 +3,9 @@ import Foundation
 enum RuntimeDiagnosticFormatter {
     static func userMessage(_ diagnostic: String) -> String {
         let normalized = normalize(diagnostic)
+        if let message = rdpConnectionFailureMessage(for: normalized) {
+            return message
+        }
         if isRemoteEditLocalCopyMissingDiagnostic(normalized) {
             return "本地编辑副本已丢失，请重新打开远程文件后再保存"
         }
@@ -90,6 +93,61 @@ enum RuntimeDiagnosticFormatter {
 
     private static func isRemoteEditLocalCopyMissingDiagnostic(_ input: String) -> Bool {
         input.lowercased().contains("localcopymissing")
+    }
+
+    private static func rdpConnectionFailureMessage(for input: String) -> String? {
+        let normalized = input.lowercased()
+        if normalized.contains("rdp"),
+           normalized.contains("display driver in the remote session did not report any status") {
+            return "Windows 远程显示驱动启动超时，会话已断开。请重连，或尝试降低会话分辨率。"
+        }
+        if normalized.contains("rdp 会话错误"),
+           normalized.contains("fast-path") || normalized.contains("fastpath") {
+            return "RDP 画面更新失败，会话已断开。请重新连接远程桌面。"
+        }
+        guard normalized.contains("rdp 连接失败") else {
+            return nil
+        }
+
+        if normalized.contains("rdp handshake through ssh timed out") {
+            return "通过 SSH 隧道建立 RDP 连接超时。请检查网关到目标设备的网络，以及目标 RDP 服务和端口。"
+        }
+
+        if normalized.contains("tls upgrade") {
+            if normalized.contains("invalid certificate") || normalized.contains("invalid peer certificate") {
+                return "无法验证 RDP 服务器证书。请检查证书有效期和服务器地址。"
+            }
+            return "无法与 RDP 服务器建立 TLS 加密连接。请检查服务器证书和 TLS 配置。"
+        }
+
+        if normalized.contains("ssh desktop tunnel rdp handshake") {
+            return "SSH 隧道已连接，但目标未能完成 RDP 握手。请检查目标 RDP 服务、安全类型和登录认证设置。"
+        }
+
+        if normalized.contains("ssh desktop tunnel") {
+            if normalized.contains("connection refused") {
+                return "SSH 隧道本地转发连接失败。请检查隧道是否已就绪，以及网关能否访问目标 RDP 地址和端口。"
+            }
+            if normalized.contains("timed out") || normalized.contains("timeout") {
+                return "经 SSH 隧道连接 RDP 服务器超时。请检查网关到目标设备的网络和目标端口。"
+            }
+            return "无法建立 SSH 隧道连接。请检查 SSH 会话、隧道状态，以及网关到目标 RDP 服务的连通性。"
+        }
+
+        guard normalized.contains("tcp connect") else {
+            return nil
+        }
+
+        if normalized.contains("connection refused") {
+            return "目标设备拒绝了 RDP 连接。请检查远程桌面服务是否已启用，并确认目标端口允许连接。"
+        }
+        if normalized.contains("timed out") || normalized.contains("timeout") {
+            return "连接 RDP 服务器超时。请检查设备是否在线、防火墙设置和网络连通性。"
+        }
+        if normalized.contains("no route to host") || normalized.contains("network is unreachable") {
+            return "无法到达 RDP 服务器。请检查设备是否在线以及网络连接。"
+        }
+        return "无法连接到 RDP 服务器。请检查设备是否在线、已启用远程桌面，并确认目标端口可访问。"
     }
 
     private static func translate(_ input: String) -> String {

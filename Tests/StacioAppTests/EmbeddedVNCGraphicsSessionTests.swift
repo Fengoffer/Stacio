@@ -93,6 +93,36 @@ final class EmbeddedVNCGraphicsSessionTests: XCTestCase {
         XCTAssertEqual(try waitForContents(of: terminationOutput), "terminated")
     }
 
+    func testFailedVNCAdapterReleasesTheProcessWithoutInheritingAnotherPassword() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("stalled-error.sh")
+        let result = root.appendingPathComponent("result")
+        let pidFile = root.appendingPathComponent("pid")
+        let script = """
+        #!/bin/sh
+        trap 'printf stopped >> \(shellQuote(result.path)); exit 0' TERM
+        printf '%s' "$$" > \(shellQuote(pidFile.path))
+        if [ -n "$STACIO_VNC_PASSWORD" ]; then printf inherited > \(shellQuote(result.path)); fi
+        printf '%s\\n' '{"type":"error","message":"adapter failed"}'
+        while :; do sleep 0.05; done
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let session = makeSession(adapterExecutablePath: executable.path)
+        let ended = expectation(description: "error delivered once")
+        session.onDisconnected = { reason in
+            XCTAssertEqual(reason, "adapter failed")
+            ended.fulfill()
+        }
+        try session.start()
+        let pid = try XCTUnwrap(Int32(try waitForContents(of: pidFile)))
+        defer { if Darwin.kill(pid, 0) == 0 { _ = Darwin.kill(pid, SIGKILL) } }
+        wait(for: [ended], timeout: 2)
+        session.stop()
+        XCTAssertEqual(try waitForContents(of: result), "stopped")
+    }
+
     func testAdapterEventsEmittedAfterStopAreIgnored() throws {
         let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -405,6 +435,62 @@ final class EmbeddedVNCGraphicsSessionTests: XCTestCase {
         wait(for: [unexpected], timeout: 0.3)
     }
 
+    func testPasteDoesNotBlockInputWhileAdapterIsBusyAndPreservesEventOrder() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("busy-vnc.sh")
+        let captured = root.appendingPathComponent("input")
+        let temporary = root.appendingPathComponent("input.tmp")
+        let script = """
+        #!/bin/sh
+        sleep 1
+        /usr/bin/head -n 2 > \(shellQuote(temporary.path))
+        /bin/mv \(shellQuote(temporary.path)) \(shellQuote(captured.path))
+        sleep 1
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let session = makeSession(adapterExecutablePath: executable.path)
+        let paste = String(repeating: "x", count: 524_288)
+        try session.start()
+        defer { session.stop() }
+        let start = ProcessInfo.processInfo.systemUptime
+        session.sendInput(.clipboardTextPaste(paste))
+        session.sendInput(.key(scancode: 0x1C, isExtended: false, isPressed: true))
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 0.5)
+
+        let events = try waitForContents(of: captured, timeout: 3).split(separator: "\n").map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }
+        XCTAssertEqual(events.compactMap { $0["type"] as? String }, ["clipboard", "key"])
+        XCTAssertTrue(events.first?["text"] as? String == paste)
+    }
+
+    func testVNCLiveDisplayChangesRespectExplicitFrameLimit() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("refresh-vnc.sh")
+        let captured = root.appendingPathComponent("input")
+        let temporary = root.appendingPathComponent("input.tmp")
+        let script = """
+        #!/bin/sh
+        /usr/bin/head -n 3 > \(shellQuote(temporary.path))
+        /bin/mv \(shellQuote(temporary.path)) \(shellQuote(captured.path))
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let session = EmbeddedVNCGraphicsSession(host: "desktop.example.test", port: 5900, password: nil,
+                                                 maxFps: 120, adapterExecutablePath: executable.path, appLog: nil)
+        try session.start()
+        defer { session.stop() }
+        for rate in [60, 144, 15] { session.setDisplayRefreshRate(rate) }
+        let events = try waitForContents(of: captured, timeout: 3).split(separator: "\n").map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }
+        XCTAssertEqual(events.compactMap { $0["type"] as? String }, Array(repeating: "display_refresh", count: 3))
+        XCTAssertEqual(events.compactMap { $0["fps"] as? Int }, [60, 120, 15])
+    }
+
     func testOversizedLocalClipboardIsNotWrittenToAdapterStdin() throws {
         let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -435,14 +521,8 @@ final class EmbeddedVNCGraphicsSessionTests: XCTestCase {
     }
 
     func testLocalPasteboardChangeIsWrittenToAdapterAutomatically() throws {
-        let pasteboard = NSPasteboard.general
-        let originalText = pasteboard.string(forType: .string)
-        defer {
-            pasteboard.clearContents()
-            if let originalText {
-                pasteboard.setString(originalText, forType: .string)
-            }
-        }
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
         pasteboard.setString("before VNC session", forType: .string)
 
@@ -461,6 +541,7 @@ final class EmbeddedVNCGraphicsSessionTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         let session = makeSession(adapterExecutablePath: executable.path)
 
+        session.pasteboardReader.source = { pasteboard }
         try session.start()
         defer { session.stop() }
         session.setClipboardSynchronizationEnabled(true)
@@ -476,14 +557,8 @@ final class EmbeddedVNCGraphicsSessionTests: XCTestCase {
     }
 
     func testInactiveSessionDoesNotMonitorLocalPasteboard() throws {
-        let pasteboard = NSPasteboard.general
-        let originalText = pasteboard.string(forType: .string)
-        defer {
-            pasteboard.clearContents()
-            if let originalText {
-                pasteboard.setString(originalText, forType: .string)
-            }
-        }
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
         pasteboard.setString("before inactive VNC session", forType: .string)
 
@@ -502,6 +577,7 @@ final class EmbeddedVNCGraphicsSessionTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         let session = makeSession(adapterExecutablePath: executable.path)
 
+        session.pasteboardReader.source = { pasteboard }
         try session.start()
         defer { session.stop() }
         pasteboard.clearContents()
@@ -725,17 +801,45 @@ final class EmbeddedVNCGraphicsSessionTests: XCTestCase {
 
     func testVNCLineWriterSerializesConcurrentWrites() {
         let probe = ConcurrentVNCWriteProbe()
+        let completed = expectation(description: "all lines delivered")
+        completed.expectedFulfillmentCount = 24
         let writer = VNCSerializedLineWriter { _ in
             probe.enter()
             Thread.sleep(forTimeInterval: 0.003)
             probe.leave()
+            completed.fulfill()
         }
 
         DispatchQueue.concurrentPerform(iterations: 24) { index in
             writer.write(Data("{\"index\":\(index)}\n".utf8))
         }
 
+        wait(for: [completed], timeout: 2)
         XCTAssertEqual(probe.maximumConcurrentWrites, 1)
+    }
+
+    func testStoppingBusyVNCWriterDiscardsQueuedInputAndSendsCloseOnce() {
+        let started = expectation(description: "first write blocked")
+        let closed = expectation(description: "close delivered")
+        let resume = DispatchSemaphore(value: 0)
+        let writer = VNCSerializedLineWriter { data in
+            switch String(decoding: data, as: UTF8.self) {
+            case "first":
+                started.fulfill()
+                XCTAssertEqual(resume.wait(timeout: .now() + 2), .success)
+            case "{\"type\":\"close\"}\n": closed.fulfill()
+            default: XCTFail("stale input written after stop")
+            }
+        }
+        XCTAssertTrue(writer.write(Data("first".utf8)))
+        wait(for: [started], timeout: 1)
+        XCTAssertTrue(writer.write(Data("queued".utf8)))
+        XCTAssertFalse(writer.write(Data(count: 8 * 1024 * 1024)))
+        writer.finish(sendClose: true)
+        writer.finish(sendClose: true)
+        XCTAssertFalse(writer.write(Data("late".utf8)))
+        resume.signal()
+        wait(for: [closed], timeout: 1)
     }
 
     private func makeSession(adapterExecutablePath: String) -> EmbeddedVNCGraphicsSession {

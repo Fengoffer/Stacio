@@ -269,6 +269,14 @@ public struct AgentCommandPatternPolicy: Equatable {
         matchedPattern(in: denyPatterns, command: command)
     }
 
+    /// The caller already parsed this stage. Separators inside an argument
+    /// are literal data and must never become a second executable.
+    func matchedDenyPattern(forInvocation words: [String]) -> String? {
+        guard !denyPatterns.isEmpty else { return nil }
+        let invocation = normalizedInvocationTokens(words.map(normalizedToken))
+        return matchedPattern(in: denyPatterns, invocations: [invocation])
+    }
+
     public func matchedAllowPattern(for command: String) -> String? {
         matchedPattern(in: allowPatterns, command: command)
     }
@@ -281,23 +289,14 @@ public struct AgentCommandPatternPolicy: Equatable {
     }
 
     private func matchedPattern(in patterns: [String], command: String) -> String? {
-        return patterns.first { pattern in
-            patternMatchesCommand(pattern, command: command)
-        }
+        guard !patterns.isEmpty else { return nil }
+        return matchedPattern(in: patterns, invocations: commandInvocations(from: command))
     }
 
-    private func patternMatchesCommand(_ pattern: String, command: String) -> Bool {
-        let patternTokens = commandInvocations(from: pattern).first ?? commandTokens(from: pattern)
-        guard patternTokens.isEmpty == false else {
-            return false
-        }
-        return commandInvocations(from: command).contains { invocation in
-            guard invocation.count >= patternTokens.count else {
-                return false
-            }
-            return zip(invocation, patternTokens).allSatisfy { commandToken, patternToken in
-                commandToken == patternToken
-            }
+    private func matchedPattern(in patterns: [String], invocations: [[String]]) -> String? {
+        patterns.first { pattern in
+            let tokens = commandInvocations(from: pattern).first ?? commandTokens(from: pattern).map(\.text)
+            return !tokens.isEmpty && invocations.contains { $0.starts(with: tokens) }
         }
     }
 
@@ -315,11 +314,11 @@ public struct AgentCommandPatternPolicy: Equatable {
         }
 
         for token in tokens {
-            if Self.commandSeparators.contains(token) {
+            if token.isOperator && Self.commandSeparators.contains(token.text) {
                 flush()
                 continue
             }
-            current.append(token)
+            current.append(token.text)
         }
         flush()
         return invocations
@@ -360,15 +359,20 @@ public struct AgentCommandPatternPolicy: Equatable {
         }
     }
 
-    private func commandTokens(from command: String) -> [String] {
-        var tokens: [String] = []
+    private struct PatternToken {
+        let text: String
+        let isOperator: Bool
+    }
+
+    private func commandTokens(from command: String) -> [PatternToken] {
+        var tokens: [PatternToken] = []
         var current = ""
         var quote: Character?
         var escaping = false
 
         func flush() {
             guard current.isEmpty == false else { return }
-            tokens.append(normalizedToken(current))
+            tokens.append(PatternToken(text: normalizedToken(current), isOperator: false))
             current.removeAll()
         }
 
@@ -378,7 +382,7 @@ public struct AgentCommandPatternPolicy: Equatable {
                 escaping = false
                 continue
             }
-            if character == "\\" {
+            if character == "\\", quote != "'" {
                 escaping = true
                 continue
             }
@@ -396,11 +400,12 @@ public struct AgentCommandPatternPolicy: Equatable {
             }
             if character.isWhitespace {
                 flush()
+                if character.isNewline { tokens.append(PatternToken(text: ";", isOperator: true)) }
                 continue
             }
             if Self.operatorCharacters.contains(character) {
                 flush()
-                tokens.append(String(character))
+                tokens.append(PatternToken(text: String(character), isOperator: true))
                 continue
             }
             current.append(character)
@@ -412,14 +417,15 @@ public struct AgentCommandPatternPolicy: Equatable {
         return mergeOperators(tokens)
     }
 
-    private func mergeOperators(_ tokens: [String]) -> [String] {
-        var merged: [String] = []
+    private func mergeOperators(_ tokens: [PatternToken]) -> [PatternToken] {
+        var merged: [PatternToken] = []
         var index = 0
         while index < tokens.count {
-            if index + 1 < tokens.count {
-                let pair = tokens[index] + tokens[index + 1]
+            if index + 1 < tokens.count, tokens[index + 1].isOperator,
+               tokens[index].isOperator || ["1", "2"].contains(tokens[index].text) {
+                let pair = tokens[index].text + tokens[index + 1].text
                 if Self.commandSeparators.contains(pair) || Self.redirectionOperators.contains(pair) {
-                    merged.append(pair)
+                    merged.append(PatternToken(text: pair, isOperator: true))
                     index += 2
                     continue
                 }

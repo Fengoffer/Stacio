@@ -105,12 +105,72 @@ def verify(path, expected_sdk):
 
 def verify_deployment(path):
     path = Path(path)
+    verify_linkedit_string_table_alignment(path.read_bytes(), path.name)
     # MH_EXECUTE and MH_DYLIB: check every slice of our helpers and Rust core.
     for cpu, minimum, _ in macho_sdks(path.read_bytes(), file_types=(2, 6)):
         arch = {0x100000c: "arm64", 0x1000007: "x86_64"}.get(cpu, hex(cpu))
         if minimum != version_number("14.0"):
             raise ValueError(f"{path.name} {arch} minimum macOS {format_version(minimum)} must remain 14.0")
     print(f"Verified {path.name} minimum macOS 14.0")
+
+
+def verify_linkedit_string_table_alignment(data, label):
+    """Reject Mach-O symbol pools that dyld cannot load on 64-bit macOS."""
+    fat = {bytes((0xCA, 0xFE, 0xBA, 0xBE)): (">", False),
+           bytes((0xBE, 0xBA, 0xFE, 0xCA)): ("<", False),
+           bytes((0xCA, 0xFE, 0xBA, 0xBF)): (">", True),
+           bytes((0xBF, 0xFE, 0xBA, 0xCA)): ("<", True)}
+    if data[:4] in fat:
+        endian, wide = fat[data[:4]]
+        count = struct.unpack_from(endian + "I", data, 4)[0]
+        entry_size = 32 if wide else 20
+        if count == 0 or 8 + count * entry_size > len(data):
+            raise ValueError(f"{label}: invalid universal Mach-O architecture table")
+        for index in range(count):
+            entry = 8 + index * entry_size
+            offset, size = struct.unpack_from(endian + ("QQ" if wide else "II"), data, entry + 8)
+            if offset < 8 + count * entry_size or size == 0 or offset + size > len(data):
+                raise ValueError(f"{label}: invalid universal Mach-O slice")
+            verify_linkedit_string_table_alignment(data[offset:offset + size], label)
+        return
+
+    thin = {bytes((0xCF, 0xFA, 0xED, 0xFE)): ("<", 32),
+            bytes((0xCE, 0xFA, 0xED, 0xFE)): ("<", 28),
+            bytes((0xFE, 0xED, 0xFA, 0xCF)): (">", 32),
+            bytes((0xFE, 0xED, 0xFA, 0xCE)): (">", 28)}
+    if data[:4] not in thin:
+        raise ValueError(f"{label}: input is not a Mach-O binary")
+    endian, header_size = thin[data[:4]]
+    _, _, _, _, count, commands_size, _ = struct.unpack_from(endian + "7I", data)
+    end = header_size + commands_size
+    if end > len(data):
+        raise ValueError(f"{label}: invalid Mach-O load-command region")
+    offset = header_size
+    found_symtab = False
+    for _ in range(count):
+        if offset + 8 > end:
+            raise ValueError(f"{label}: truncated Mach-O load command")
+        command, size = struct.unpack_from(endian + "II", data, offset)
+        if size < 8 or offset + size > end:
+            raise ValueError(f"{label}: invalid Mach-O load command size")
+        if command == 0x2:  # LC_SYMTAB
+            if size < 24:
+                raise ValueError(f"{label}: truncated LC_SYMTAB")
+            string_offset, string_size = struct.unpack_from(endian + "II", data, offset + 16)
+            if string_offset + string_size > len(data):
+                raise ValueError(f"{label}: symbol string pool extends past the end of the file")
+            found_symtab = True
+            if header_size == 32 and string_offset % 8:
+                raise ValueError(
+                    f"{label}: misaligned LINKEDIT string pool (fileOffset=0x{string_offset:08X}); "
+                    "64-bit Mach-O string pools must be 8-byte aligned"
+                )
+        offset += size
+    if offset != end:
+        raise ValueError(f"{label}: invalid Mach-O load-command size")
+    if not found_symtab:
+        raise ValueError(f"{label}: missing LC_SYMTAB")
+    print(f"Verified {label} LINKEDIT string-table alignment")
 
 
 def main():

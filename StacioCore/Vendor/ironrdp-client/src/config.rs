@@ -1,6 +1,7 @@
 use core::fmt;
 use core::str::FromStr;
 use core::time::Duration;
+use std::io;
 #[cfg(all(windows, feature = "dvc-com-plugin"))]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use url::Url;
 type StaticChannelFn =
     Arc<dyn Fn(&mut ironrdp_connector::ClientConnector, &PropertySet) + Send + Sync>;
 type DvcChannelFn = Arc<dyn Fn(&mut ironrdp_dvc::DrdynvcClient, &PropertySet) + Send + Sync>;
+type LoopbackRoute = Arc<dyn Fn() -> io::Result<u16> + Send + Sync>;
 
 /// Private registry of user-supplied static and dynamic virtual channel factories.
 ///
@@ -58,10 +60,18 @@ impl fmt::Debug for ExtensionRegistry {
 pub struct Config {
     pub(crate) connector: ironrdp_connector::Config,
     pub(crate) destination: Destination,
+    // A local SSH forward changes TCP routing, never the TLS/CredSSP identity.
+    pub(crate) loopback_route: Option<LoopbackRoute>,
+    #[cfg(feature = "usb")]
+    pub(crate) usb: ironrdp_rdpeusb_native::UsbRedirectionConfig,
+    #[cfg(feature = "usb")]
+    pub(crate) live_usb: Option<ironrdp_rdpeusb_native::LiveUsb>,
     pub(crate) transport: Transport,
     pub(crate) kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     pub(crate) fake_events_interval: Option<Duration>,
     pub(crate) ignore_certificate: bool,
+    #[cfg(feature = "rustls")]
+    pub(crate) certificate_pin: Option<[u8; 32]>,
     pub(crate) channels: ChannelConfig,
 
     /// DVC channel ↔ named-pipe proxy configuration.
@@ -92,6 +102,24 @@ impl Config {
         &self.connector
     }
 
+    /// Resolve a loopback route for each TCP dial, including profile reconnects.
+    pub fn set_loopback_route(
+        &mut self,
+        route: impl Fn() -> io::Result<u16> + Send + Sync + 'static,
+    ) {
+        self.loopback_route = Some(Arc::new(route));
+    }
+
+    #[cfg(feature = "usb")]
+    pub fn set_usb_redirection(&mut self, config: ironrdp_rdpeusb_native::UsbRedirectionConfig) {
+        self.usb = config;
+    }
+
+    #[cfg(feature = "usb")]
+    pub fn set_live_usb(&mut self, live: ironrdp_rdpeusb_native::LiveUsb) {
+        self.live_usb = Some(live);
+    }
+
     /// Resolved RDP target (host + port).
     pub fn destination(&self) -> &Destination {
         &self.destination
@@ -115,6 +143,12 @@ impl Config {
     /// Whether this connection bypasses TLS certificate and hostname verification.
     pub fn ignore_certificate(&self) -> bool {
         self.ignore_certificate
+    }
+
+    /// Bind every dial (also graphics profile reconnects) to this leaf.
+    #[cfg(feature = "rustls")]
+    pub fn set_certificate_pin(&mut self, pin: [u8; 32]) {
+        self.certificate_pin = Some(pin);
     }
 
     /// Channel/codec runtime toggles.
@@ -1245,11 +1279,18 @@ impl ConfigBuilder {
 
         Ok(Config {
             connector,
+            loopback_route: None,
+            #[cfg(feature = "usb")]
+            usb: Default::default(),
+            #[cfg(feature = "usb")]
+            live_usb: None,
             destination: self.destination.context("server address is required")?,
             transport,
             kerberos_config,
             fake_events_interval: self.fake_events_interval,
             ignore_certificate: self.ignore_certificate,
+            #[cfg(feature = "rustls")]
+            certificate_pin: None,
             channels: self.channels,
             #[cfg(feature = "dvc-pipe-proxy")]
             dvc_pipe_proxies: self.dvc_pipe_proxies,

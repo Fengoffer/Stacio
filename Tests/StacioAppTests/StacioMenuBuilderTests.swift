@@ -68,6 +68,13 @@ final class StacioMenuBuilderTests: XCTestCase {
         XCTAssertTrue(importMenu.items.allSatisfy {
             $0.action == #selector(AppDelegate.importSessionsFromMenu(_:))
         })
+        for item in importMenu.items {
+            let image = try XCTUnwrap(item.image, item.title)
+            XCTAssertEqual(image.size, NSSize(width: 18, height: 18), item.title)
+            if #available(macOS 27.0, *) {
+                XCTAssertEqual(item.preferredImageVisibility, .visible, item.title)
+            }
+        }
 
         let cut = try XCTUnwrap(editMenu.item(withTitle: "剪切"))
         XCTAssertEqual(cut.keyEquivalent, "x")
@@ -113,9 +120,13 @@ final class StacioMenuBuilderTests: XCTestCase {
             .filter { $0.isSeparatorItem == false }
             .map(\.title)
         XCTAssertEqual(visibleViewTitles, [
-            "显示/隐藏会话列表", "文件", "浏览器", "隧道", "显示/隐藏设备看板",
+            "显示/隐藏会话列表", "文件", "SSHFS 目录挂载…", "浏览器", "隧道", "显示/隐藏设备看板",
             "诊断", "宏", "历史命令", "AI 助手"
         ])
+        XCTAssertEqual(
+            viewMenu.item(withTitle: "SSHFS 目录挂载…")?.action,
+            #selector(AppDelegate.showDirectoryMountsFromMenu(_:))
+        )
         XCTAssertEqual(
             viewMenu.item(withTitle: "显示/隐藏会话列表")?.action,
             #selector(AppDelegate.toggleSidebarFromMenu(_:))

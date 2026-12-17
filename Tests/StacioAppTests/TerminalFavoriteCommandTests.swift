@@ -267,7 +267,7 @@ final class TerminalFavoriteCommandTests: XCTestCase {
         XCTAssertEqual(suggestions.first?.choices.map(\.replacement), ["custom-generic"])
     }
 
-    func testPathChoicesRemainAfterCommandSources() {
+    func testPathChoicesRemainAlongsideFavoritesWithoutHistoricalArguments() {
         struct Provider: TerminalPathCompletionProviding {
             func candidates(for request: TerminalPathCompletionRequest) throws -> [TerminalPathCompletionCandidate] {
                 [TerminalPathCompletionCandidate(name: "app", isDirectory: true)]
@@ -283,11 +283,11 @@ final class TerminalFavoriteCommandTests: XCTestCase {
         )
         let choices = suggestions.first?.choices ?? []
         XCTAssertTrue(choices.contains(where: { $0.kind == .favorite }))
-        XCTAssertTrue(choices.contains(where: { $0.kind == .history }))
+        XCTAssertFalse(choices.contains(where: { $0.kind == .history }))
         XCTAssertTrue(choices.contains(where: { $0.kind == .path }))
     }
 
-    func testCompletionPrioritizesFavoritesThenHistoryAndDeduplicates() throws {
+    func testCompletionPrioritizesFavoritesWithoutReplayingHistoricalArguments() throws {
         let favorites = [
             TerminalFavoriteCommand(name: "Deploy", command: "docker compose up", operatingSystems: [.generic]),
             TerminalFavoriteCommand(name: "Duplicate", command: "docker compose ps", operatingSystems: [.ubuntuDebian])
@@ -300,8 +300,8 @@ final class TerminalFavoriteCommandTests: XCTestCase {
             operatingSystem: .unknown
         )
 
-        XCTAssertEqual(suggestions.first?.choices.map(\.kind), [.favorite, .history])
-        XCTAssertEqual(suggestions.first?.choices.map(\.replacement), ["docker compose up", "docker compose logs"])
+        XCTAssertEqual(suggestions.first?.choices.map(\.kind), [.favorite])
+        XCTAssertEqual(suggestions.first?.choices.map(\.replacement), ["docker compose up"])
         XCTAssertTrue(suggestions.first?.visibleText.contains("常用命令") == true)
         XCTAssertTrue(suggestions.first?.visibleText.contains("通用") == true)
     }

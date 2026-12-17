@@ -1,4 +1,5 @@
 import AppKit
+import os
 import StacioCoreBindings
 import StacioAgentBridge
 import SwiftTerm
@@ -238,6 +239,15 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
     private struct SilentInputEchoFilterResult {
         let bytes: [UInt8]
         let didRemoveEcho: Bool
+        var redrawOffsets: [Int] = []
+
+        var displayBytes: [UInt8] {
+            var result = bytes
+            for offset in Set(redrawOffsets).sorted(by: >) {
+                result.insert(contentsOf: TerminalPromptPresentation.redrawMarker.utf8, at: offset)
+            }
+            return result
+        }
     }
 
     private static let terminalEchoRestoreInput = Array("stty echo 2>/dev/null\n".utf8)
@@ -390,7 +400,17 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
     private var immediateOutputDrainScheduled = false
     private var immediateOutputDrainFollowUpBurstsRemaining = 0
     private var immediateOutputDrainFollowUpWorkItem: DispatchWorkItem?
-    private var isPollingRemoteOutput = false
+    // The main thread starts reads. An unchanged idle read can release the
+    // slot directly on the worker, without waking the UI for an empty batch.
+    private let outputPollInFlight = OSAllocatedUnfairLock(initialState: false)
+
+    private func beginOutputPoll() -> Bool {
+        outputPollInFlight.withLock { active in
+            guard !active else { return false }
+            active = true
+            return true
+        }
+    }
     private var pendingTerminalResize: (
         runtimeID: String,
         generation: UInt64,
@@ -692,12 +712,14 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
         guard didClose == false,
               lifecycleState == .running,
               (allowWhenAgentInteractionLocked || agentInteractionLocked == false),
-              isPollingRemoteOutput == false
+              beginOutputPoll()
         else {
             completion?(false)
             return
         }
-        isPollingRemoteOutput = true
+        let inFlight = outputPollInFlight
+        let idleCanFinishOffMain = completion == nil && !outputProtectionActive
+            && outputProtectionDroppedByteCount == 0 && outputProtectionBufferedByteCount == 0
         let polledRuntimeID = runtimeID
         let polledGeneration = reconnectGeneration
         let bridge = bridge
@@ -714,6 +736,12 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
                     guard batch.runtimeId == polledRuntimeID else {
                         break
                     }
+                    if idleCanFinishOffMain, results.isEmpty, status.status == "running",
+                       batch.bytes.isEmpty, !batch.protectionActive,
+                       batch.droppedByteCount == 0, batch.bufferedByteCount == 0 {
+                        inFlight.withLock { $0 = false }
+                        return
+                    }
                     results.append(.success((status, batch)))
                     guard status.status == "running", batch.bytes.isEmpty == false else {
                         break
@@ -725,7 +753,7 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
             }
             RunLoop.main.perform(inModes: [.common]) {
                 guard let self else { return }
-                self.isPollingRemoteOutput = false
+                inFlight.withLock { $0 = false }
                 guard self.didClose == false,
                       self.runtimeID == polledRuntimeID,
                       self.reconnectGeneration == polledGeneration
@@ -788,6 +816,7 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
         let visibleBytes = filteredOutput.bytes
         guard visibleBytes.isEmpty == false else {
             if filteredOutput.didRemoveEcho {
+                terminalView.feedRemoteOutput(filteredOutput.displayBytes, applySemanticHighlighting: applySemanticHighlighting)
                 finishSilentInputEchoRecovery(restoreTerminalEcho: false)
             }
             return
@@ -799,27 +828,33 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
         if observableBytes.isEmpty == false {
             transcriptRecorder.append(bytes: observableBytes)
         }
-        let candidateOSC7Bytes = Array((osc7OutputBuffer + visibleBytes).suffix(4_096))
-        remoteFeedCurrentDirectories = Set(TerminalOSC7SequenceParser.currentDirectories(from: candidateOSC7Bytes))
+        // The terminal delegate and command tracking must see the same
+        // directories. Parse once, preserving the order and repeated reports.
+        let osc7Directories = prepareOSC7Directories(from: visibleBytes)
+        remoteFeedCurrentDirectories = Set(osc7Directories ?? [])
         isFeedingRemoteOutput = true
         defer {
             isFeedingRemoteOutput = false
             remoteFeedCurrentDirectories.removeAll(keepingCapacity: true)
         }
         terminalView.feedRemoteOutput(
-            visibleBytes,
+            filteredOutput.displayBytes,
             applySemanticHighlighting: applySemanticHighlighting
         )
         resetRemoteInputLineAnchor(
             anchorLength: String(decoding: remoteInputLineBuffer, as: UTF8.self).count
         )
-        let wasCollectingOSC7Sequence = osc7OutputBuffer.isEmpty == false
-        var didFinishCommand = recordOSC7DirectoryFromOutput(visibleBytes)
-        if wasCollectingOSC7Sequence == false,
-           osc7OutputBuffer.isEmpty,
-           Self.containsOSC7Start(in: visibleBytes) == false
-        {
-            didFinishCommand = recordRemotePromptDirectoryFromOutput(visibleBytes) || didFinishCommand
+        let didFinishCommand: Bool
+        if let osc7Directories {
+            for directory in osc7Directories {
+                commandCompletionGeneration &+= 1
+                onCommandFinished?(self)
+                updateCurrentRemoteDirectory(directory)
+            }
+            trimOSC7OutputBuffer()
+            didFinishCommand = !osc7Directories.isEmpty
+        } else {
+            didFinishCommand = recordRemotePromptDirectoryFromOutput(visibleBytes)
         }
         if observableBytes.isEmpty == false {
             TerminalOutputBroadcastHub.shared.publishOutput(runtimeID: runtimeID, bytes: observableBytes)
@@ -854,12 +889,9 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
         else {
             return false
         }
-        guard isPollingRemoteOutput == false else {
-            return false
-        }
-        isPollingRemoteOutput = true
+        guard beginOutputPoll() else { return false }
         defer {
-            isPollingRemoteOutput = false
+            outputPollInFlight.withLock { $0 = false }
         }
 
         do {
@@ -1050,7 +1082,7 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
     }
 
     var isPollingRemoteOutputForTesting: Bool {
-        isPollingRemoteOutput
+        outputPollInFlight.withLock { $0 }
     }
 
     public var agentInteractionGlowActiveForTesting: Bool {
@@ -1110,6 +1142,10 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
                 TerminalOutputBroadcastHub.shared.publishUserInput(runtimeID: runtimeID, bytes: outgoingBytes)
             }
             try eventSink.terminalDidReceiveInput(runtimeID: runtimeID, bytes: outgoingBytes)
+            if outgoingBytes.contains(where: { $0 == 10 || $0 == 13 }),
+               let pathProvider = pathCompletionProviderForCurrentInput() as? RemoteTerminalPathCompletionProvider {
+                pathProvider.invalidateAllCachedCandidates()
+            }
             recordSubmittedCommands(outgoingBytes)
             recordRemoteInputForDirectoryTracking(outgoingBytes)
             scheduleImmediateRemoteOutputDrain()
@@ -1219,6 +1255,7 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
         let now = Date()
         var visibleBytes = bytes
         var didRemoveAnyEcho = false
+        var redrawOffsets: [Int] = []
         var retainedFilters: [PendingSilentInputEchoFilter] = []
         for filter in pendingSilentInputEchoFilters {
             guard filter.expiresAt > now else {
@@ -1227,7 +1264,11 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
             var didRemoveEcho = false
             for pattern in filter.patterns {
                 let result = Self.removeConfirmedEchoOccurrence(of: pattern, from: visibleBytes)
-                if result.didRemove {
+                if let removed = result.removedRange {
+                    redrawOffsets = redrawOffsets.map { offset in
+                        offset >= removed.upperBound ? offset - removed.count : min(offset, removed.lowerBound)
+                    }
+                    redrawOffsets.append(removed.lowerBound)
                     visibleBytes = result.bytes
                     didRemoveEcho = true
                     didRemoveAnyEcho = true
@@ -1240,7 +1281,7 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
             retainedFilters.append(filter)
         }
         pendingSilentInputEchoFilters = retainedFilters
-        return SilentInputEchoFilterResult(bytes: visibleBytes, didRemoveEcho: didRemoveAnyEcho)
+        return SilentInputEchoFilterResult(bytes: visibleBytes, didRemoveEcho: didRemoveAnyEcho, redrawOffsets: redrawOffsets)
     }
 
     private func beginSilentInputEchoRecoveryTimeout() {
@@ -1421,6 +1462,7 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
         if let liveSessionContext {
             self.liveSessionContext = liveSessionContext
         }
+        invalidateRemotePathCompletionCacheForNewRuntime()
         if let automationPolicy {
             self.automationPolicy = automationPolicy
         }
@@ -1548,6 +1590,7 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
         if let refreshedContext = reconnecter?.liveSessionContext {
             liveSessionContext = refreshedContext
         }
+        invalidateRemotePathCompletionCacheForNewRuntime()
         setLifecycle(.running, message: "")
         onMultiExecPresentationChanged?(self)
         if isViewLoaded {
@@ -2129,24 +2172,19 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
         }
     }
 
-    @discardableResult
-    private func recordOSC7DirectoryFromOutput(_ bytes: [UInt8]) -> Bool {
-        guard bytes.isEmpty == false else {
-            return false
+    /// Only nil allows prompt fallback. A partial OSC 7 must suppress it
+    /// even when no complete directory has arrived yet.
+    private func prepareOSC7Directories(from bytes: [UInt8]) -> [String]? {
+        guard !osc7OutputBuffer.isEmpty || Self.containsOSC7Start(in: bytes) else { return nil }
+        let limit = 4_096
+        if bytes.count >= limit {
+            osc7OutputBuffer = Array(bytes.suffix(limit))
+        } else {
+            let overflow = osc7OutputBuffer.count + bytes.count - limit
+            if overflow > 0 { osc7OutputBuffer.removeFirst(overflow) }
+            osc7OutputBuffer.append(contentsOf: bytes)
         }
-        osc7OutputBuffer.append(contentsOf: bytes)
-        if osc7OutputBuffer.count > 4_096 {
-            osc7OutputBuffer = Array(osc7OutputBuffer.suffix(4_096))
-        }
-        var didRecordDirectory = false
-        for directory in TerminalOSC7SequenceParser.currentDirectories(from: osc7OutputBuffer) {
-            commandCompletionGeneration &+= 1
-            onCommandFinished?(self)
-            updateCurrentRemoteDirectory(directory)
-            didRecordDirectory = true
-        }
-        trimOSC7OutputBuffer()
-        return didRecordDirectory
+        return TerminalOSC7SequenceParser.currentDirectories(from: osc7OutputBuffer)
     }
 
     private func trimOSC7OutputBuffer() {
@@ -2168,10 +2206,10 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
     }
 
     private static func containsOSC7Start(in bytes: [UInt8]) -> Bool {
-        guard bytes.count >= 4 else {
+        guard bytes.count >= 4, let first = bytes.firstIndex(of: 0x1B), first <= bytes.count - 4 else {
             return false
         }
-        for index in 0...(bytes.count - 4) where
+        for index in first...(bytes.count - 4) where
             bytes[index] == 0x1B &&
             bytes[index + 1] == 0x5D &&
             bytes[index + 2] == 0x37 &&
@@ -2209,11 +2247,11 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
     private static func removeConfirmedEchoOccurrence(
         of needle: [UInt8],
         from haystack: [UInt8]
-    ) -> (bytes: [UInt8], didRemove: Bool) {
+    ) -> (bytes: [UInt8], removedRange: Range<Int>?) {
         guard needle.isEmpty == false,
               haystack.count >= needle.count
         else {
-            return (haystack, false)
+            return (haystack, nil)
         }
         for start in 0...(haystack.count - needle.count) {
             let end = start + needle.count
@@ -2222,10 +2260,10 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
             {
                 var filtered = Array(haystack[..<start])
                 filtered.append(contentsOf: haystack[end...])
-                return (filtered, true)
+                return (filtered, start..<end)
             }
         }
-        return (haystack, false)
+        return (haystack, nil)
     }
 
     private static func isConfirmedEchoRange(
@@ -2892,6 +2930,16 @@ public final class RemoteTerminalPaneViewController: NSViewController, TerminalV
             return nil
         }
         return liveRemotePathCompletionProvider
+    }
+
+    private func invalidateRemotePathCompletionCacheForNewRuntime() {
+        guard connectionKind == .ssh else { return }
+        if let injectedPathCompletionProvider {
+            (injectedPathCompletionProvider as? RemoteTerminalPathCompletionProvider)?
+                .invalidateAllCachedCandidates()
+        } else {
+            liveRemotePathCompletionProvider.invalidateAllCachedCandidates()
+        }
     }
 
     private func applyCommandCompletionTheme() {

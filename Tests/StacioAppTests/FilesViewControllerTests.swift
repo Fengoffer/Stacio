@@ -321,6 +321,59 @@ final class FilesViewControllerTests: XCTestCase {
         XCTAssertFalse(controller.visibleTextSnapshot.localizedCaseInsensitiveContains("SFTP"))
     }
 
+    func testSearchRowCollapsesAndRestoresControlHeightsAcrossRepeatedVisibilityChanges() throws {
+        let controller = FilesViewController()
+        _ = controller.view
+        controller.view.frame = NSRect(x: 0, y: 0, width: 640, height: 520)
+        let searchBar = try XCTUnwrap(
+            controller.view.firstSubview(withIdentifier: "Stacio.Files.searchBar") as? NSStackView
+        )
+        let searchButton = try XCTUnwrap(
+            controller.view.firstSubview(withIdentifier: "Stacio.Files.search") as? NSButton
+        )
+        let controls: [(NSView, CGFloat)] = try [
+            ("Stacio.Files.searchField", CGFloat(28)),
+            ("Stacio.Files.searchDepth", CGFloat(24)),
+            ("Stacio.Files.searchDepthStepper", CGFloat(24))
+        ].map { identifier, height in
+            (try XCTUnwrap(controller.view.firstSubview(withIdentifier: identifier)), height)
+        }
+
+        func assertCollapsed(file: StaticString = #filePath, line: UInt = #line) {
+            controller.view.layoutSubtreeIfNeeded()
+            XCTAssertTrue(searchBar.isHidden, file: file, line: line)
+            XCTAssertEqual(searchBar.frame.height, 0, accuracy: 0.5, file: file, line: line)
+            for (control, _) in controls {
+                XCTAssertFalse(control.constraints.contains {
+                    // AppKit's intrinsic-size constraint reports its internal
+                    // priority separately; only inspect explicit fixed heights.
+                    $0.isMember(of: NSLayoutConstraint.self)
+                        && $0.firstItem === control
+                        && $0.isActive && $0.firstAttribute == .height && $0.secondItem == nil
+                        && $0.relation == .equal && $0.priority == .required && $0.constant > 0
+                }, "A collapsed row cannot require a positive child height", file: file, line: line)
+            }
+        }
+
+        assertCollapsed()
+        for _ in 0..<2 {
+            controller.setRemoteSearchAvailable(true)
+            searchButton.performClick(nil)
+            controller.view.layoutSubtreeIfNeeded()
+            XCTAssertFalse(searchBar.isHidden)
+            XCTAssertEqual(searchBar.frame.height, 30, accuracy: 0.5)
+            for (control, height) in controls {
+                XCTAssertEqual(control.frame.height, height, accuracy: 0.5)
+            }
+            XCTAssertTrue(performEscapeShortcut(on: controller.view))
+            assertCollapsed()
+
+            searchButton.performClick(nil)
+            controller.setRemoteSearchAvailable(false)
+            assertCollapsed()
+        }
+    }
+
     func testFilesPanelSearchResultsCloseWithEscapeAndRestoreDirectoryBrowsing() throws {
         let controller = FilesViewController()
         controller.loadView()

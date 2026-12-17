@@ -13,6 +13,7 @@ class AgentRowView: AgentSurfaceView {
  required init?(coder: NSCoder) { return nil }
 
  func update(item: AgentItem, width: CGFloat) {}
+ func reflowText(rowWidth: CGFloat) {}
 
  var copyableText: String { return "" }
 }
@@ -116,6 +117,10 @@ final class AgentUserMessageView: AgentRowView {
      sizeBubble(rowWidth: bounds.width)
  }
 
+ override func reflowText(rowWidth: CGFloat) {
+     sizeBubble(rowWidth: rowWidth)
+ }
+
  private func sizeBubble(rowWidth: CGFloat, force: Bool = false) {
      guard rowWidth >= 48, force || abs(rowWidth - measuredRowWidth) > 0.5 else { return }
      measuredRowWidth = rowWidth
@@ -164,6 +169,7 @@ final class AgentAssistantMessageView: AgentRowView {
  private let reasoningText = NSTextView()
  private let reasoningScroll = NSScrollView()
  private let body = NSTextView()
+ private var liveMarkdown: AgentLiveMarkdown?
  private var bodyHeight: NSLayoutConstraint?
  private let completionLabel = NSTextField(labelWithString: "任务已完成")
  private let actions = NSStackView()
@@ -183,7 +189,8 @@ final class AgentAssistantMessageView: AgentRowView {
  private func displayReasoning(_ value: String, width: CGFloat) {
  let available = max(32, width - 2 * AgentTheme.Metric.contentPaddingHorizontal - 26)
  if reasoningText.string != value { reasoningText.string = value }
- let measured = (value as NSString).boundingRect(with: NSSize(width: available, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: AgentTheme.Font.bodySmall])
+ // The reasoning scroller is capped; measuring its entire history cannot change its height.
+ let measured = (String(value.prefix(2048)) as NSString).boundingRect(with: NSSize(width: available, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: AgentTheme.Font.bodySmall])
  reasoningHeight.constant = min(AgentTheme.Metric.thinkingMaxHeight, max(24, ceil(measured.height) + 10))
  }
  private var lastWidth: CGFloat=0
@@ -296,8 +303,12 @@ final class AgentAssistantMessageView: AgentRowView {
  private var measuredBodyWidth: CGFloat = 0
  override func layout() {
  super.layout()
- let width = body.bounds.width
- if width > 0, abs(width - measuredBodyWidth) > 0.5 { resizeBody(width: width) }
+ reflowText(rowWidth: body.bounds.width)
+ }
+
+ override func reflowText(rowWidth: CGFloat) {
+ guard rowWidth > 0, abs(rowWidth - measuredBodyWidth) > 0.5 else { return }
+ resizeBody(width: rowWidth)
  }
 
  /// Gives the text view the height its laid-out text needs.
@@ -305,7 +316,9 @@ final class AgentAssistantMessageView: AgentRowView {
  guard let textContainer = body.textContainer, let layout = body.layoutManager else { return }
  measuredBodyWidth = width
  let usable = max(1, width)
+ if abs(textContainer.containerSize.width - usable) > 0.5 {
  textContainer.containerSize = NSSize(width: usable, height: .greatestFiniteMagnitude)
+ }
  layout.ensureLayout(for: textContainer)
  let height = ceil(layout.usedRect(for: textContainer).height)
  if let bodyHeight { bodyHeight.constant = max(1, height); return }
@@ -338,18 +351,20 @@ final class AgentAssistantMessageView: AgentRowView {
  }
 
  if previous?.text != item.text || lastWidth != width || previous?.isStreaming != item.isStreaming {
- if item.isStreaming, let storage = body.textStorage {
- let offset = previous?.isStreaming == true && previous?.id == item.id ? storage.length : 0
- let source = item.text as NSString
- let start = offset <= source.length ? offset : 0
- if start == 0 { storage.mutableString.setString("") }
- storage.append(NSAttributedString(string: source.substring(from: start), attributes: [.font: AgentTheme.Font.body, .foregroundColor: AgentTheme.Color.text]))
- } else {
- body.textStorage?.setAttributedString(AgentMarkdownRenderer.render(item.text, width: width))
+ if previous?.id != item.id { liveMarkdown = nil }
+ if let storage = body.textStorage {
+     if item.isStreaming || liveMarkdown != nil {
+         let renderer = liveMarkdown ?? AgentLiveMarkdown()
+         renderer.update(item.text, in: storage, width: width, final: !item.isStreaming)
+         liveMarkdown = item.isStreaming ? renderer : nil
+     } else {
+         storage.setAttributedString(AgentMarkdownRenderer.render(item.text, width: width))
+     }
  }
  resizeBody(width: body.bounds.width > 0 ? body.bounds.width : width - 2 * AgentTheme.Metric.contentPaddingHorizontal)
  }
  abortedLabel.isHidden = item.aborted == false
+ completionLabel.stringValue = item.endedForBudget == true ? "请求预算不足，本轮已提前结束" : "任务已完成"
  completionLabel.isHidden = true
  lastWidth = width
  }
@@ -583,25 +598,30 @@ final class AgentToolCardView: AgentRowView {
  summaryLabel.stringValue = tool.title
  }
 
- statusLabel.toolTip = tool.completionState == .unknown ? "终端已返回提示符或结束标记，但未提供退出码，无法确认命令是否成功。" : nil
+ statusLabel.toolTip = tool.completionState == .unknown ? "终端已返回，未提供退出码。请结合实际输出判断。" : nil
+ if let codes = tool.pipelineExitCodes {
+     statusLabel.toolTip = "管道各段退出码（从左到右）：" + codes.map(String.init).joined(separator: ", ")
+ }
  switch tool.status {
  case .running:
  statusLabel.stringValue = "执行中"
  statusLabel.textColor = AgentTheme.Color.textSecondary
- case .success:
- statusLabel.stringValue = tool.completionState == .unknown ? "已结束" : "执行成功"
- statusLabel.textColor = tool.completionState == .unknown ? AgentTheme.Color.textSecondary : AgentTheme.Color.taskSuccess
+ case .success, .returned:
+ let uncertain = tool.status == .returned || tool.completionState == .unknown || tool.hasUpstreamIssue
+ statusLabel.stringValue = uncertain ? tool.statusLabel : "执行成功"
+ statusLabel.textColor = uncertain ? AgentTheme.Color.textSecondary : AgentTheme.Color.taskSuccess
  case .failure:
  if tool.completionState == .unconfirmed {
  statusLabel.stringValue = "结束状态未确认"
- } else if let code = tool.exitCode {
+ } else if let code = tool.exitCode, code != 0 {
  statusLabel.stringValue = "失败（退出码 \(code)）"
  } else {
  statusLabel.stringValue = "失败"
  }
  statusLabel.textColor = tool.completionState == .unconfirmed ? AgentTheme.Color.pending : AgentTheme.Color.danger
  case .rejected:
- statusLabel.stringValue = "已拒绝"
+ statusLabel.stringValue = tool.statusLabel
+ statusLabel.toolTip = tool.output.isEmpty ? nil : tool.output
  statusLabel.textColor = AgentTheme.Color.textTertiary
  case .cancelled:
  statusLabel.stringValue = "已取消"

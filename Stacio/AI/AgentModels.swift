@@ -70,7 +70,9 @@ struct AgentItem: Identifiable, Codable, Equatable {
  var text: String
  var reasoning: String
  var images: [AgentContextChip]?
+ var contextChips: [AgentContextChip]?
  var thinkingRequested: Bool?
+ var endedForBudget: Bool?
  var tool: AgentToolInvocation?
  var isStreaming: Bool
  var createdAt: Date
@@ -92,6 +94,7 @@ enum AgentToolStatus: String, Codable {
  case pending
  case awaitingApproval
  case running
+ case returned
  case success
  case failure
  case rejected
@@ -102,10 +105,24 @@ enum AgentToolStatus: String, Codable {
  case .pending: return "等待中"
  case .awaitingApproval: return "待审批"
  case .running: return "执行中"
+ case .returned: return "退出码未知"
  case .success: return "成功"
  case .failure: return "失败"
  case .rejected: return "已拒绝"
  case .cancelled: return "已取消"
+ }
+ }
+}
+
+enum AgentToolRejection: String, Codable {
+ case policy, user, timeout, duplicate
+
+ var label: String {
+ switch self {
+ case .policy: return "策略拦截"
+ case .user: return "用户拒绝"
+ case .timeout: return "审批超时"
+ case .duplicate: return "已跳过重复命令"
  }
  }
 }
@@ -126,8 +143,22 @@ struct AgentToolInvocation: Identifiable, Codable, Equatable {
  var runtimeID: String?
  var connectionGeneration: UInt64
  var status: AgentToolStatus
+ var rejection: AgentToolRejection?
+ var statusLabel: String {
+     if status == .success || status == .returned {
+         if hasUpstreamIssue { return "管道需核对" }
+         if completionState == .unknown { return "退出码未知" }
+     }
+     guard status == .rejected else { return status.label }
+     if let rejection { return rejection.label }
+     // Build 905 and earlier only persisted the rejection message.
+     if output == "此命令不支持自动执行；如需运行，请在对应终端中手动执行。" { return AgentToolRejection.policy.label }
+     return status.label
+ }
  var output: String
  var exitCode: Int?
+ var pipelineExitCodes: [Int]?
+ var hasUpstreamIssue: Bool { pipelineExitCodes?.dropLast().contains(where: { $0 != 0 }) == true }
  var recordingScope: String?
  var completionState: AgentCompletionState?
  var errorMessage: String?
@@ -182,6 +213,15 @@ struct AgentContextChip: Identifiable, Codable, Equatable {
  }
 }
 
+/// Display context only. A proposed command is still evaluated for its actual target.
+enum AgentPermissionScope {
+ case conversation
+ case terminal(SessionAutomationPolicy)
+ case multipleTerminals
+ case unavailable
+ case staleAttachment
+}
+
 enum AgentPermissionMode: String, Codable, CaseIterable {
  case supervised
  case smartApproval
@@ -199,8 +239,38 @@ enum AgentPermissionMode: String, Codable, CaseIterable {
  switch self {
  case .supervised: return "每条终端命令都由你确认"
  case .smartApproval: return "自动执行已识别的只读命令和少量安全写入；其他命令需确认"
- case .dangerFullAccess: return "自动执行常用查询、软件包安装和服务管理；生产环境或高风险操作需确认"
+ case .dangerFullAccess: return "自动执行常规运维命令，风险较高或无法判断时请你确认"
  }
+ }
+
+ func approvalSummary(preferences: AppSettings, scope: AgentPermissionScope, detailed: Bool = false) -> String {
+     let automation: SessionAutomationPolicy?
+     switch scope {
+     case .conversation, .multipleTerminals: automation = nil
+     case .terminal(let policy):
+         if let restriction = AgentPermissionPolicy.terminalRestriction(policy) { return restriction }
+         automation = policy
+     case .unavailable: return "请先确认目标终端的连接"
+     case .staleAttachment: return "附加终端已变化，请移除或重新添加"
+     }
+     switch self {
+     case .supervised:
+         return shortDescription
+     case .smartApproval:
+         guard preferences.aiAutoRunProposedCommands else { return "自动执行已关闭，需逐条确认" }
+         if preferences.agentConfirmationPolicy == .requireEveryCommand { return "全局策略要求逐条确认" }
+         if automation?.aiExecutionPolicy == "requireEveryCommand" { return "目标终端要求逐条确认" }
+         if automation?.environment == "production" { return "生产环境需逐条确认" }
+         if automation?.aiExecutionPolicy == "readOnlyAuto" || preferences.agentConfirmationPolicy == .allowReadOnlyWithoutPrompt {
+             if case .multipleTerminals = scope { return "仅限只读自动执行，受各终端限制" }
+             return "仅可自动执行只读命令"
+         }
+         if case .multipleTerminals = scope { return "低风险命令可自动执行，受各终端限制" }
+         return "可自动执行部分低风险命令"
+     case .dangerFullAccess:
+         if case .multipleTerminals = scope { return "常规运维可自动执行，受各终端限制" }
+         return detailed ? L10n.Settings.fullAccessHelp : "常规运维自动执行，高风险或不明操作需确认"
+     }
  }
 
  var isDangerous: Bool { self == .dangerFullAccess }

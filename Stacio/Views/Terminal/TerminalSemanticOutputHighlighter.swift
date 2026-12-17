@@ -22,8 +22,11 @@ public enum TerminalSemanticOutputHighlighter {
             }
             lineWidth += 1
             if (0x20...0x7E).contains(byte) { printable += 1 }
-            if [0x25, 0x2F, 0x5C, 0x5F, 0x7C, 0x2D, 0x3D, 0x2B, 0x23, 0x2A].contains(byte) {
+            switch byte {
+            case 0x25, 0x2F, 0x5C, 0x5F, 0x7C, 0x2D, 0x3D, 0x2B, 0x23, 0x2A:
                 artMarkers += 1
+            default:
+                break
             }
         }
         if lineWidth >= 8 { wideLines += 1 }
@@ -112,7 +115,9 @@ public enum TerminalSemanticOutputHighlighter {
     private static let compiledIncompleteLineRules: [CompiledRule] = compiledRules
         .filter { ["prompt", "status", "time", "network", "git"].contains($0.rule.group) }
 
-    private static let compiledNetworkDeviceRules: [CompiledRule] = networkDeviceRuleGroups
+    // Linux shells can also be reached through serial and Bluetooth consoles.
+    // Prompt styling is shared; only the diagnostic rules vary by profile.
+    private static let compiledNetworkDeviceRules: [CompiledRule] = compiledPromptRules + networkDeviceRuleGroups
         .flatMap { $0 }
         .map { CompiledRule(rule: $0, regex: $0.regex) }
 
@@ -293,25 +298,35 @@ public enum TerminalSemanticOutputHighlighter {
         case .generalPurpose:
             rules = level == .commandLineEnhanced && richHighlightingEnabled ? compiledRules : compiledPromptRules
         case .networkDeviceConsole:
-            guard level == .commandLineEnhanced, richHighlightingEnabled else {
-                return text
-            }
-            rules = compiledNetworkDeviceRules
+            rules = level == .commandLineEnhanced && richHighlightingEnabled ? compiledNetworkDeviceRules : compiledPromptRules
         }
         var result = ""
-        result.reserveCapacity(text.count)
+        result.reserveCapacity(text.utf8.count)
+        // Reuse only the previous complete line in this batch. Swift String
+        // equality folds canonically equivalent spellings, which would change
+        // the terminal's original byte sequence.
+        var previous: (line: String, rendered: String)?
         text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: [.byLines, .substringNotRequired]) { _, lineRange, enclosingRange, _ in
-            let line = String(text[lineRange])
+            let line = text[lineRange]
             let trailing = text[lineRange.upperBound..<enclosingRange.upperBound]
-            let isCompletedNetworkDeviceLine = profile != .networkDeviceConsole || trailing.isEmpty == false
-            let canHighlightIncompleteLine = highlightsIncompleteLines || isCompletedNetworkDeviceLine
-            if line.utf16.count > maximumHighlightedLineLength || canHighlightIncompleteLine == false {
-                result.append(line)
+            let incomplete = !highlightsIncompleteLines && trailing.isEmpty
+            if !incomplete, let previous, previous.line.utf8.elementsEqual(line.utf8) {
+                result.append(previous.rendered)
+            } else if line.utf16.count > maximumHighlightedLineLength {
+                previous = nil
+                result.append(contentsOf: line)
             } else {
-                let lineRules = highlightsIncompleteLines == false && trailing.isEmpty
-                    ? compiledIncompleteLineRules
-                    : rules
-                result.append(highlightLine(line, palette: palette, rules: lineRules))
+                let lineRules: [CompiledRule]
+                if incomplete {
+                    lineRules = profile == .generalPurpose && level == .commandLineEnhanced && richHighlightingEnabled
+                        ? compiledIncompleteLineRules : compiledPromptRules
+                } else {
+                    lineRules = rules
+                }
+                let source = String(line)
+                let rendered = highlightLine(source, palette: palette, rules: lineRules)
+                previous = (source, rendered)
+                result.append(rendered)
             }
             result.append(contentsOf: trailing)
         }
@@ -351,6 +366,19 @@ public enum TerminalSemanticOutputHighlighter {
     static func prepare() {
         _ = compiledRules.count
         _ = compiledNetworkDeviceRules.count
+    }
+
+    /// Matches parsed terminal text, so prompt recognition is independent of
+    /// transport chunk boundaries and split native control sequences.
+    static func promptRange(in text: String) -> NSRange? {
+        guard text.contains("@"), text.utf16.count <= maximumHighlightedLineLength else { return nil }
+        let range = NSRange(location: 0, length: text.utf16.count)
+        for rule in compiledPromptRules {
+            if let match = rule.regex.firstMatch(in: text, range: range) {
+                return match.range(at: rule.rule.captureGroup)
+            }
+        }
+        return nil
     }
 
     public static func strippingStacioDisplayMarkup(from text: String) -> String {
@@ -406,15 +434,27 @@ public enum TerminalSemanticOutputHighlighter {
         guard fullRange.length > 0 else {
             return line
         }
-        let protectedRanges = ansiProtectedRanges(in: line)
+        // All prompt rules require a literal @. Build the visible-to-source
+        // mapping once and only for lines that can contain a prompt.
+        let mayContainPrompt = line.utf8.contains(0x40)
+        let hasEscape = line.utf8.contains(0x1B)
+        // Projection counts UTF-16 units for supplementary characters. Keep
+        // that behavior at the prompt patterns' path-length boundaries.
+        let prompt = mayContainPrompt && (hasEscape || line.utf8.first == 0x0D || line.utf8.contains { $0 >= 0xF0 })
+            ? visiblePromptProjection(in: nsLine, range: fullRange) : nil
+        let protectedRanges = hasEscape ? ansiProtectedRanges(in: line) : []
         var occupied = protectedRanges
         var replacedRanges: [NSRange] = []
         var replacements: [(range: NSRange, value: String)] = []
 
         for compiledRule in rules {
-            let matches = matches(for: compiledRule, in: line, fullRange: fullRange)
+            let isPromptRule = compiledRule.rule.group == "prompt"
+            if isPromptRule && !mayContainPrompt { continue }
+            let matches = matches(
+                for: compiledRule, in: line, fullRange: fullRange,
+                projection: isPromptRule ? prompt : nil
+            )
             for range in matches {
-                let isPromptRule = compiledRule.rule.group == "prompt"
                 guard range.location != NSNotFound,
                       range.length > 0,
                       intersects(range, replacedRanges) == false,
@@ -458,58 +498,25 @@ public enum TerminalSemanticOutputHighlighter {
     private static func matches(
         for compiledRule: CompiledRule,
         in line: String,
-        fullRange: NSRange
+        fullRange: NSRange,
+        projection: VisiblePromptProjection?
     ) -> [NSRange] {
-        if compiledRule.rule.group == "prompt" {
-            return promptMatches(for: compiledRule, in: line, fullRange: fullRange)
-        }
-        return compiledRule.regex.matches(in: line, range: fullRange).compactMap { match in
+        let candidate = projection?.text ?? line
+        let candidateRange = projection == nil ? fullRange : NSRange(location: 0, length: candidate.utf16.count)
+        return compiledRule.regex.matches(in: candidate, range: candidateRange).compactMap { match in
             let group = min(compiledRule.rule.captureGroup, match.numberOfRanges - 1)
             let range = match.range(at: group)
             guard range.location != NSNotFound, range.length > 0 else {
                 return nil
             }
+            if let projection { return projection.sourceRange(for: range) }
             return range
-        }
-    }
-
-    private static func promptMatches(
-        for compiledRule: CompiledRule,
-        in line: String,
-        fullRange: NSRange
-    ) -> [NSRange] {
-        let nsLine = line as NSString
-        let promptStart = leadingPromptSearchOffset(in: nsLine, range: fullRange)
-        guard promptStart < fullRange.location + fullRange.length else {
-            return []
-        }
-        let candidateRange = NSRange(
-            location: promptStart,
-            length: fullRange.location + fullRange.length - promptStart
-        )
-        let projection = visiblePromptProjection(in: nsLine, range: candidateRange)
-        let candidate = projection.text
-        let candidateLength = (candidate as NSString).length
-        guard candidateLength > 0 else {
-            return []
-        }
-
-        return compiledRule.regex.matches(
-            in: candidate,
-            range: NSRange(location: 0, length: candidateLength)
-        ).compactMap { match in
-            let group = min(compiledRule.rule.captureGroup, match.numberOfRanges - 1)
-            let range = match.range(at: group)
-            guard range.location != NSNotFound, range.length > 0 else {
-                return nil
-            }
-            return projection.sourceRange(for: range)
         }
     }
 
     private static func visiblePromptProjection(in text: NSString, range: NSRange) -> VisiblePromptProjection {
         let upperBound = min(text.length, range.location + range.length)
-        var index = range.location
+        var index = leadingPromptSearchOffset(in: text, range: range)
         var visible = ""
         var sourceOffsets: [Int] = []
 
@@ -761,13 +768,16 @@ struct TerminalSemanticHighlightConfiguration {
     }
 
     func apply(to bytes: [UInt8]) -> [UInt8] {
-        // Semantic highlighting wraps matching spans in ANSI sequences. That
-        // is useful for logs and prompts, but it changes cursor columns for
-        // block art and full-width banners emitted by tools such as figlet,
-        // neofetch and installers. Preserve those payloads byte-for-byte so
-        // their spacing and cursor movement remain intact.
+        // Keep art/table rows intact, but a shell prompt in the same output
+        // batch must receive the same styling as a separately delivered one.
         if TerminalSemanticOutputHighlighter.looksLikeASCIIArt(bytes) {
-            return bytes
+            return TerminalSemanticOutputHighlighter.highlight(
+                bytes,
+                level: level == .off ? .off : .ansiOnly,
+                richHighlightingEnabled: false,
+                theme: theme,
+                profile: profile
+            )
         }
         return TerminalSemanticOutputHighlighter.highlight(
             bytes,

@@ -1,3 +1,33 @@
+pub(crate) const MAX_RDP_DIMENSION: u32 = 8_192;
+
+/// Only bounded display preferences may travel with an RDP session.
+/// Local shares and USB selections require a new choice for each connection.
+pub(crate) fn rdp_display_preferences(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut settings = serde_json::Map::new();
+    let positive_integer = |key: &str, maximum: u32| {
+        object
+            .get(key)?
+            .as_u64()
+            .filter(|n| (1..=u64::from(maximum)).contains(n))
+    };
+    if let (Some(width), Some(height)) = (
+        positive_integer("rdpWidth", MAX_RDP_DIMENSION),
+        positive_integer("rdpHeight", MAX_RDP_DIMENSION),
+    ) {
+        settings.insert("rdpWidth".into(), width.into());
+        settings.insert("rdpHeight".into(), height.into());
+    }
+    if let Some(fit) = object.get("rdpFitsWindow").and_then(|v| v.as_bool()) {
+        settings.insert("rdpFitsWindow".into(), fit.into());
+    }
+    if let Some(quality) = positive_integer("rdpQuality", 10) {
+        settings.insert("rdpQuality".into(), quality.into());
+    }
+    settings
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct QuickConnectTarget {
     pub protocol: String,
@@ -32,6 +62,12 @@ pub struct SessionSidebarSnapshot {
     pub sessions: Vec<SessionRecord>,
     pub order_items: Vec<SessionSidebarOrderItem>,
     pub manual_icon_assignments: Vec<SessionIconAssignment>,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct DesktopRouteSession {
+    pub session: SessionRecord,
+    pub config_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Record)]

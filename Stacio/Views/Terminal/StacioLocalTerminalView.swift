@@ -21,12 +21,16 @@ public final class StacioLocalTerminalView: LocalProcessTerminalView {
     private let semanticOutputProcessor = TerminalSemanticOutputProcessor(
         label: "cn.stacio.terminal.semantic.local.\(UUID().uuidString)"
     )
+    private let promptPresentation = TerminalPromptPresentation()
+    private var processingOutput = false
+    private var pendingScrollPosition: Int?
     private var controlScrollZoomMonitor: Any?
     private var linkInteractionMonitor: Any?
     private var selectionAutoCopyGate = TerminalSelectionAutoCopyGate()
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        TerminalPromptPresentation.installRedrawHandler(in: getTerminal())
         configureStacioLinkInteraction()
     }
 
@@ -63,7 +67,7 @@ public final class StacioLocalTerminalView: LocalProcessTerminalView {
             bytes: bytes,
             configuration: configuration
         ) { [weak self] displayBytes in
-            self?.feedProcessedOutput(displayBytes)
+            self?.feedProcessedOutput(displayBytes, configuration: configuration)
         }
     }
 
@@ -71,8 +75,21 @@ public final class StacioLocalTerminalView: LocalProcessTerminalView {
         semanticOutputProcessor.cancel()
     }
 
-    private func feedProcessedOutput(_ displayBytes: [UInt8]) {
+    private func feedProcessedOutput(_ displayBytes: [UInt8], configuration: TerminalSemanticHighlightConfiguration) {
+        let terminal = getTerminal()
+        let anchor = promptPresentation.anchor(in: terminal, configuration: configuration)
+        // One PTY read can scroll thousands of lines. Publish its final viewport
+        // only after the cells, cursor and prompt styling have all been updated.
+        processingOutput = true
         super.dataReceived(slice: ArraySlice(displayBytes))
+        if promptPresentation.finish(in: terminal, anchor: anchor, configuration: configuration) {
+            needsDisplay = true
+        }
+        if let position = pendingScrollPosition {
+            pendingScrollPosition = nil
+            super.scrolled(source: terminal, yDisp: position)
+        }
+        processingOutput = false
         onSearchViewportChanged?()
     }
 
@@ -102,13 +119,18 @@ public final class StacioLocalTerminalView: LocalProcessTerminalView {
     }
 
     public override func scrolled(source terminal: Terminal, yDisp: Int) {
+        if processingOutput {
+            pendingScrollPosition = yDisp
+            return
+        }
         super.scrolled(source: terminal, yDisp: yDisp)
-        onSearchViewportChanged?()
+        // The default local delegate is self and receives the callback below.
+        if terminalDelegate !== self { onSearchViewportChanged?() }
     }
 
     public override func scrolled(source: TerminalView, position: Double) {
         super.scrolled(source: source, position: position)
-        onSearchViewportChanged?()
+        if !processingOutput { onSearchViewportChanged?() }
     }
 
     public override func rightMouseDown(with event: NSEvent) {

@@ -44,9 +44,7 @@ private final class UncheckedSessionSidebarStoreBox: @unchecked Sendable {
 }
 
 private final class SidebarUpdateStatusView: NSView {
-    var onHoverChanged: ((Bool) -> Void)?
     var onClick: (() -> Void)?
-    private var trackingAreaReference: NSTrackingArea?
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard super.hitTest(point) != nil else { return nil }
@@ -57,32 +55,9 @@ private final class SidebarUpdateStatusView: NSView {
         true
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingAreaReference {
-            removeTrackingArea(trackingAreaReference)
-        }
-        let trackingArea = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        trackingAreaReference = trackingArea
-        addTrackingArea(trackingArea)
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        super.mouseEntered(with: event)
-        onHoverChanged?(true)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        super.mouseExited(with: event)
-        onHoverChanged?(false)
-    }
-
     override func mouseDown(with event: NSEvent) {
+        // An update recheck can replace the offer between clicks of a double-click.
+        guard event.clickCount == 1 else { return }
         onClick?()
     }
 }
@@ -98,6 +73,7 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
 
     private let sessionStore: SessionSidebarStoring?
     private let onOpenSession: (SessionRecord) throws -> Void
+    private let onOpenRDPOptions: ((SessionRecord) throws -> Void)?
     private let onConnectSession: ((SessionRecord, String?) -> Void)?
     private let onOpenSessionResult: ((SessionRecord) throws -> LiveShellStatus)?
     private let sessionEditor: SessionSidebarSessionEditing
@@ -140,9 +116,7 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
     private weak var updateStatusLabel: NSTextField?
     private var updateStatusHeightConstraint: NSLayoutConstraint?
     private var sessionTreeBottomConstraint: NSLayoutConstraint?
-    private var updateReleaseNotesPopover: NSPopover?
-    private var updateReleaseNotesText = ""
-    private var isUpdateInstallAvailable = false
+    private var isUpdateActionAvailable = false
     private var currentClipboardSuggestion: QuickConnectParsedSSHCommand?
     private var clipboardDismissWorkItem: DispatchWorkItem?
     private var appActivationObserver: NSObjectProtocol?
@@ -162,6 +136,7 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
     public init(
         sessionStore: SessionSidebarStoring? = nil,
         onOpenSession: @escaping (SessionRecord) throws -> Void = { _ in },
+        onOpenRDPOptions: ((SessionRecord) throws -> Void)? = nil,
         onConnectSession: ((SessionRecord, String?) -> Void)? = nil,
         onOpenSessionResult: ((SessionRecord) throws -> LiveShellStatus)? = nil,
         sessionEditor: SessionSidebarSessionEditing? = nil,
@@ -188,6 +163,7 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
     ) {
         self.sessionStore = sessionStore
         self.onOpenSession = onOpenSession
+        self.onOpenRDPOptions = onOpenRDPOptions
         self.onConnectSession = onConnectSession
         self.onOpenSessionResult = onOpenSessionResult
         self.sessionEditor = sessionEditor ?? AppKitSessionSidebarSessionEditor()
@@ -410,16 +386,8 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
         ])
         updateStatusContainer = updateStatus
         updateStatusLabel = updateLabel
-        updateStatus.onHoverChanged = { [weak self, weak updateStatus] isHovering in
-            guard let self, let updateStatus else { return }
-            if isHovering {
-                self.showUpdateReleaseNotesPopover(relativeTo: updateStatus)
-            } else {
-                self.updateReleaseNotesPopover?.performClose(nil)
-            }
-        }
         updateStatus.onClick = { [weak self] in
-            guard let self, self.isUpdateInstallAvailable else { return }
+            guard let self, self.isUpdateActionAvailable else { return }
             self.onUpdateStatusClicked?()
         }
 
@@ -464,24 +432,19 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
     }
 
     public func updateUpdateStatus(_ state: SparkleUpdateButtonState) {
-        let isVisible: Bool
+        let isVisible = state.isVisible
         switch state {
-        case .available, .downloading, .extracting, .installing, .failed:
-            isVisible = true
-        case .hidden:
-            isVisible = false
-        }
-        isUpdateInstallAvailable = {
-            if case .available = state { return true }
-            return false
-        }()
-        if case let .available(update) = state {
-            updateReleaseNotesText = update.releaseNotes
-            updateStatusLabel?.stringValue = "发现更新 \(update.version)"
-        } else {
-            updateReleaseNotesText = ""
+        case .available(let update):
+            isUpdateActionAvailable = true
+            updateStatusLabel?.stringValue = "发现更新 \(update.version) (\(update.build))"
+        case .installationPaused:
+            isUpdateActionAvailable = true
+            updateStatusLabel?.stringValue = state.title
+        default:
+            isUpdateActionAvailable = false
             updateStatusLabel?.stringValue = state.title
         }
+        updateStatusContainer?.setAccessibilityLabel(state.accessibilityLabel)
         updateStatusContainer?.layer?.backgroundColor = {
             if case .failed = state {
                 return StacioDesignSystem.theme.dangerColor.cgColor
@@ -491,37 +454,6 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
         updateStatusHeightConstraint?.constant = isVisible ? 24 : 0
         sessionTreeBottomConstraint?.constant = isVisible ? -8 : 0
         updateStatusContainer?.isHidden = !isVisible
-        if !isVisible {
-            updateReleaseNotesPopover?.performClose(nil)
-            updateReleaseNotesPopover = nil
-        }
-    }
-
-    private func showUpdateReleaseNotesPopover(relativeTo view: NSView) {
-        guard updateReleaseNotesText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
-            return
-        }
-        updateReleaseNotesPopover?.performClose(nil)
-        let text = NSTextField(wrappingLabelWithString: updateReleaseNotesText.stacioPlainReleaseNotesForDisplay())
-        text.maximumNumberOfLines = 12
-        text.textColor = StacioDesignSystem.theme.primaryTextColor
-        text.font = .systemFont(ofSize: 12)
-        text.translatesAutoresizingMaskIntoConstraints = false
-        let content = NSViewController()
-        content.view = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 160))
-        content.view.addSubview(text)
-        NSLayoutConstraint.activate([
-            text.leadingAnchor.constraint(equalTo: content.view.leadingAnchor, constant: 12),
-            text.trailingAnchor.constraint(equalTo: content.view.trailingAnchor, constant: -12),
-            text.topAnchor.constraint(equalTo: content.view.topAnchor, constant: 12),
-            text.bottomAnchor.constraint(equalTo: content.view.bottomAnchor, constant: -12)
-        ])
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.contentViewController = content
-        popover.contentSize = NSSize(width: 320, height: 160)
-        updateReleaseNotesPopover = popover
-        popover.show(relativeTo: view.bounds, of: view, preferredEdge: .maxY)
     }
 
     public var sessionOutlineTextSnapshot: String {
@@ -789,6 +721,8 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
     public func reloadSessions() {
         reloadSessionNodes()
     }
+
+    var onSessionCatalogReload: (() -> Void)?
 
     public func outlineView(
         _ outlineView: NSOutlineView,
@@ -1113,6 +1047,8 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
             return ("cable.connector", "串口")
         case "console":
             return (SessionTabIconDescriptor.consoleSystemSymbolName, "蓝牙 Console")
+        case "rdp":
+            return ("desktopcomputer", "RDP")
         case "vnc":
             return ("rectangle.connected.to.line.below", "VNC")
         case "scp":
@@ -1291,6 +1227,9 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
             (L10n.Sidebar.executeSession, .execute)
         ]
         if WorkspaceSessionGroupKind(sessionProtocol: session.protocol) == nil {
+            if SessionSettingsProtocol(storageKey: session.protocol) == .rdp, onOpenRDPOptions != nil {
+                connectionActions.append(("连接选项…", .rdpOptions))
+            }
             connectionActions.append((L10n.Sidebar.connectAs, .connectAs))
             connectionActions.append((L10n.Sidebar.pingHost, .pingHost))
         }
@@ -1347,7 +1286,7 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
             switch action {
             case .rename, .delete, .duplicate, .move:
                 return true
-            case .execute, .connectAs, .pingHost, .edit, .saveToFile, .createDesktopShortcut,
+            case .execute, .rdpOptions, .connectAs, .pingHost, .edit, .saveToFile, .createDesktopShortcut,
                  .setColorLabel,
                  .saveAsDefaultPreset, .copySettings:
                 return false
@@ -1664,6 +1603,13 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
         switch action {
         case .execute:
             open(session)
+        case .rdpOptions:
+            guard SessionSettingsProtocol(storageKey: session.protocol) == .rdp, let onOpenRDPOptions else { return }
+            do {
+                try onOpenRDPOptions(session)
+            } catch {
+                errorPresenter.present(error, context: .openSession, parentWindow: view.window)
+            }
         case .connectAs:
             connectAs(session)
         case .pingHost:
@@ -2312,6 +2258,8 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
         else {
             return
         }
+        let changesRDPAccount = SessionSettingsProtocol(storageKey: session.protocol) == .rdp
+            && username != session.username?.trimmingCharacters(in: .whitespacesAndNewlines)
         open(
             SessionRecord(
                 id: session.id,
@@ -2322,7 +2270,7 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
                 port: session.port,
                 username: username,
                 privateKeyPath: session.privateKeyPath,
-                credentialId: session.credentialId,
+                credentialId: changesRDPAccount ? nil : session.credentialId,
                 tags: session.tags,
                 lastOpenedAt: session.lastOpenedAt
             )
@@ -2486,6 +2434,7 @@ public final class SessionSidebarViewController: NSViewController, NSOutlineView
         }
         allNodes = makeSessionNodes()
         applySearchFilter()
+        onSessionCatalogReload?()
     }
 
     private func observeSettingsChanges() {

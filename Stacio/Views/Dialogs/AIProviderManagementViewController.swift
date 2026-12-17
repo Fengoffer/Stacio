@@ -98,6 +98,7 @@ private enum AIProviderCredentialAvailability: Equatable {
 private struct AIProviderEditDraft {
     var provider: AIProviderConfiguration
     var credentialAvailability: AIProviderCredentialAvailability
+    var credentialLoadToken: UUID?
 
     var hasStoredAPIKey: Bool {
         get { credentialAvailability.hasStoredAPIKey }
@@ -221,7 +222,7 @@ final class AIProviderManagementViewController: NSViewController,
     NSSearchFieldDelegate,
     NSTextFieldDelegate
 {
-    static let maskedAPIKeyPlaceholder = "********"
+    static let maskedAPIKeyPlaceholder = "••••••••"
     private static let providerDragPasteboardType = NSPasteboard.PasteboardType("cn.stacio.ai-provider")
 
     var onAddProviderRequested: (() -> Void)?
@@ -257,6 +258,8 @@ final class AIProviderManagementViewController: NSViewController,
     private var pendingLocalSaveVersions: [UUID: [AIProviderConfiguration]] = [:]
     private var credentialRequestTokens: [UUID: UUID] = [:]
     private var credentialGateTokens: [UUID: UUID] = [:]
+    private var apiKeyInputProviderID: UUID?
+    private var requestInputRevision = 0
     private var isSettingsLoading = false
     private var lifecycleGeneration = 0
     private var shouldReloadOnNextAppearance = false
@@ -278,7 +281,7 @@ final class AIProviderManagementViewController: NSViewController,
     private let importProviderButton = NSButton()
 
     private let providerNameLabel = NSTextField(labelWithString: "")
-    private let providerStatusLabel = NSTextField(labelWithString: "")
+    private let providerStatusLabel = AIProviderDiagnostics.makeStatusLabel(maximumLines: 6)
     private let providerActivationButton = NSButton()
     private let visitWebsiteButton = NSButton()
     private let testConnectionButton = NSButton()
@@ -300,7 +303,7 @@ final class AIProviderManagementViewController: NSViewController,
     private let userAgentField = NSTextField()
     private let modelSearchField = NSSearchField()
     private let modelTableView = NSTableView()
-    private let catalogStatusLabel = NSTextField(labelWithString: "")
+    private let catalogStatusLabel = AIProviderDiagnostics.makeStatusLabel()
     private let manualModelField = NSTextField()
     private let addManualModelButton = NSButton()
     private let modelCapabilityStack = NSStackView()
@@ -415,6 +418,8 @@ final class AIProviderManagementViewController: NSViewController,
     override func viewWillDisappear() {
         super.viewWillDisappear()
         concealAPIKey()
+        apiKeyInputProviderID = nil
+        apiKeyField.stringValue = ""
         invalidateAllRequests()
         cancelConfigurationIO()
         persistenceRequestTokens.removeAll()
@@ -613,6 +618,7 @@ final class AIProviderManagementViewController: NSViewController,
 
     private func invalidatePersistenceState() {
         lifecycleGeneration &+= 1
+        apiKeyInputProviderID = nil
         // A settings reload uses the same persistence executor as mutations.
         // Invalidate its request token as well, otherwise an initial-load
         // completion that arrives after an import can replace the imported
@@ -895,16 +901,18 @@ final class AIProviderManagementViewController: NSViewController,
         }
         let token = UUID()
         let generation = lifecycleGeneration
-        credentialRequestTokens[providerID] = token
+        // Looking up a stored key's presence is independent of using it in a
+        // request. Typing cancels request preflight, not this initial lookup.
+        editDrafts[providerID]?.credentialLoadToken = token
         enqueuePersistence(operation: { [mutationCoordinator] in
             try mutationCoordinator.readAPIKey(for: providerID)
         }, completion: { [weak self] result in
             guard let self,
                   self.lifecycleGeneration == generation,
-                  self.credentialRequestTokens[providerID] == token,
-                  var draft = self.editDrafts[providerID]
+                  var draft = self.editDrafts[providerID],
+                  draft.credentialLoadToken == token
             else { return }
-            self.credentialRequestTokens[providerID] = nil
+            draft.credentialLoadToken = nil
             switch result {
             case let .success(apiKey):
                 draft.credentialAvailability = self.normalizedCredential(apiKey) == nil
@@ -1352,17 +1360,7 @@ final class AIProviderManagementViewController: NSViewController,
         providerNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         providerStatusLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        providerStatusLabel.translatesAutoresizingMaskIntoConstraints = false
         providerStatusLabel.setAccessibilityIdentifier("Stacio.Settings.aiProviders.status")
-        // The status line carries long diagnostics, including a request id.
-        // Without wrapping and a low compression resistance it reports its full
-        // single-line width as intrinsic size, which stretches the whole window.
-        providerStatusLabel.maximumNumberOfLines = 3
-        providerStatusLabel.lineBreakMode = .byTruncatingTail
-        providerStatusLabel.cell?.wraps = true
-        providerStatusLabel.cell?.isScrollable = false
-        providerStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        providerStatusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         configureCommandButton(
             providerActivationButton,
@@ -1508,8 +1506,6 @@ final class AIProviderManagementViewController: NSViewController,
 
         catalogStatusLabel.font = .systemFont(ofSize: 11)
         catalogStatusLabel.textColor = StacioDesignSystem.theme.secondaryTextColor
-        catalogStatusLabel.lineBreakMode = .byTruncatingTail
-        catalogStatusLabel.translatesAutoresizingMaskIntoConstraints = false
         catalogStatusLabel.setAccessibilityIdentifier("Stacio.Settings.aiProviders.catalogStatus")
 
         configureTextField(
@@ -1639,12 +1635,6 @@ final class AIProviderManagementViewController: NSViewController,
         pane.translatesAutoresizingMaskIntoConstraints = false
         StacioDesignSystem.applyWorkspaceSurface(pane)
 
-        let titleStack = NSStackView(views: [providerNameLabel, providerStatusLabel])
-        titleStack.orientation = .vertical
-        titleStack.alignment = .leading
-        titleStack.spacing = 3
-        titleStack.translatesAutoresizingMaskIntoConstraints = false
-
         let actionStack = NSStackView(views: [
             providerActivationButton,
             visitWebsiteButton,
@@ -1659,14 +1649,19 @@ final class AIProviderManagementViewController: NSViewController,
 
         let header = NSView()
         header.translatesAutoresizingMaskIntoConstraints = false
-        header.addSubview(titleStack)
+        header.addSubview(providerNameLabel)
         header.addSubview(actionStack)
+        header.addSubview(providerStatusLabel)
         NSLayoutConstraint.activate([
-            titleStack.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
-            titleStack.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            titleStack.trailingAnchor.constraint(lessThanOrEqualTo: actionStack.leadingAnchor, constant: -10),
+            providerNameLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
+            providerNameLabel.topAnchor.constraint(equalTo: header.topAnchor, constant: 12),
+            providerNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: actionStack.leadingAnchor, constant: -10),
             actionStack.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
-            actionStack.centerYAnchor.constraint(equalTo: header.centerYAnchor)
+            actionStack.centerYAnchor.constraint(equalTo: providerNameLabel.centerYAnchor),
+            providerStatusLabel.leadingAnchor.constraint(equalTo: providerNameLabel.leadingAnchor),
+            providerStatusLabel.trailingAnchor.constraint(equalTo: actionStack.trailingAnchor),
+            providerStatusLabel.topAnchor.constraint(equalTo: actionStack.bottomAnchor, constant: 3),
+            providerStatusLabel.bottomAnchor.constraint(equalTo: header.bottomAnchor, constant: -11)
         ])
 
         let separator = NSBox()
@@ -1710,7 +1705,7 @@ final class AIProviderManagementViewController: NSViewController,
             header.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
             header.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
             header.topAnchor.constraint(equalTo: pane.topAnchor),
-            header.heightAnchor.constraint(equalToConstant: 66),
+            header.heightAnchor.constraint(greaterThanOrEqualToConstant: 66),
             separator.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
             separator.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
             separator.topAnchor.constraint(equalTo: header.bottomAnchor),
@@ -1785,9 +1780,10 @@ final class AIProviderManagementViewController: NSViewController,
         advancedStack.isHidden = true
 
         let modelTitle = makeSectionTitle("模型")
+        modelTitle.setContentCompressionResistancePriority(.required, for: .horizontal)
         let modelTitleRow = NSStackView(views: [modelTitle, NSView(), catalogStatusLabel])
         modelTitleRow.orientation = .horizontal
-        modelTitleRow.alignment = .centerY
+        modelTitleRow.alignment = .firstBaseline
         modelTitleRow.spacing = 8
         modelTitleRow.translatesAutoresizingMaskIntoConstraints = false
         modelTitleRow.setAccessibilityIdentifier("Stacio.Settings.aiProviders.modelSection")
@@ -2334,7 +2330,7 @@ final class AIProviderManagementViewController: NSViewController,
             checkbox.toolTip = manualModelNeedsVerification
                 ? "请先选择该模型并测试连接"
                 : catalogModelUnavailable
-                ? "上游目录已移除，请重新获取模型"
+                ? "\(modelStatusText(model))，请重新获取模型"
                 : nil
             checkbox.setAccessibilityLabel("启用模型 \(model.id)")
             return centeredCell(containing: checkbox)
@@ -2397,7 +2393,7 @@ final class AIProviderManagementViewController: NSViewController,
             if manualModelNeedsVerification {
                 button.toolTip = "请先选择该模型并测试连接"
             } else if catalogModelUnavailable {
-                button.toolTip = "上游目录已移除，请重新获取模型"
+                button.toolTip = "\(modelStatusText(model))，请重新获取模型"
             }
             button.setAccessibilityLabel(button.toolTip)
             button.translatesAutoresizingMaskIntoConstraints = false
@@ -2418,16 +2414,6 @@ final class AIProviderManagementViewController: NSViewController,
             control.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
         ])
         return cell
-    }
-
-    func controlTextDidBeginEditing(_ notification: Notification) {
-        guard notification.object as? NSTextField === apiKeyField,
-              apiKeyField.stringValue == Self.maskedAPIKeyPlaceholder
-        else {
-            return
-        }
-        apiKeyField.stringValue = ""
-        updateAPIKeyActionAvailability(editable: providerForDisplay(id: selectedProviderID) != nil)
     }
 
     func controlTextDidChange(_ notification: Notification) {
@@ -2452,6 +2438,7 @@ final class AIProviderManagementViewController: NSViewController,
             draft.provider.baseURL = field.stringValue
             invalidateRequestsForRequestSensitiveTyping(providerID: selectedProviderID)
         } else if field === apiKeyField {
+            apiKeyInputProviderID = selectedProviderID
             invalidateRequestsForRequestSensitiveTyping(providerID: selectedProviderID)
             updateAPIKeyActionAvailability(editable: draft.provider.id == selectedProviderID)
         } else if field === userAgentField {
@@ -2988,14 +2975,14 @@ final class AIProviderManagementViewController: NSViewController,
         _ rawAPIKey: String,
         completion: ((Bool) -> Void)? = nil
     ) {
+        apiKeyInputProviderID = nil
         guard selectedProviderID != BuiltInAIProvider.stacioRulesID,
               var draft = draft(for: selectedProviderID)
         else {
             completion?(false)
             return
         }
-        let apiKey = rawAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard apiKey.isEmpty == false, apiKey != Self.maskedAPIKeyPlaceholder else {
+        guard let apiKey = replacementAPIKey(from: rawAPIKey) else {
             renderSelectedProvider()
             completion?(draft.hasStoredAPIKey)
             return
@@ -3015,12 +3002,15 @@ final class AIProviderManagementViewController: NSViewController,
         }
     }
 
-    private func pendingAPIKeyInput() -> String? {
-        let value = apiKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard value.isEmpty == false, value != Self.maskedAPIKeyPlaceholder else {
-            return nil
-        }
+    private func replacementAPIKey(from input: String) -> String? {
+        guard let value = normalizedCredential(input),
+              value != Self.maskedAPIKeyPlaceholder, value != "********"
+        else { return nil }
         return value
+    }
+
+    private func pendingAPIKeyInput() -> String? {
+        replacementAPIKey(from: apiKeyField.stringValue)
     }
 
     private func persistPendingAPIKeyIfNeeded(
@@ -3030,7 +3020,11 @@ final class AIProviderManagementViewController: NSViewController,
             completion(editDrafts[selectedProviderID]?.credentialAvailability != .loading)
             return
         }
-        commitAPIKey(apiKey, completion: completion)
+        let revision = requestInputRevision
+        commitAPIKey(apiKey) { [weak self] saved in
+            guard self?.requestInputRevision == revision else { return }
+            completion(saved)
+        }
     }
 
     private func toggleAPIKeyVisibility() {
@@ -3102,6 +3096,7 @@ final class AIProviderManagementViewController: NSViewController,
         else {
             return
         }
+        apiKeyInputProviderID = nil
         draft.provider.invalidateVerificationForEndpointChange()
         draft.hasStoredAPIKey = false
         save(draft: draft, apiKeyUpdate: .remove, impact: .catalogAndConnection)
@@ -3536,6 +3531,7 @@ final class AIProviderManagementViewController: NSViewController,
         let token = beginPersistenceMutation(for: providerID)
         appendPendingLocalVersion(draft.provider)
         editDrafts[providerID] = draft
+        editDrafts[providerID]?.credentialLoadToken = nil
         if selectedProviderID == providerID {
             renderSelectedProvider()
         }
@@ -3712,7 +3708,7 @@ final class AIProviderManagementViewController: NSViewController,
         else { return }
 
         guard supportsModelDiscovery(for: draft.provider) else {
-            catalogStates[providerID] = .failed("当前供应商不支持自动获取模型，请使用其受支持的配置方式。")
+            setCatalogState(.failed("当前供应商不支持自动获取模型，请使用其受支持的配置方式。"), for: providerID)
             renderSelectedProvider()
             return
         }
@@ -3725,21 +3721,19 @@ final class AIProviderManagementViewController: NSViewController,
                 apiKey = value
             case .missing:
                 if self.requiresCredential(for: draft.provider) {
-                    self.catalogStates[providerID] = .failed("获取模型前必须先保存 API Key。")
+                    self.setCatalogState(.failed("获取模型前必须先保存 API Key。"), for: providerID)
                     self.renderSelectedProvider()
                     return
                 }
                 apiKey = nil
             case .stale:
-                self.catalogStates[providerID] = .idle
+                self.setCatalogState(.idle, for: providerID)
                 if self.selectedProviderID == providerID {
                     self.renderSelectedProvider()
                 }
                 return
             case let .failed(error):
-                self.catalogStates[providerID] = .failed(
-                    self.actionableMessage(for: error, apiKey: nil)
-                )
+                self.setCatalogState(.failed(self.actionableMessage(for: error, apiKey: nil)), for: providerID)
                 self.renderSelectedProvider()
                 return
             }
@@ -3753,11 +3747,11 @@ final class AIProviderManagementViewController: NSViewController,
                 case let .authorized(provider):
                     providerSnapshot = provider
                 case .cancelled:
-                    self.catalogStates[providerID] = .failed(L10n.Settings.aiCredentialOriginCancelled)
+                    self.setCatalogState(.failed(L10n.Settings.aiCredentialOriginCancelled), for: providerID)
                     self.renderSelectedProvider()
                     return
                 case let .failed(message):
-                    self.catalogStates[providerID] = .failed(message)
+                    self.setCatalogState(.failed(message), for: providerID)
                     self.renderSelectedProvider()
                     return
                 }
@@ -3781,7 +3775,7 @@ final class AIProviderManagementViewController: NSViewController,
             provider: providerSnapshot,
             apiKey: apiKey
         )
-        catalogStates[providerID] = .loading
+        setCatalogState(.loading, for: providerID)
         renderSelectedProvider()
 
         let loader = UncheckedAIProviderCatalogBox(modelCatalogLoader)
@@ -3877,7 +3871,7 @@ final class AIProviderManagementViewController: NSViewController,
                     providerID: providerID,
                     apiKey: apiKey,
                     successState: .failed(
-                        self?.actionableMessage(for: error, apiKey: apiKey) ?? "获取模型失败"
+                        self?.requestFailureMessage(for: error, apiKey: apiKey, resource: "模型目录") ?? "获取模型失败"
                     )
                 )
             }
@@ -3978,12 +3972,11 @@ final class AIProviderManagementViewController: NSViewController,
                     credentialAvailability: hasStoredAPIKey ? .available : .missing
                 )
             }
-            catalogStates[providerID] = successState
-            providerTableView.reloadData()
+            setCatalogState(successState, for: providerID)
         case .stale:
-            catalogStates[providerID] = .idle
+            setCatalogState(.idle, for: providerID)
         case let .failed(error):
-            catalogStates[providerID] = .failed(actionableMessage(for: error, apiKey: apiKey))
+            setCatalogState(.failed(actionableMessage(for: error, apiKey: apiKey)), for: providerID)
         }
         if selectedProviderID == providerID {
             renderSelectedProvider()
@@ -4201,7 +4194,7 @@ final class AIProviderManagementViewController: NSViewController,
                     providerID: providerID,
                     apiKey: apiKey,
                     state: .failed(
-                        self?.actionableMessage(for: error, apiKey: apiKey) ?? "连接测试失败"
+                        self?.requestFailureMessage(for: error, apiKey: apiKey, resource: "所选模型") ?? "连接测试失败"
                     )
                 )
             }
@@ -4331,9 +4324,14 @@ final class AIProviderManagementViewController: NSViewController,
 
         displayNameField.stringValue = provider.map(displayName(for:)) ?? ""
         baseURLField.stringValue = provider.map(displayedBaseURL(for:)) ?? ""
-        if let draft = editDrafts[selectedProviderID], draft.hasStoredAPIKey {
-            apiKeyField.stringValue = Self.maskedAPIKeyPlaceholder
-        } else {
+        // The secure field editor computes the replacement range before sending
+        // its begin-editing notification. Keep the mask out of editable text.
+        apiKeyField.placeholderString = editDrafts[selectedProviderID]?.hasStoredAPIKey == true
+            ? Self.maskedAPIKeyPlaceholder : "API Key"
+        // A previous save or an appearance update can finish mid-edit. Keep
+        // the pending value only in the field and only for its owning provider.
+        if apiKeyInputProviderID != selectedProviderID || isSettingsLoading || provider == nil {
+            apiKeyInputProviderID = nil
             apiKeyField.stringValue = ""
         }
 
@@ -4507,6 +4505,7 @@ final class AIProviderManagementViewController: NSViewController,
     private func updateProviderStatus(
         provider: AIProviderConfiguration?
     ) {
+        defer { providerStatusLabel.toolTip = providerStatusLabel.stringValue }
         if isSettingsLoading {
             providerStatusLabel.stringValue = "正在加载供应商设置..."
             providerStatusLabel.textColor = StacioDesignSystem.theme.secondaryTextColor
@@ -4541,6 +4540,16 @@ final class AIProviderManagementViewController: NSViewController,
             providerStatusLabel.stringValue = message
             providerStatusLabel.textColor = StacioDesignSystem.theme.dangerColor
         }
+    }
+
+    private func setCatalogState(_ state: AIProviderCatalogUIState, for providerID: UUID) {
+        // Retire only an earlier success. A later explicit connection test
+        // still needs to show its own result independently of model discovery.
+        if case .failed = state, case .succeeded = connectionStates[providerID] {
+            connectionStates[providerID] = .idle
+        }
+        catalogStates[providerID] = state
+        providerTableView.reloadData()
     }
 
     private func updateCatalogStatus(providerID: UUID) {
@@ -4636,7 +4645,7 @@ final class AIProviderManagementViewController: NSViewController,
         let draft = AIProviderEditDraft(provider: provider, credentialAvailability: .loading)
         editDrafts[id] = draft
         loadCredentialAvailability(for: id, expectedProvider: provider)
-        return draft
+        return editDrafts[id]
     }
 
     private func providerSummary(for id: UUID) -> AIProviderSummary {
@@ -4670,6 +4679,14 @@ final class AIProviderManagementViewController: NSViewController,
         provider.baseURL
     }
 
+    private func catalogNeedsAttention(_ provider: AIProviderConfiguration) -> Bool {
+        if case .failed = catalogStates[provider.id] { return true }
+        // The diagnostic is transient. A stale default model survives reload.
+        return provider.lastModelSyncAt == nil && provider.models.contains {
+            $0.id == provider.defaultModelID && !$0.isManual && !$0.wasReturnedByLatestCatalog
+        }
+    }
+
     private func providerStatusText(_ provider: AIProviderConfiguration) -> String {
         if provider.defaultModelID == nil {
             return "未选择默认模型"
@@ -4679,6 +4696,9 @@ final class AIProviderManagementViewController: NSViewController,
         }
         if provider.isEnabled == false {
             return "已停用"
+        }
+        if catalogNeedsAttention(provider) {
+            return "上次连接通过"
         }
         return "已验证"
     }
@@ -4696,6 +4716,9 @@ final class AIProviderManagementViewController: NSViewController,
         }
         if provider.isEnabled == false {
             return StacioDesignSystem.theme.secondaryTextColor
+        }
+        if catalogNeedsAttention(provider) {
+            return StacioDesignSystem.theme.warningColor
         }
         return StacioDesignSystem.theme.successColor
     }
@@ -4749,6 +4772,10 @@ final class AIProviderManagementViewController: NSViewController,
         if model.wasReturnedByLatestCatalog {
             return "目录可用"
         }
+        // Only a successful catalog response can establish that a model was removed.
+        if providerForDisplay(id: selectedProviderID)?.lastModelSyncAt == nil {
+            return "目录待同步"
+        }
         return "目录中已移除"
     }
 
@@ -4790,10 +4817,16 @@ final class AIProviderManagementViewController: NSViewController,
     }
 
     private func invalidateRequestsForRequestSensitiveTyping(providerID: UUID) {
+        requestInputRevision &+= 1
+        let previousCatalogState = catalogStates[providerID]
         invalidateRequests(for: providerID, catalog: true, connection: true)
-        catalogStates[providerID] = .idle
         if selectedProviderID == providerID {
             let provider = providerForDisplay(id: providerID)
+            updateProviderStatus(provider: provider)
+            updateCatalogStatus(providerID: providerID)
+            if case .failed = previousCatalogState {
+                providerTableView.reloadData()
+            }
             updateAsyncActionAvailability(provider: provider, editable: provider != nil)
         }
     }
@@ -5050,6 +5083,11 @@ final class AIProviderManagementViewController: NSViewController,
                 }
             })
         }
+    }
+
+    private func requestFailureMessage(for error: Error, apiKey: String?, resource: String) -> String {
+        AIProviderDiagnostics.authenticationFailure(for: error, apiKey: apiKey, resource: resource)
+            ?? actionableMessage(for: error, apiKey: apiKey)
     }
 
     private func actionableMessage(for error: Error, apiKey: String?) -> String {

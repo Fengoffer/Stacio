@@ -60,11 +60,29 @@ final class AgentModelClient {
  var id: String = ""
  var name: String = ""
  var arguments: String = ""
+
+ var isComplete: Bool {
+     guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+     if arguments.isEmpty {
+         return name == AgentToolCatalog.listTerminals || name == AgentToolCatalog.getTerminalOutput
+     }
+     return (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) is [String: Any]
+ }
  }
 
  private var task: URLSessionDataTask?
  /// Per-request delegate kept alive until the task finishes.
  private var selfDelegate: StreamingDelegate?
+ private let transport: (session: URLSession, router: StreamingSessionRouter)?
+
+ init(configuration: URLSessionConfiguration? = nil) {
+     transport = configuration.map {
+         let router = StreamingSessionRouter()
+         return (URLSession(configuration: $0, delegate: router, delegateQueue: nil), router)
+     }
+ }
+
+ deinit { transport?.session.invalidateAndCancel() }
 
  /// One session for every turn so the connection pool and TLS session survive.
  private static let router = StreamingSessionRouter()
@@ -126,9 +144,9 @@ static func sharedSession() -> URLSession { shared }
  urlRequest.httpBody = body
 		let accumulator = StreamAccumulator()
 		let delegate = StreamingDelegate(onEvent: onEvent, accumulator: accumulator, onCompletion: onCompletion)
-		let session = AgentModelClient.sharedSession()
+		let session = transport?.session ?? AgentModelClient.sharedSession()
 		let dataTask = session.dataTask(with: urlRequest)
-		AgentModelClient.router.register(delegate, for: dataTask)
+		(transport?.router ?? AgentModelClient.router).register(delegate, for: dataTask)
 		selfDelegate = delegate
 		task = dataTask
 		dataTask.resume()
@@ -209,6 +227,9 @@ private final class StreamingDelegate: NSObject, URLSessionDataDelegate {
  private var buffer = Data()
  private var finished = false
  private var failure: Error?
+ private var sawDone = false
+ private var finishReason: String?
+ private var malformedStream = false
 
  init(onEvent: @escaping @MainActor (AgentModelClient.Event) -> Void, accumulator: StreamAccumulator, onCompletion: @escaping @MainActor (Result<[AgentModelClient.ToolCallAccumulator], Error>) -> Void) {
  self.onEvent = onEvent
@@ -238,7 +259,20 @@ private final class StreamingDelegate: NSObject, URLSessionDataDelegate {
  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
  if finished { return }
  finished = true
+ if failure == nil, error == nil, !buffer.isEmpty {
+     // Some compatible providers omit the newline after the final SSE event.
+     if let line = String(data: buffer, encoding: .utf8) { handle(line: line) }
+     else { malformedStream = true }
+ }
  let calls = accumulator.ordered
+ if failure == nil, error == nil, !calls.isEmpty {
+     // Receiving a syntactically complete call is not a commit point. More
+     // argument deltas or other calls in the same batch may still be missing.
+     let complete = finishReason.map { ["tool_calls", "function_call", "stop"].contains($0) } ?? sawDone
+     if malformedStream || !complete || !calls.allSatisfy(\.isComplete) {
+         failure = AgentRunError.transport("模型工具调用流中断或数据不完整，本批未执行。")
+     }
+ }
  let failure = self.failure
  let body = String(data: buffer, encoding: .utf8) ?? ""
  DispatchQueue.main.async {
@@ -268,7 +302,7 @@ private final class StreamingDelegate: NSObject, URLSessionDataDelegate {
  while let range = buffer.range(of: separator) {
  let lineData = buffer.subdata(in: buffer.startIndex..<range.lowerBound)
  buffer.removeSubrange(buffer.startIndex...range.lowerBound)
- guard let line = String(data: lineData, encoding: .utf8) else { continue }
+ guard let line = String(data: lineData, encoding: .utf8) else { malformedStream = true; continue }
  handle(line: line)
  }
  }
@@ -278,9 +312,12 @@ private final class StreamingDelegate: NSObject, URLSessionDataDelegate {
  guard trimmed.isEmpty == false else { return }
  guard trimmed.hasPrefix("data:") else { return }
  let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
- if payload == "[DONE]" { return }
- guard let data = payload.data(using: .utf8) else { return }
- guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+ if payload.isEmpty { return }
+ if payload == "[DONE]" { sawDone = true; return }
+ guard let object = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] else {
+     malformedStream = true
+     return
+ }
 
  if let error = object["error"] as? [String: Any] {
  let message = error["message"] as? String ?? "模型返回错误"
@@ -288,10 +325,16 @@ private final class StreamingDelegate: NSObject, URLSessionDataDelegate {
  return
  }
  guard let choices = object["choices"] as? [[String: Any]], let choice = choices.first else { return }
- if let delta = choice["delta"] as? [String: Any] {
- emit(delta)
- } else if let message = choice["message"] as? [String: Any] {
+ if let message = choice["delta"] as? [String: Any] ?? choice["message"] as? [String: Any] {
+ if (sawDone || finishReason != nil), let calls = message["tool_calls"] as? [Any], !calls.isEmpty {
+     failure = AgentRunError.transport("模型在回复结束后继续发送工具调用，本批未执行。")
+     return
+ }
  emit(message)
+ }
+ if let reason = choice["finish_reason"] as? String, !reason.isEmpty {
+     if let previous = finishReason, reason != previous { malformedStream = true }
+     finishReason = reason
  }
  }
 
@@ -305,11 +348,15 @@ private final class StreamingDelegate: NSObject, URLSessionDataDelegate {
  if let content = message["content"] as? String, content.isEmpty == false {
  DispatchQueue.main.async { deliver(.textDelta(content)) }
  }
- guard let toolCalls = message["tool_calls"] as? [[String: Any]] else { return }
+ guard let rawCalls = message["tool_calls"], !(rawCalls is NSNull) else { return }
+ guard let toolCalls = rawCalls as? [[String: Any]] else { malformedStream = true; return }
  for (position, call) in toolCalls.enumerated() {
  let index = call["index"] as? Int ?? position
  let id = call["id"] as? String
  let function = call["function"] as? [String: Any]
+ if let arguments = function?["arguments"], !(arguments is NSNull), !(arguments is String) {
+     malformedStream = true
+ }
  let name = function?["name"] as? String
  let arguments = function?["arguments"] as? String ?? ""
  accumulator.merge(index: index, id: id, name: name, arguments: arguments)

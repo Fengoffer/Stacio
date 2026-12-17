@@ -16,6 +16,10 @@ const OSC7_BOOTSTRAP_ECHO_FILTER_TTL: Duration = Duration::from_secs(30);
 const OSC7_BOOTSTRAP_ECHO_MAX_BYTES: usize = 64 * 1024;
 const OSC7_BOOTSTRAP_ECHO_HEADER: &[u8] = b"{ __stacio_with_timeout() { ";
 const OSC7_BOOTSTRAP_ECHO_TAIL: &[u8] = b"__stacio_report_cwd 2>/dev/null || true";
+// Only the terminal knows how the prompt soft-wrapped at its current width.
+// Ask it to rewind that logical input line after confirming our bootstrap echo.
+// Keep this in sync with TerminalPromptPresentation.redrawMarker in the app.
+const OSC7_BOOTSTRAP_PROMPT_REDRAW: &[u8] = b"\x1b]7777;StacioPrompt=redraw\x07";
 const RAPID_LINE_SUBMIT_PROMPT_WAIT_TIMEOUT: Duration = Duration::from_millis(120);
 // All sessions share the pump and registry lock. A continuously readable
 // transport must yield so peers can process input, resize and keepalives.
@@ -530,6 +534,7 @@ impl BootstrapEchoFilter {
                                 cursor = end;
                             }
                         }
+                        visible.extend_from_slice(OSC7_BOOTSTRAP_PROMPT_REDRAW);
                         self.reset_candidate();
                     } else {
                         visible.extend(self.finish());
@@ -1028,6 +1033,7 @@ impl<C: ShellChannel> LiveShellWorker<C> {
                 cursor = tail_end;
                 continue;
             }
+            visible.extend_from_slice(OSC7_BOOTSTRAP_PROMPT_REDRAW);
             let mut end = tail_end;
             while matches!(combined.get(end), Some(b'\r') | Some(b'\n')) {
                 end += 1;
@@ -1611,8 +1617,16 @@ pub fn ssh_osc7_bootstrap_input_chunks() -> Vec<Vec<u8>> {
             "__stacio_with_timeout() { __stacio_timeout_seconds=\"$1\"; shift; \"$@\" & __stacio_command_pid=$! ; ( sleep \"$__stacio_timeout_seconds\"; kill \"$__stacio_command_pid\" 2>/dev/null ) & __stacio_watchdog_pid=$! ; wait \"$__stacio_command_pid\"; __stacio_status=$?; kill \"$__stacio_watchdog_pid\" 2>/dev/null || true; wait \"$__stacio_watchdog_pid\" 2>/dev/null || true; return \"$__stacio_status\"; }; ",
             "__stacio_cached_hostname=\"$(__stacio_with_timeout 1 hostname 2>/dev/null || printf localhost)\"; ",
             "__stacio_report_cwd() { printf '\\033]7;file://%s%s\\033\\\\' \"$__stacio_cached_hostname\" \"$PWD\"; }; ",
-            "if [ -n \"${ZSH_VERSION:-}\" ]; then eval 'typeset -ga precmd_functions 2>/dev/null || true; case \" ${precmd_functions[*]-} \" in *\" __stacio_report_cwd \"*) ;; *) precmd_functions+=(__stacio_report_cwd) ;; esac'; fi; ",
-            "if [ -n \"${BASH_VERSION:-}\" ]; then case \";${PROMPT_COMMAND:-};\" in *\";__stacio_report_cwd;\"*) ;; *) PROMPT_COMMAND=\"${PROMPT_COMMAND:+${PROMPT_COMMAND%;};}__stacio_report_cwd\" ;; esac; fi; ",
+            // Snapshot the last foreground status and pipeline before the cwd
+            // helper or the user's prompt hook overwrites them. Bash runs the
+            // hook in an AND list so a prior failure is visible to the next
+            // hook without firing an extra ERR trap. No per-command input.
+            // Capture the array as separate arguments, then join with a local
+            // separator. IFS can otherwise turn the two stages 1 0 into 10.
+            "__stacio_status_frame() { local IFS=' ' __stacio_ec=\"$1\"; shift; printf '\\033]7777;StacioExit=%s;%s\\007' \"$__stacio_ec\" \"$*\"; }; ",
+            "__stacio_prompt() { __stacio_status_frame \"$?\" \"${PIPESTATUS[@]-${pipestatus[@]-}}\"; __stacio_report_cwd; return \"${1:-0}\"; }; ",
+            "if [ -n \"${ZSH_VERSION:-}\" ]; then eval 'typeset -ga precmd_functions; case \" ${precmd_functions[*]} \" in *\" __stacio_prompt \"*) ;; *) precmd_functions+=(__stacio_prompt) ;; esac'; fi; ",
+            "if [ -n \"${BASH_VERSION:-}\" ]; then case \"${PROMPT_COMMAND:-}\" in __stacio_prompt\\ *) ;; *) PROMPT_COMMAND=\"__stacio_prompt \\\"\\$?\\\" && :${PROMPT_COMMAND:+;$PROMPT_COMMAND}\" ;; esac; fi; ",
             "if [ -z \"${NO_COLOR:-}\" ]; then if [ -z \"${LS_COLORS+x}\" ]; then export LS_COLORS='",
             STACIO_LS_COLOR_DEFAULTS,
             "'; fi; if [ -z \"${LSCOLORS+x}\" ]; then export LSCOLORS='ExFxBxDxCxegedabagacad'; fi; if ! alias ls >/dev/null 2>&1; then if ls --color=auto -d . >/dev/null 2>&1; then alias ls='ls --color=auto'; elif ls --color -d . >/dev/null 2>&1; then alias ls='ls --color'; fi; fi; fi; ",
@@ -2297,6 +2311,8 @@ mod live_shell_tests {
         let bootstrap = String::from_utf8(chunks.concat()).expect("utf8 bootstrap");
 
         assert_eq!(chunks.len(), 1);
+        // A canonical Linux PTY discards the tail of overly long input lines.
+        assert!(bootstrap.len() <= 4096);
         assert!(String::from_utf8_lossy(&chunks[0]).ends_with('\n'));
         assert!(!String::from_utf8_lossy(&chunks[0])
             .trim_end()
@@ -2310,6 +2326,58 @@ mod live_shell_tests {
         assert!(!bootstrap.contains("stty -echo"));
         assert!(!bootstrap.contains("PS1="));
         assert!(!bootstrap.contains("ssh "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_prompt_preserves_status_and_reports_pipeline_in_real_shells() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        for (shell, args, original_prompt) in [
+            ("/bin/bash", &["--noprofile", "--norc", "-i"][..],
+             r#"PROMPT_COMMAND='printf "original=%s\n" "$?"'"#),
+            ("/bin/zsh", &["-dfi"][..], r#"precmd() { printf "original=%s\n" "$?"; }"#),
+        ] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let mut child = Command::new(shell)
+                .args(args)
+                .env_clear()
+                .env("HOME", "/")
+                .env("HISTFILE", "/dev/null")
+                .env("PATH", "/usr/bin:/bin")
+                .env("TERM", "dumb")
+                .env("NO_COLOR", "1")
+                .current_dir("/")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            writeln!(input, "set -u\n{original_prompt}").unwrap();
+            let bootstrap = ssh_osc7_bootstrap_input_chunks().concat();
+            input.write_all(&bootstrap).unwrap();
+            input.write_all(&bootstrap).unwrap();
+            input.write_all(b"true\nfalse\nfalse | true\ntrue | false\nprintf 'previous=%s\\n' \"$?\"\n").unwrap();
+            input.write_all(b"IFS=:\nfalse | true\nprintf 'ifs=<%s>\\n' \"$IFS\"\nIFS=''\nfalse | true\nprintf 'ifs=<%s>\\n' \"$IFS\"\nexit 0\n").unwrap();
+            drop(input);
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{shell}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            let reports: Vec<_> = text
+                .split("\x1b]7777;StacioExit=")
+                .skip(1)
+                .map(|record| record.split_once("\x07\x1b]7;file://").unwrap().0)
+                .collect();
+            assert_eq!(reports, ["0;0", "0;0", "0;0", "1;1", "0;1 0", "1;0 1", "0;0",
+                                 "0;0", "0;1 0", "0;0", "0;0", "0;1 0", "0;0"], "{shell}");
+            assert!(text.contains("ifs=<:>") && text.contains("ifs=<>"), "{shell}");
+            assert_eq!(text.matches("original=1").count(), 2, "{shell}");
+            assert!(text.contains("previous=1"), "{shell}");
+        }
     }
 
     #[test]
@@ -2634,6 +2702,40 @@ mod live_shell_tests {
     }
 
     #[test]
+    fn bootstrap_echo_rewinds_the_input_line_before_the_shell_redraws_its_prompt() {
+        let bootstrap = ssh_osc7_bootstrap_input_chunks().concat();
+        let echo = trim_ascii_line_ending(&bootstrap);
+        for prompt in [b"[root@fixture ~]# ".as_slice(), b"root@fixture:~# ", b"dev > "] {
+            for late in [false, true] {
+                for chunk_size in [1, 7, 128, 16 * 1024] {
+                    let mut worker = if late {
+                        LiveShellWorker::new("fixture".into(), FakeShellChannel::new())
+                    } else {
+                        LiveShellWorker::new_with_bootstrap_input("fixture".into(), FakeShellChannel::new(), bootstrap.clone())
+                    };
+                    let mut raw = b"Welcome to the fixture\r\n".to_vec();
+                    raw.extend_from_slice(prompt);
+                    raw.extend_from_slice(echo);
+                    raw.extend_from_slice(b"\r\n\x1b]7;file://fixture/root\x1b\\");
+                    raw.extend_from_slice(prompt);
+                    let mut visible = Vec::new();
+                    for chunk in raw.chunks(chunk_size) {
+                        visible.extend(worker.filter_initial_input_echo(chunk.to_vec()));
+                    }
+                    let mut expected = b"Welcome to the fixture\r\n".to_vec();
+                    expected.extend_from_slice(prompt);
+                    expected.extend_from_slice(OSC7_BOOTSTRAP_PROMPT_REDRAW);
+                    expected.extend_from_slice(b"\x1b]7;file://fixture/root\x1b\\");
+                    expected.extend_from_slice(prompt);
+                    assert_eq!(visible, expected, "late={late}, chunk_size={chunk_size}");
+                    let user_enters = [b"\r\n".as_slice(), prompt, b"\r\n", prompt].concat();
+                    assert_eq!(worker.filter_initial_input_echo(user_enters.clone()), user_enters);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn late_bootstrap_echo_never_reaches_the_reader() {
         let bootstrap = ssh_osc7_bootstrap_input_chunks().concat();
         let echo = trim_ascii_line_ending(&bootstrap).to_vec();
@@ -2641,7 +2743,7 @@ mod live_shell_tests {
 
         // A resumed or busy session echoes the line after the stateful filter
         // window has closed. Nothing of it may reach the reader, in any chunk
-        // split, and the prompt around it must survive untouched.
+        // split. The next prompt must redraw the previous input line.
         for chunk_size in [1, 7, 128, 4096, echo.len()] {
             let mut worker = LiveShellWorker::new_with_initial_input_chunks(
                 "late".into(),
@@ -2658,7 +2760,7 @@ mod live_shell_tests {
             }
             assert_eq!(
                 visible,
-                b"root@host:~$ root@host:~$ ls\r\nlost+found\r\nroot@host:~$ ".to_vec(),
+                [b"root@host:~$ ".as_slice(), OSC7_BOOTSTRAP_PROMPT_REDRAW, b"root@host:~$ ls\r\nlost+found\r\nroot@host:~$ "].concat(),
                 "chunk_size={chunk_size}"
             );
         }
@@ -2859,7 +2961,7 @@ mod live_shell_tests {
                     visible.extend(worker.filter_initial_input_echo(chunk.to_vec()));
                 }
                 visible.extend(worker.finish_initial_input_echo());
-                let expected = if backward == 5 { b"\x1b[?25l\x1b[?25hprompt$ ".as_slice() } else { &input };
+                let expected = if backward == 5 { [b"\x1b[?25l\x1b[?25h".as_slice(), OSC7_BOOTSTRAP_PROMPT_REDRAW, b"prompt$ "].concat() } else { input.clone() };
                 assert_eq!(visible, expected, "backward={backward}, chunk_size={chunk_size}");
             }
         }

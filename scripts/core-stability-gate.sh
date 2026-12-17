@@ -43,6 +43,11 @@ printf 'Mode: %s\n' "$([[ "$FULL_GATE" == "1" ]] && printf 'full' || printf 'tar
 
 run_cmd swift build --package-path "$ROOT_DIR" --product StacioCLI
 run_cmd cargo test --manifest-path "$ROOT_DIR/StacioCore/Cargo.toml"
+run_cmd cargo test \
+  --manifest-path "$ROOT_DIR/StacioCore/Vendor/ironrdp-client/Cargo.toml" \
+  --locked \
+  --features rustls,clipboard,usb \
+  --config "patch.crates-io.ironrdp-tls.path=\"$ROOT_DIR/StacioCore/Vendor/ironrdp-tls\""
 run_cmd cargo check --manifest-path "$ROOT_DIR/StacioCore/Cargo.toml"
 
 swift_filters=(

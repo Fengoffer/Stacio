@@ -108,7 +108,7 @@ final class SessionSidebarSessionFormTests: XCTestCase {
         XCTAssertEqual(form.portValueForTesting, "22")
         XCTAssertTrue(form.portControlForTesting.isEditable)
         XCTAssertTrue(form.portControlForTesting.isSelectable)
-        XCTAssertFalse(form.portControlForTesting.completes)
+        XCTAssertFalse(form.portControlForTesting is NSComboBox)
     }
 
     func testPortFieldKeepsTypedValueWhenSerialSuggestionsAreLoaded() {
@@ -123,6 +123,7 @@ final class SessionSidebarSessionFormTests: XCTestCase {
 
         XCTAssertEqual(form.portValueForTesting, "2323")
         XCTAssertTrue(form.portControlForTesting.isEditable)
+        XCTAssertEqual((form.portControlForTesting as? NSComboBox)?.completes, false)
     }
 
     func testTagColorPresetButtonsUseMacMinimumHitArea() {

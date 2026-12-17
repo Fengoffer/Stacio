@@ -9,13 +9,15 @@ WINDOW_WIDTH="${STACIO_DMG_WINDOW_WIDTH:-960}"
 WINDOW_HEIGHT="${STACIO_DMG_WINDOW_HEIGHT:-720}"
 ICON_SIZE="${STACIO_DMG_ICON_SIZE:-128}"
 APP_ICON_X="${STACIO_DMG_APP_ICON_X:-180}"
-APP_ICON_Y="${STACIO_DMG_APP_ICON_Y:-415}"
+APP_ICON_Y="${STACIO_DMG_APP_ICON_Y:-361}"
 APPLICATIONS_ICON_X="${STACIO_DMG_APPLICATIONS_ICON_X:-778}"
-APPLICATIONS_ICON_Y="${STACIO_DMG_APPLICATIONS_ICON_Y:-415}"
+APPLICATIONS_ICON_Y="${STACIO_DMG_APPLICATIONS_ICON_Y:-361}"
 SKIP_FINDER_LAYOUT="${STACIO_DMG_SKIP_FINDER_LAYOUT:-0}"
 ALLOW_UNBRANDED_ARTIFACT="${STACIO_DMG_ALLOW_UNBRANDED_ARTIFACT:-0}"
 DEFAULT_BACKGROUND_PATH="$ROOT_DIR/packaging/dmg-background.png"
 CUSTOM_BACKGROUND_PATH="${STACIO_DMG_BACKGROUND_PATH:-$DEFAULT_BACKGROUND_PATH}"
+DMG_ICON_PATH="$ROOT_DIR/packaging/dmg-icon.icns"
+APPLICATIONS_NAME="应用程序"
 BACKGROUND_NAME="background.png"
 STAGING_DIR=""
 RW_DMG_PATH=""
@@ -83,6 +85,7 @@ PY
 command -v hdiutil >/dev/null 2>&1 || fail "hdiutil not found; package-dmg.sh requires macOS hdiutil"
 command -v python3 >/dev/null 2>&1 || fail "python3 not found; package-dmg.sh requires python3 to prepare the DMG background"
 [[ -d "$APP_DIR" ]] || fail "app bundle missing: $APP_DIR"
+[[ -s "$DMG_ICON_PATH" ]] || fail "DMG icon missing: $DMG_ICON_PATH"
 
 mkdir -p "$(dirname "$DMG_PATH")"
 detach_existing_dmg_mounts "$DMG_PATH"
@@ -96,7 +99,7 @@ BACKGROUND_OUTPUT="$BACKGROUND_DIR/$BACKGROUND_NAME"
 mkdir -p "$BACKGROUND_DIR"
 
 cp -R "$APP_DIR" "$DMG_ROOT/Stacio.app"
-ln -s /Applications "$DMG_ROOT/Applications"
+ln -s /Applications "$DMG_ROOT/$APPLICATIONS_NAME"
 
 if [[ -n "$CUSTOM_BACKGROUND_PATH" ]]; then
   [[ -f "$CUSTOM_BACKGROUND_PATH" ]] || fail "custom DMG background missing: $CUSTOM_BACKGROUND_PATH"
@@ -148,7 +151,7 @@ caption_font = font(14)
 
 draw.rounded_rectangle((24, 24, width - 24, height - 24), radius=28, fill=(255, 255, 255), outline=(220, 226, 235), width=2)
 title = "Stacio"
-instruction = "拖动 Stacio.app 到 Applications 完成安装"
+instruction = "拖动 Stacio.app 到「应用程序」完成安装"
 title_box = draw.textbbox((0, 0), title, font=title_font)
 instruction_box = draw.textbbox((0, 0), instruction, font=body_font)
 draw.text(((width - (title_box[2] - title_box[0])) / 2, 42), title, font=title_font, fill=(30, 42, 58))
@@ -200,7 +203,7 @@ if [[ "$SKIP_FINDER_LAYOUT" == "1" || "$SKIP_FINDER_LAYOUT" == "true" ]]; then
     fail "STACIO_DMG_SKIP_FINDER_LAYOUT is CI/test-only; set STACIO_DMG_ALLOW_UNBRANDED_ARTIFACT=1 to explicitly allow an unbranded DMG"
   fi
   printf 'SKIP Finder DMG layout by STACIO_DMG_SKIP_FINDER_LAYOUT=%s\n' "$SKIP_FINDER_LAYOUT"
-elif ! osascript - "$VOLUME_NAME" "$MOUNT_DIR" "$WINDOW_WIDTH" "$WINDOW_HEIGHT" "$ICON_SIZE" "$APP_ICON_X" "$APP_ICON_Y" "$APPLICATIONS_ICON_X" "$APPLICATIONS_ICON_Y" "$BACKGROUND_NAME" <<'OSA' >/dev/null; then
+elif ! osascript - "$VOLUME_NAME" "$MOUNT_DIR" "$WINDOW_WIDTH" "$WINDOW_HEIGHT" "$ICON_SIZE" "$APP_ICON_X" "$APP_ICON_Y" "$APPLICATIONS_ICON_X" "$APPLICATIONS_ICON_Y" "$BACKGROUND_NAME" "$APPLICATIONS_NAME" <<'OSA' >/dev/null; then
 on run argv
   set volumeName to item 1 of argv
   set mountPath to item 2 of argv
@@ -212,15 +215,16 @@ on run argv
   set applicationsIconX to (item 8 of argv) as integer
   set applicationsIconY to (item 9 of argv) as integer
   set backgroundName to item 10 of argv
-  set targetFolder to POSIX file mountPath as alias
-  set backgroundPath to POSIX file (mountPath & "/.background/" & backgroundName) as alias
+  set applicationsName to item 11 of argv
+  -- An alias can resolve to an older volume that has the same display name.
+  set targetFolder to POSIX file mountPath
+  set backgroundPath to POSIX file (mountPath & "/.background/" & backgroundName)
   set rightBound to 100 + windowWidth
   set bottomBound to 100 + windowHeight
 
   tell application "Finder"
-    open targetFolder
+    set containerWindow to make new Finder window to targetFolder
     delay 0.5
-    set containerWindow to front Finder window
     set current view of containerWindow to icon view
     set toolbar visible of containerWindow to false
     set statusbar visible of containerWindow to false
@@ -230,7 +234,7 @@ on run argv
     set icon size of theViewOptions to iconSize
     set background picture of theViewOptions to backgroundPath
     set position of item "Stacio.app" of containerWindow to {appIconX, appIconY}
-    set position of item "Applications" of containerWindow to {applicationsIconX, applicationsIconY}
+    set position of item applicationsName of containerWindow to {applicationsIconX, applicationsIconY}
     update targetFolder without registering applications
     delay 1
     close containerWindow
@@ -241,6 +245,9 @@ OSA
 fi
 
 if [[ "$SKIP_FINDER_LAYOUT" != "1" && "$SKIP_FINDER_LAYOUT" != "true" ]]; then
+  # hdiutil create -srcfolder can omit .VolumeIcon.icns, so set it on the mounted image.
+  cp "$DMG_ICON_PATH" "$MOUNT_DIR/.VolumeIcon.icns"
+  SetFile -a C "$MOUNT_DIR" || fail "failed to set mounted volume icon"
   SetFile -a V "$MOUNT_DIR/.background" 2>/dev/null || true
   for _ in {1..10}; do
     sync
@@ -258,5 +265,21 @@ hdiutil convert "$RW_DMG_PATH" \
   -o "$DMG_PATH"
 
 hdiutil verify "$DMG_PATH"
+
+# The outer file's Finder icon is separate, stored in macOS file metadata.
+if [[ "$SKIP_FINDER_LAYOUT" != "1" && "$SKIP_FINDER_LAYOUT" != "true" ]]; then
+  dmg_file="$(cd "$(dirname "$DMG_PATH")" && pwd)/$(basename "$DMG_PATH")"
+  if ! osascript - "$DMG_ICON_PATH" "$dmg_file" <<'OSA' >/dev/null; then
+use framework "AppKit"
+on run argv
+  set iconImage to current application's NSImage's alloc()'s initWithContentsOfFile:(item 1 of argv)
+  if iconImage is missing value then error "unable to load DMG icon"
+  set workspace to current application's NSWorkspace's sharedWorkspace()
+  if not (workspace's setIcon:iconImage forFile:(item 2 of argv) options:0) then error "unable to set DMG file icon"
+end run
+OSA
+    fail "failed to set DMG file icon"
+  fi
+fi
 
 printf 'Packaged %s\n' "$DMG_PATH"

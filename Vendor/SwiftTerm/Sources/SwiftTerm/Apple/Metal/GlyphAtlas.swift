@@ -61,7 +61,9 @@ final class GlyphAtlas {
     private let maxSize: Int
     private(set) var size: Int
     private(set) var texture: MTLTexture
-    private var data: [UInt8]
+    // Only rows that have received glyphs need a CPU shadow. Keep the Metal
+    // texture dimensions, glyph coordinates and sampling behavior unchanged.
+    private var data: [UInt8] = []
     private var nextX = 0
     private var nextY = 0
     private var rowHeight = 0
@@ -117,7 +119,6 @@ final class GlyphAtlas {
             return nil
         }
         self.texture = texture
-        self.data = Array(repeating: UInt8(0), count: self.size * self.size * bytesPerPixel)
     }
 
     func ensureRegion(width: Int, height: Int) -> AtlasRegion? {
@@ -180,6 +181,13 @@ final class GlyphAtlas {
         let paddedBottom = min(size, region.y + height + padding)
         let paddedWidth = paddedRight - paddedX
         let paddedHeight = paddedBottom - paddedY
+        if paddedBottom * atlasStride > data.count {
+            let oldRows = data.count / atlasStride
+            let rows = min(size, max(64, paddedBottom, oldRows * 2))
+            var expanded = [UInt8](repeating: 0, count: rows * atlasStride)
+            expanded[..<data.count] = data[...]
+            data = expanded
+        }
 
         // 1) Bulk-copy the content rows. This is the hot path for color
         //    glyphs and matches the pre-padding behavior.
@@ -290,11 +298,11 @@ final class GlyphAtlas {
             return
         }
         Self.log.info("glyph atlas (\(self.format.label, privacy: .public)) grow: \(self.size) -> \(newSize)")
-        let newData = Array(repeating: UInt8(0), count: newSize * newSize * bytesPerPixel)
-        var updatedData = newData
         let oldStride = size * bytesPerPixel
         let newStride = newSize * bytesPerPixel
-        for row in 0..<size {
+        let rows = data.count / oldStride
+        var updatedData = [UInt8](repeating: 0, count: rows * newStride)
+        for row in 0..<rows {
             let srcOffset = row * oldStride
             let dstOffset = row * newStride
             updatedData[dstOffset..<dstOffset + oldStride] = data[srcOffset..<srcOffset + oldStride]
@@ -306,24 +314,26 @@ final class GlyphAtlas {
         // later, genuinely-new overflow episode is logged once more.
         loggedFrozenMiss = false
         loggedResetOverflow = false
-        data.withUnsafeBytes { raw in
-            texture.replace(region: MTLRegionMake2D(0, 0, size, size),
-                            mipmapLevel: 0,
-                            withBytes: raw.baseAddress!,
-                            bytesPerRow: size * bytesPerPixel)
-        }
+        uploadShadow()
     }
 
     private func reset() {
         nextX = 0
         nextY = 0
         rowHeight = 0
-        data = Array(repeating: UInt8(0), count: size * size * bytesPerPixel)
+        data = [UInt8](repeating: 0, count: data.count)
+        uploadShadow()
+    }
+
+    private func uploadShadow() {
+        guard !data.isEmpty else { return }
+        let stride = size * bytesPerPixel
+        let rows = data.count / stride
         data.withUnsafeBytes { raw in
-            texture.replace(region: MTLRegionMake2D(0, 0, size, size),
+            texture.replace(region: MTLRegionMake2D(0, 0, size, rows),
                             mipmapLevel: 0,
                             withBytes: raw.baseAddress!,
-                            bytesPerRow: size * bytesPerPixel)
+                            bytesPerRow: stride)
         }
     }
 

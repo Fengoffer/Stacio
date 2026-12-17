@@ -365,7 +365,61 @@ open class Terminal {
     var applicationKeypad : Bool = false
     
     // Whether the terminal is operating in application cursor mode
-    public var applicationCursor : Bool = false
+    public var applicationCursor : Bool = false {
+        didSet {
+            if !applicationCursor || !oldValue { normalScreen = .idle }
+        }
+    }
+
+    // Presentation hint only. Never change terminal modes or input based on this.
+    private enum NormalScreen {
+        case idle, applicationRegion
+        case cleared, drawingRow, measuringWidth
+        case editing, erasedStatus
+    }
+    private var normalScreen: NormalScreen = .idle
+
+    /// Whether an application is addressing the live screen as a grid. Some
+    /// editors use the normal buffer even when the terminal has scrollback.
+    public var isFullScreenApplication: Bool {
+        if isCurrentBufferAlternate { return true }
+        switch normalScreen {
+        case .applicationRegion, .editing, .erasedStatus: return true
+        default: return false
+        }
+    }
+
+    // Without DECCKM or an alternate buffer (e.g. TERM=ansi), require a clear
+    // followed by either drawing a footer and returning above it, or measuring
+    // a glyph on another row and restoring its position. A shell prompt, a
+    // standalone cursor report or a cursor move alone must not switch modes.
+    private func observeScreenPosition(col: Int, row: Int) {
+        guard normalScreen != .idle, normalScreen != .applicationRegion,
+              !isCurrentBufferAlternate, !originMode else { return }
+        let status = row == rows - 1 && col == 0
+        let atStatus = buffer.y == rows - 1 && buffer.x == 0
+        switch normalScreen {
+        case .cleared:
+            if row > 0 && row < rows && col == 0 && buffer.x == 0 && buffer.y == 0 {
+                normalScreen = .drawingRow
+            } else if row != 0 || col != 0 {
+                normalScreen = .idle
+            }
+        case .drawingRow:
+            normalScreen = buffer.y == rows - 1 && buffer.x > 0 && row < rows - 1 ? .editing : .idle
+        case .measuringWidth:
+            normalScreen = row == buffer.y && col == 0 ? .editing : .idle
+        case .editing:
+            // Repeatedly parking on the last row without an intervening
+            // erase hands the screen back to the shell.
+            normalScreen = status && atStatus ? .idle : .editing
+        case .erasedStatus:
+            // The editor can clear the footer and reposition before sending
+            // its command prompt in a later read.
+            normalScreen = .editing
+        default: break
+        }
+    }
 
     private struct KeyboardModeState {
         var flags: KittyKeyboardFlags = []
@@ -384,7 +438,8 @@ open class Terminal {
     // You can ignore most of the defaults set here, the function
     // reset() will do that again
     var sendFocus: Bool = false
-    var cursorHidden : Bool = false
+    /// The application requested a hidden cursor (DECTCEM), independent of blink phase.
+    public private(set) var cursorHidden: Bool = false
     
     /// Controls the origin mode (DECOM), when set, the screen is limited to the top and bottom margins
     var originMode: Bool = false
@@ -824,6 +879,7 @@ open class Terminal {
             return
         }
         contentObserver?.terminalWillDiscardScreen(self)
+        normalScreen = .idle
         altBuffer.x = normalBuffer.x
         altBuffer.y = normalBuffer.y
         
@@ -1089,6 +1145,41 @@ open class Terminal {
     public func registerOscHandler (code: Int, handler: @escaping (ArraySlice<UInt8>) -> ())
     {
         parser.oscHandlers [code] = handler
+    }
+
+    /// Rewinds an input line after the embedder has removed a confirmed hidden
+    /// command echo. Soft-wrapped rows belong to the same logical input line.
+    /// This does not interpret or feed new escape sequences into the parser.
+    public func rewindWrappedInputLine() {
+        guard !isCurrentBufferAlternate, buffer.scrollTop == 0, buffer.scrollBottom == rows - 1 else { return }
+        let current = buffer.yBase + buffer.y
+        var start = current
+        while start > 0 && buffer.lines[start].isWrapped { start -= 1 }
+        guard (start...current).allSatisfy({ buffer.lines[$0].images == nil }) else { return }
+        for row in start...current {
+            buffer.lines[row].clear(with: CharData.Null.attribute)
+            buffer.lines[row].isWrapped = false
+        }
+        let restoredBase = max(0, start - rows + 1)
+        if restoredBase < buffer.yBase,
+           start < buffer.yBase || (start < current && buffer.y == rows - 1) {
+            let followedOutput = buffer.yDisp == buffer.yBase
+            // Pull preceding history back into the viewport as the removed
+            // wraps disappear; a shorter replacement must not leave a blank
+            // row or move otherwise visible output into scrollback.
+            buffer.yBase = restoredBase
+            buffer.yDisp = followedOutput ? buffer.yBase : min(buffer.yDisp, buffer.yBase)
+            // The old wrapping may have scrolled the input into history. Drop
+            // only unused trailing rows when restoring its original viewport.
+            while buffer.lines.count > buffer.yBase + rows,
+                  buffer.lines[buffer.lines.count - 1].getTrimmedLength() == 0 {
+                buffer.lines.pop()
+            }
+            tdel?.scrolled(source: self, yDisp: buffer.yDisp)
+        }
+        buffer.x = 0
+        buffer.y = start - buffer.yBase
+        updateRange(startLine: 0, endLine: rows - 1)
     }
     
     func cmdSet8BitControls ()
@@ -2287,7 +2378,10 @@ open class Terminal {
     //
     func cmdCursorPosition (_ pars: [Int], _ collect: cstring)
     {
-        setCursor (col: pars.count >= 2 ? (max (1, pars [1])-1) : 0, row: pars.count >= 1 ? (max (1, pars [0]) - 1) : 0)
+        let col = pars.count >= 2 ? max(1, pars[1]) - 1 : 0
+        let row = pars.count >= 1 ? max(1, pars[0]) - 1 : 0
+        observeScreenPosition(col: col, row: row)
+        setCursor(col: col, row: row)
     }
     
     func setCursor (col: Int, row: Int)
@@ -2389,6 +2483,9 @@ open class Terminal {
     func cmdEraseInLine (_ pars: [Int], _ collect: cstring)
     {
         let p = pars.count == 0 ? 0 : pars [0]
+        if normalScreen == .editing, buffer.y == rows - 1, buffer.x == 0, p == 0 || p == 2 {
+            normalScreen = .erasedStatus
+        }
         
         switch p {
         case 0:
@@ -2418,6 +2515,9 @@ open class Terminal {
     func cmdEraseInDisplay (_ pars: [Int], _ collect: cstring)
     {
         let p = pars.count == 0 ? 0 : pars [0]
+        if !isFullScreenApplication, rows > 1, p == 2 || (p == 0 && buffer.x == 0 && buffer.y == 0) {
+            normalScreen = .cleared
+        }
         if let observer = contentObserver, (0...2).contains(p) {
             // ED0/ED1 may discard complete rows without scrolling. Do not
             // checkpoint a prompt on every keystroke when a shell merely clears
@@ -3254,6 +3354,9 @@ open class Terminal {
         if top < bottom {
             buffer.scrollBottom = bottom
             buffer.scrollTop = top
+            if applicationCursor && !isCurrentBufferAlternate && pars.count > 1 {
+                normalScreen = .applicationRegion
+            }
         }
         setCursor(col: 0, row: 0)
     }
@@ -3590,6 +3693,9 @@ open class Terminal {
                 sendResponse (cc.CSI, "0n")
             case 6:
                 // cursor position
+                if normalScreen == .drawingRow, buffer.y > 0, (1...2).contains(buffer.x) {
+                    normalScreen = .measuringWidth
+                }
                 let y = max (1, buffer.y + 1 - (originMode ? buffer.scrollTop : 0))
                 
                 // Need the max, because the cursor could be before the leftMargin
@@ -5329,6 +5435,9 @@ open class Terminal {
     public func scroll (isWrapped: Bool = false)
     {
         let buffer = self.buffer
+        if normalScreen != .applicationRegion && buffer.scrollTop == 0 && buffer.scrollBottom == rows - 1 {
+            normalScreen = .idle
+        }
         let lines = buffer.lines
         let scrollTop = buffer.scrollTop
         let scrollBottom = buffer.scrollBottom

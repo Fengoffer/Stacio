@@ -136,7 +136,7 @@ final class AddAIProviderSheetController: NSViewController,
     private let modelSearchField = NSSearchField()
     private let modelTableView = NSTableView()
     private let modelEmptyStateLabel = NSTextField(wrappingLabelWithString: "")
-    private let statusLabel = NSTextField(labelWithString: "")
+    private let statusLabel = AIProviderDiagnostics.makeStatusLabel(maximumLines: 2)
     private let manualModelField = NSTextField()
     private let addManualModelButton = NSButton()
     private let manualModelRow = NSStackView()
@@ -434,8 +434,6 @@ final class AddAIProviderSheetController: NSViewController,
 
         statusLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         statusLabel.textColor = StacioDesignSystem.theme.secondaryTextColor
-        statusLabel.maximumNumberOfLines = 2
-        statusLabel.lineBreakMode = .byWordWrapping
         statusLabel.setAccessibilityIdentifier("Stacio.Settings.addAIProvider.status")
 
         cancelButton.title = L10n.Settings.addAIProviderCancel
@@ -504,6 +502,7 @@ final class AddAIProviderSheetController: NSViewController,
     }
 
     private func render() {
+        defer { statusLabel.toolTip = statusLabel.stringValue }
         displayNameField.stringValue = draft.displayName
         baseURLField.stringValue = draft.baseURL
         apiKeyField.stringValue = draft.apiKey
@@ -699,6 +698,7 @@ final class AddAIProviderSheetController: NSViewController,
         }
         statusLabel.textColor = StacioDesignSystem.theme.secondaryTextColor
         statusLabel.stringValue = L10n.Settings.addAIProviderReady
+        statusLabel.toolTip = nil
     }
 
     private func applyCatalogEntry(_ descriptor: NativeRuntimeCatalogEntry?) {
@@ -840,15 +840,8 @@ final class AddAIProviderSheetController: NSViewController,
                             provider,
                             apiKeyUpdate: credentialUpdate
                         )
-                        let key: String?
-                        if descriptor.requiresCredential {
-                            key = try coordinator.value.readAPIKey(for: provider.id)
-                            guard key?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
-                                throw AIProviderSheetValidationError.credentialNotPersisted
-                            }
-                        } else {
-                            key = nil
-                        }
+                        // The draft is already on disk. It must be eligible for
+                        // cleanup even when the following credential read fails.
                         registry.insert(
                             AddAIProviderStagedRecord(
                                 providerID: provider.id,
@@ -856,6 +849,16 @@ final class AddAIProviderSheetController: NSViewController,
                             ),
                             owner: owner
                         )
+                        let key: String?
+                        if descriptor.requiresCredential {
+                            key = try coordinator.value.readAPIKey(for: provider.id)?
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard key == typedAPIKey else {
+                                throw AIProviderSheetValidationError.credentialNotPersisted
+                            }
+                        } else {
+                            key = nil
+                        }
                         guard gate.isCurrent(owner) else {
                             try cleanupAddAIProviderStaging(
                                 owner: owner,
@@ -1014,8 +1017,9 @@ final class AddAIProviderSheetController: NSViewController,
             draft.defaultModelID = nil
         }
         statusLabel.textColor = StacioDesignSystem.theme.dangerColor
-        statusLabel.stringValue = L10n.Settings.addAIProviderFetchFailedPrefix
-            + redactedMessage(for: error, apiKey: apiKey)
+        statusLabel.stringValue = AIProviderDiagnostics.authenticationFailure(
+            for: error, apiKey: apiKey, resource: "模型目录"
+        ) ?? (L10n.Settings.addAIProviderFetchFailedPrefix + redactedMessage(for: error, apiKey: apiKey))
     }
 
     @objc private func addManualModelPressed(_ sender: NSButton) {
@@ -1389,10 +1393,18 @@ extension AddAIProviderSheetController {
     }
 }
 
-private enum AIProviderSheetValidationError: Error {
-    case invalidDraft
+private enum AIProviderSheetValidationError: LocalizedError {
     case credentialNotPersisted
     case requestCancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .credentialNotPersisted:
+            return "无法确认已保存的 API Key 与输入一致，未发送请求。请重新保存后重试。"
+        case .requestCancelled:
+            return "已取消获取模型。"
+        }
+    }
 }
 
 private struct AddAIProviderStagedRecord: Sendable {

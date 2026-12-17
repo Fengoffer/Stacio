@@ -82,7 +82,7 @@ enum StacioVNCAdapter {
             if argument == "--max-fps" {
                 let valueIndex = index + 1
                 guard valueIndex < arguments.count, let value = Int(arguments[valueIndex]) else { return nil }
-                maxFps = max(1, min(60, value))
+                maxFps = VNCAdaptiveQualityState.limitFPS(value)
                 index += 2
                 continue
             }
@@ -113,7 +113,9 @@ enum StacioVNCAdapter {
 // MARK: - stdin 非阻塞行读取
 
 private final class StdinLineReader {
-    private static let maximumLineBytes = 2 * 1024 * 1024
+    // A control byte may take six bytes as a JSON Unicode escape. Keep room
+    // for the envelope and enforce the decoded limit in handleClipboardEvent.
+    private static let maximumLineBytes = 6 * VNCSession.maximumClipboardBytes + 1024
     private let queue = DispatchQueue(label: "stacio.vnc.stdin")
     private var source: DispatchSourceRead?
     private var buffer = Data()
@@ -406,7 +408,7 @@ private final class VNCSession {
     private static let maximumDesktopDimension = 8_192
     private static let maximumFramebufferRectangles = 8_192
     private static let maximumRectangleBytes = 64 * 1024 * 1024
-    private static let maximumClipboardBytes = 1_048_576
+    fileprivate static let maximumClipboardBytes = 1_048_576
     private static let maximumExtendedClipboardWireBytes = maximumClipboardBytes + 65_536
 
     private let options: StacioVNCAdapter.LaunchOptions
@@ -640,6 +642,8 @@ private final class VNCSession {
     // MARK: - 帧循环
 
     private func runFrameLoop() throws {
+        let frameQueue = kqueue()
+        defer { if frameQueue >= 0 { Darwin.close(frameQueue) } }
         rttMonitor.start { [weak self] rttMs, mode in
             guard let self else { return }
             StacioVNCAdapter.emit([
@@ -658,7 +662,7 @@ private final class VNCSession {
                 now: ProcessInfo.processInfo.systemUptime,
                 maxFPS: stateBeforePoll.maxFps
             )
-            if try processServerMessages(timeoutMicroseconds: pollTimeoutMicroseconds) {
+            if try processServerMessages(frameQueue: frameQueue, timeoutMicroseconds: pollTimeoutMicroseconds) {
                 framebufferRequestOutstanding = false
             }
 
@@ -678,7 +682,23 @@ private final class VNCSession {
     }
 
     @discardableResult
-    private func processServerMessages(timeoutMicroseconds: Int) throws -> Bool {
+    private func processServerMessages(frameQueue: Int32, timeoutMicroseconds: Int) throws -> Bool {
+        // select() may coalesce a short deadline by half a frame. Use a one-shot
+        // timer only while a new request is due; an idle server stays on select.
+        if frameQueue >= 0, !framebufferRequestOutstanding, timeoutMicroseconds > 0 {
+            let changes = [
+                kevent64_s(ident: UInt64(socketDescriptor), filter: Int16(EVFILT_READ), flags: UInt16(EV_ADD),
+                           fflags: 0, data: 0, udata: 0, ext: (0, 0)),
+                kevent64_s(ident: 1, filter: Int16(EVFILT_TIMER), flags: UInt16(EV_ADD | EV_ONESHOT),
+                           fflags: UInt32(NOTE_USECONDS | NOTE_CRITICAL), data: Int64(timeoutMicroseconds),
+                           udata: 0, ext: (0, 0))
+            ]
+            var event = kevent64_s()
+            let count = kevent64(frameQueue, changes, Int32(changes.count), &event, 1, 0, nil)
+            if count == 1 && event.flags & UInt16(EV_ERROR) == 0 {
+                return event.filter == Int16(EVFILT_READ) ? try readAndDispatchMessage() : false
+            }
+        }
         // 处理当前可读的服务端消息；超时与下一次帧请求截止时间对齐。
         var readSet = fd_set()
         StacioVNCAdapter.fdSet(socketDescriptor, set: &readSet)
@@ -1633,6 +1653,11 @@ private final class VNCSession {
             handleResizeRequest(json)
         case "quality":
             handleQualityEvent(json)
+        case "display_refresh":
+            guard let fps = json["fps"] as? Int else { return }
+            stateLock.lock()
+            adaptiveQualityState.setDisplayRefreshRate(fps)
+            stateLock.unlock()
         case "close":
             stateLock.lock()
             shouldStop = true

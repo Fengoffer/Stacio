@@ -16,9 +16,16 @@ SDK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SDK)
 
 
-def thin(cpu=0x100000C, file_type=6, minimum="14.0", sdk="27.0"):
-    header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, file_type, 1, 24, 0, 0)
-    return header + struct.pack("<6I", 0x32, 24, 1, SDK.version_number(minimum), SDK.version_number(sdk), 0)
+def thin(cpu=0x100000C, file_type=6, minimum="14.0", sdk="27.0", *, symtab=True, padding=0):
+    version = struct.pack("<6I", 0x32, 24, 1, SDK.version_number(minimum), SDK.version_number(sdk), 0)
+    count = 2 if symtab else 1
+    header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, file_type, count, count * 24, 0, 0)
+    if not symtab:
+        return header + version
+    # Each slice has its own LC_SYMTAB and a one-byte, empty string pool.
+    symbol_offset = len(header) + len(version) + 24
+    symbols = struct.pack("<6I", 2, 24, symbol_offset, 0, symbol_offset + padding, 1)
+    return header + version + symbols + bytes(padding + 1)
 
 
 def universal(arm64, x86_64):
@@ -67,6 +74,12 @@ class DeploymentTests(unittest.TestCase):
         for data in (b"#!/bin/sh\n", thin(file_type=1)):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 self.check(data)
+
+    def test_requires_an_aligned_symbol_table_in_every_slice(self):
+        with self.assertRaisesRegex(ValueError, "missing LC_SYMTAB"):
+            self.check(thin(symtab=False))
+        with self.assertRaisesRegex(ValueError, "misaligned LINKEDIT"):
+            self.check(universal(thin(), thin(cpu=0x1000007, padding=1)))
 
     def test_main_sdk_guard_still_requires_executable_and_selected_sdk(self):
         self.binary.write_bytes(thin())

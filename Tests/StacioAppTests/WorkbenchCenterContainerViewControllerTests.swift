@@ -4,6 +4,27 @@ import XCTest
 
 @MainActor
 final class WorkbenchCenterContainerViewControllerTests: XCTestCase {
+    func testZeroSizeWorkspaceCanBeMeasuredBeforeSplitReceivesWindowFrame() throws {
+        let workspace = WorkspaceViewController(autoStartTerminalProcesses: false)
+        let controller = WorkbenchCenterContainerViewController(
+            workspaceViewController: workspace,
+            presentationStore: RecordingRemoteEditorPresentationStore()
+        )
+        _ = controller.view
+
+        XCTAssertEqual(workspace.view.frame.width, 0)
+        XCTAssertFalse(workspace.view.translatesAutoresizingMaskIntoConstraints)
+        let fittingSize = controller.view.fittingSize
+        XCTAssertTrue(fittingSize.width.isFinite)
+        XCTAssertGreaterThanOrEqual(fittingSize.width, 0)
+        XCTAssertTrue(fittingSize.height.isFinite)
+
+        for width: CGFloat in [1_400, 760, 1_200] {
+            resize(controller, to: width)
+            XCTAssertEqual(workspace.view.frame.width, width, accuracy: 1)
+        }
+    }
+
     func testRootContainsWorkspaceAndHiddenEditorSidecarInThatOrder() throws {
         let workspace = PlainCenterChildViewController()
         let controller = WorkbenchCenterContainerViewController(

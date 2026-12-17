@@ -113,6 +113,15 @@ public struct Attribute: Equatable, Hashable {
     public private(set) var underlineStyle: UnderlineStyle = .none
     /// Optional underline color
     public private(set) var underlineColor: Color? = nil
+
+    /// Returns display colors without changing the character's other attributes.
+    public func withColors(foreground: Color, background: Color, addingStyle: CharacterStyle = .none) -> Attribute {
+        var result = self
+        result.fg = foreground
+        result.bg = background
+        result.style.formUnion(addingStyle)
+        return result
+    }
     
     public static func ==(lhs: Attribute, rhs: Attribute) -> Bool
     {

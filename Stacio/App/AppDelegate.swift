@@ -174,6 +174,10 @@ public struct SparkleUpdatePromptInfo: Equatable {
         self.packageSize = packageSize
     }
 
+    func matchesRelease(_ other: SparkleUpdatePromptInfo) -> Bool {
+        version == other.version && build == other.build
+    }
+
     public func isNewerThanCurrentVersion(_ currentVersion: String, build currentBuild: String) -> Bool {
         let update = UpdateInfo(
             version: version,
@@ -246,6 +250,27 @@ public final class SparkleUpdateSuppressionStore {
         defaults.removeObject(forKey: Self.defaultsKey)
     }
 
+    // Sparkle 2.9.4's SPUSkippedUpdate also records a permanent skip when
+    // showUpdateFound cancels a resumed install. Restore only that write
+    // after the cycle, leaving Stacio's own "remind later" decision intact.
+    func restoreAfterCancellingResumedInstall(build: String, majorVersion: String?) -> () -> Void {
+        let skipped: [String: String]
+        if let majorVersion {
+            skipped = ["SUSkippedMajorVersion": majorVersion, "SUSkippedMajorSubreleaseVersion": build]
+        } else {
+            skipped = ["SUSkippedVersion": build]
+        }
+        let previous = skipped.keys.reduce(into: [String: String]()) { values, key in
+            values[key] = defaults.string(forKey: key)
+        }
+        return { [defaults] in
+            guard skipped.allSatisfy({ defaults.string(forKey: $0.key) == $0.value }) else { return }
+            for key in skipped.keys {
+                defaults.set(previous[key], forKey: key)
+            }
+        }
+    }
+
     public func shouldSuppress(
         _ update: SparkleUpdatePromptInfo,
         origin: SparkleUpdateCheckOrigin,
@@ -292,16 +317,18 @@ public final class SparkleUpdateSuppressionStore {
 public enum SparkleUpdateButtonState: Equatable {
     case hidden
     case available(SparkleUpdatePromptInfo)
+    case waitingForCheck(SparkleUpdatePromptInfo)
     case downloading(progress: Double?)
     case extracting(progress: Double?)
     case installing
+    case installationPaused
     case failed(String)
 
     public var isVisible: Bool {
         switch self {
         case .hidden:
             return false
-        case .available, .downloading, .extracting, .installing, .failed:
+        case .available, .waitingForCheck, .downloading, .extracting, .installing, .installationPaused, .failed:
             return true
         }
     }
@@ -312,12 +339,16 @@ public enum SparkleUpdateButtonState: Equatable {
             return ""
         case .available:
             return "更新"
+        case .waitingForCheck:
+            return "正在检查更新…"
         case .downloading(let progress):
             return "正在下载\(Self.percentSuffix(progress))"
         case .extracting(let progress):
             return "正在解压\(Self.percentSuffix(progress))"
         case .installing:
             return "正在安装"
+        case .installationPaused:
+            return "安装已暂停，点击重试"
         case .failed:
             return "更新失败"
         }
@@ -329,12 +360,16 @@ public enum SparkleUpdateButtonState: Equatable {
             return "无可用更新"
         case .available(let info):
             return "发现 Stacio 更新 \(info.version) Build \(info.build)"
+        case .waitingForCheck(let info):
+            return "正在检查 Stacio 更新 \(info.version) Build \(info.build)"
         case .downloading(let progress):
             return "正在下载 Stacio 更新\(Self.percentSuffix(progress))"
         case .extracting(let progress):
             return "正在解压 Stacio 更新\(Self.percentSuffix(progress))"
         case .installing:
             return "正在安装 Stacio 更新"
+        case .installationPaused:
+            return L10n.ProductOps.updateTerminationPaused + L10n.ProductOps.updateTerminationRetry
         case .failed(let message):
             return "Stacio 更新失败：\(message)"
         }
@@ -366,6 +401,11 @@ public protocol SparkleAvailableUpdateNotifying: AnyObject {
 @MainActor
 public protocol SparkleUpdateTerminationProtecting: AnyObject {
     func prepareForApplicationTermination() -> Bool
+    func applicationTerminationWasCancelled()
+}
+
+public extension SparkleUpdateTerminationProtecting {
+    func applicationTerminationWasCancelled() {}
 }
 
 @MainActor
@@ -373,12 +413,6 @@ public protocol SparkleUpdateActionHandling: AnyObject {
     func downloadUpdate(_ update: SparkleUpdatePromptInfo)
     func remindLater(_ update: SparkleUpdatePromptInfo)
     func skip(_ update: SparkleUpdatePromptInfo)
-}
-
-public enum SparkleAvailableUpdateChoice: Equatable {
-    case download
-    case later
-    case skip
 }
 
 private enum SparkleUpdateMessage {
@@ -394,7 +428,6 @@ private enum SparkleUpdateMessage {
 
 @MainActor
 public protocol SparkleUpdateConfirmationPresenting: AnyObject {
-    func chooseAvailableUpdate(_ update: SparkleUpdatePromptInfo) -> SparkleAvailableUpdateChoice
     func confirmInstallAndRelaunch(_ update: SparkleUpdatePromptInfo) -> Bool
     func confirmRetryTerminatingApplication() -> Bool
     func showInstallCompletedWithoutRelaunch()
@@ -403,24 +436,6 @@ public protocol SparkleUpdateConfirmationPresenting: AnyObject {
 @MainActor
 public final class AppKitSparkleUpdateConfirmationPresenter: SparkleUpdateConfirmationPresenting {
     public init() {}
-
-    public func chooseAvailableUpdate(_ update: SparkleUpdatePromptInfo) -> SparkleAvailableUpdateChoice {
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = "发现 Stacio \(update.version) (Build \(update.build))"
-        alert.informativeText = Self.detailsText(update)
-        alert.addButton(withTitle: L10n.ProductOps.updateDownload)
-        alert.addButton(withTitle: L10n.ProductOps.updateLater)
-        alert.addButton(withTitle: L10n.ProductOps.updateSkipVersion)
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            return .download
-        case .alertSecondButtonReturn:
-            return .later
-        default:
-            return .skip
-        }
-    }
 
     public func confirmInstallAndRelaunch(_ update: SparkleUpdatePromptInfo) -> Bool {
         let alert = NSAlert()
@@ -452,19 +467,6 @@ public final class AppKitSparkleUpdateConfirmationPresenter: SparkleUpdateConfir
         alert.informativeText = SparkleUpdateMessage.installedWithoutRelaunchBody
         alert.addButton(withTitle: L10n.Common.ok)
         alert.runModal()
-    }
-
-    private static func detailsText(_ update: SparkleUpdatePromptInfo) -> String {
-        var lines: [String] = []
-        if let packageSize = update.packageSize {
-            let clampedSize = Int64(min(packageSize, UInt64(Int64.max)))
-            lines.append("安装包大小：\(ByteCountFormatter.string(fromByteCount: clampedSize, countStyle: .file))")
-        }
-        let notes = update.releaseNotes.isEmpty
-            ? L10n.ProductOps.updateReleaseNotesUnavailable
-            : update.releaseNotes.stacioPlainReleaseNotesForDisplay()
-        lines.append(notes)
-        return lines.joined(separator: "\n\n")
     }
 }
 
@@ -570,19 +572,30 @@ public final class AppKitInstalledUpdateReleaseNotesPresenter: InstalledUpdateRe
         makeAlert(version: version, releaseNotes: releaseNotes).runModal()
     }
 
-    func makeAlert(version: String, releaseNotes: String) -> NSAlert {
+    func makeAlert(version: String, releaseNotes: String, visibleFrame: NSRect? = nil) -> NSAlert {
+        let screenFrame = visibleFrame ?? NSApp?.keyWindow?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+        let width = screenFrame.map { min(Self.releaseNotesViewportWidth, max(240, $0.width - 80)) }
+            ?? Self.releaseNotesViewportWidth
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "Stacio 已更新到 \(version)"
         alert.informativeText = ""
-        alert.accessoryView = makeReleaseNotesScrollView(
-            releaseNotes.stacioNormalizedReleaseNotesForDisplay()
-        )
+        let scrollView = makeReleaseNotesScrollView(releaseNotes, width: width)
+        alert.accessoryView = scrollView
         alert.addButton(withTitle: L10n.Common.ok)
+        if let screenFrame {
+            // Measure AppKit's title, icon and button row. Only the notes may shrink.
+            alert.layout()
+            let overflow = alert.window.frame.height + 32 - screenFrame.height
+            if overflow > 0 {
+                scrollView.setFrameSize(NSSize(width: width, height: max(48, scrollView.frame.height - overflow)))
+                alert.layout()
+            }
+        }
         return alert
     }
 
-    private func makeReleaseNotesScrollView(_ releaseNotes: String) -> NSScrollView {
+    private func makeReleaseNotesScrollView(_ releaseNotes: String, width: CGFloat) -> NSScrollView {
         let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         let textContainerInset = NSSize(width: 10, height: 10)
         let attributedReleaseNotes = UpdateReleaseNotesRenderer.attributedString(
@@ -592,7 +605,7 @@ public final class AppKitInstalledUpdateReleaseNotesPresenter: InstalledUpdateRe
         )
         let measuredTextHeight = ceil(attributedReleaseNotes.boundingRect(
             with: NSSize(
-                width: Self.releaseNotesViewportWidth - (textContainerInset.width * 2),
+                width: width - (textContainerInset.width * 2),
                 height: .greatestFiniteMagnitude
             ),
             options: [.usesLineFragmentOrigin, .usesFontLeading]
@@ -607,7 +620,7 @@ public final class AppKitInstalledUpdateReleaseNotesPresenter: InstalledUpdateRe
         scrollView.frame = NSRect(
             x: 0,
             y: 0,
-            width: Self.releaseNotesViewportWidth,
+            width: width,
             height: viewportHeight
         )
         scrollView.hasVerticalScroller = true
@@ -697,23 +710,6 @@ extension String {
             plainText = trimmed
         }
         return plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    func stacioPlainReleaseNotesForDisplay() -> String {
-        let plainText = stacioNormalizedReleaseNotesForDisplay()
-        let items = plainText
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard items.count > 1 else {
-            return items.first ?? ""
-        }
-        return items
-            .map { item in
-                let existingMarkers = ["• ", "- ", "* ", "– ", "— "]
-                return existingMarkers.contains(where: { item.hasPrefix($0) }) ? item : "• \(item)"
-            }
-            .joined(separator: "\n")
     }
 
     fileprivate func stacioReleaseNotesWithNormalizedListMarkers() -> String {
@@ -823,6 +819,7 @@ final class StacioSparkleUserDriver: NSObject, SPUUserDriver {
     func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
         guard let controller,
               controller.confirmInstallAndRelaunch() else {
+            controller?.cancelPreparedInstallation()
             reply(.skip)
             return
         }
@@ -879,10 +876,9 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
     private var hasCommittedPendingReleaseNotes = false
     private var manualStatusHandler: ((SparkleManualUpdateCheckState) -> Void)?
     private var latestUpdateInfo: SparkleUpdatePromptInfo?
-    private var preconfirmedDownloadInfo: SparkleUpdatePromptInfo?
-    private var pendingManualDiscoveredUpdate: SparkleUpdatePromptInfo?
     private var pendingInformationOnlyPromptDismissal = false
     private var pendingTerminationRetry: (() -> Void)?
+    private var pendingInstallationCancellation: InstallationCancellation?
     private var lastUpdaterStartError: Error?
 
     public private(set) var buttonState: SparkleUpdateButtonState = .hidden
@@ -960,7 +956,6 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
             }
             return
         }
-        pendingManualDiscoveredUpdate = nil
         pendingInformationOnlyPromptDismissal = false
         manualStatusHandler = statusHandler
         activeUpdateCheck = .manualProbe
@@ -980,55 +975,84 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
     }
 
     public func installAvailableUpdateFromPrompt() {
-        _ = beginInstallAvailableUpdateFromPrompt()
-    }
-
-    @discardableResult
-    private func beginInstallAvailableUpdateFromPrompt() -> Bool {
-        if let retryTerminatingApplication = pendingTerminationRetry {
-            guard confirmationPresenter.confirmRetryTerminatingApplication() else {
-                publish(.failed(L10n.ProductOps.updateTerminationPaused))
-                return false
-            }
-            pendingTerminationRetry = nil
-            activeUpdateCheck = .manualInstall
+        switch buttonState {
+        case .available(let update):
+            downloadUpdate(update)
+        case .installationPaused:
+            guard pendingTerminationRetry != nil,
+                  confirmationPresenter.confirmRetryTerminatingApplication(),
+                  case .installationPaused = buttonState,
+                  let retry = pendingTerminationRetry else { return }
+            // The same Sparkle handler may be needed again if another quit is vetoed.
+            activeUpdateCheck = .manualInstall(requested: nil)
             publish(.installing)
-            retryTerminatingApplication()
-            return true
+            retry()
+        case .waitingForCheck, .downloading, .extracting, .installing:
+            return
+        case .hidden, .failed:
+            beginInstallCheck(requested: nil)
         }
-        guard canBeginUpdateCheck(showErrors: true) else {
-            return false
-        }
-        pendingManualDiscoveredUpdate = nil
-        pendingInformationOnlyPromptDismissal = false
-        activeUpdateCheck = .manualInstall
-        userDriver.resetProgress()
-        publish(.downloading(progress: nil))
-        updater.checkForUpdates()
-        return true
     }
 
     public func downloadUpdate(_ update: SparkleUpdatePromptInfo) {
-        suppressionStore.clearSuppression(for: update)
-        latestUpdateInfo = update
-        preconfirmedDownloadInfo = update
-        if beginInstallAvailableUpdateFromPrompt() == false {
-            preconfirmedDownloadInfo = nil
+        guard activeUpdateCheck == .none, pendingTerminationRetry == nil else { return }
+        if case .waitingForCheck = buttonState { return }
+        if updater.sessionInProgress {
+            // didFindValidUpdate can publish an offer before Sparkle releases its
+            // session. Keep one click bound to the offer, never to the next feed.
+            publish(.waitingForCheck(update))
+            return
         }
+        beginInstallCheck(requested: update)
+    }
+
+    private func beginInstallCheck(requested update: SparkleUpdatePromptInfo?) {
+        guard canBeginUpdateCheck(showErrors: true) else {
+            if update != nil, activeUpdateCheck == .none, lastUpdaterStartError == nil {
+                publish(.failed("当前无法检查更新，请稍后重试。"))
+            }
+            return
+        }
+        if let update {
+            suppressionStore.clearSuppression(for: update)
+            latestUpdateInfo = update
+        }
+        pendingInformationOnlyPromptDismissal = false
+        activeUpdateCheck = .manualInstall(requested: update)
+        userDriver.resetProgress()
+        publish(.downloading(progress: nil))
+        updater.checkForUpdates()
     }
 
     public func remindLater(_ update: SparkleUpdatePromptInfo) {
+        guard canDismissOffer(update) else { return }
+        postponeUpdate(update)
+    }
+
+    // A manual check window can outlive its offer. Its controls must not
+    // replace the selected build, hide progress or release the quit guard.
+    private func canDismissOffer(_ update: SparkleUpdatePromptInfo) -> Bool {
+        switch buttonState {
+        case .available(let offer):
+            return offer.matchesRelease(update)
+        case .hidden:
+            return latestUpdateInfo?.matchesRelease(update) ?? true
+        default:
+            return false
+        }
+    }
+
+    private func postponeUpdate(_ update: SparkleUpdatePromptInfo) {
         suppressionStore.remindLater(
             update,
             until: nowProvider().addingTimeInterval(Self.remindLaterInterval)
         )
-        latestUpdateInfo = update
         publish(.hidden)
     }
 
     public func skip(_ update: SparkleUpdatePromptInfo) {
+        guard canDismissOffer(update) else { return }
         suppressionStore.skip(update)
-        latestUpdateInfo = update
         publish(.hidden)
     }
 
@@ -1046,10 +1070,13 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
     }
 
     public func prepareForApplicationTermination() -> Bool {
+        // Sparkle processes the cancel reply asynchronously. Do not quit into
+        // an installer that hasn't yet been told to stop.
+        guard pendingInstallationCancellation == nil else { return false }
         switch buttonState {
         case .downloading, .extracting:
             return false
-        case .hidden, .available, .installing, .failed:
+        case .hidden, .available, .waitingForCheck, .installing, .installationPaused, .failed:
             return true
         }
     }
@@ -1116,33 +1143,52 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
         _ update: SparkleUpdatePromptInfo,
         stage: SPUUserUpdateStage
     ) -> SPUUserUpdateChoice {
+        // Sparkle also calls the user driver after background and menu probes.
+        // Only a click on the displayed release authorizes a download.
+        guard case let .manualInstall(requested?) = activeUpdateCheck else {
+            return declineUpdate(update, stage: stage)
+        }
+        guard requested.matchesRelease(update) else {
+            // The feed changed between discovery and the click. Offer the new release in the sidebar.
+            activeUpdateCheck = .none
+            let choice = declineUpdate(update, stage: stage)
+            processDiscoveredUpdate(update)
+            return choice
+        }
+        activeUpdateCheck = .manualInstall(requested: nil)
         latestUpdateInfo = update
-        if let pendingManualDiscoveredUpdate,
-           pendingManualDiscoveredUpdate.version == update.version,
-           pendingManualDiscoveredUpdate.build == update.build {
-            self.pendingManualDiscoveredUpdate = nil
-            discardPendingInstalledReleaseNotes(clearCommittedNotes: false)
-            publish(.hidden)
-            return .dismiss
-        }
-        if preconfirmedDownloadInfo == update {
-            preconfirmedDownloadInfo = nil
-            suppressionStore.clearSuppression(for: update)
+        if stage == .installing {
+            // A resumed installation can relaunch immediately without calling showReady.
+            guard confirmInstallAndRelaunch() else {
+                return declineUpdate(update, stage: stage)
+            }
+            publish(.installing)
+        } else {
             publish(.downloading(progress: stage == .downloaded ? 1 : nil))
-            return .install
         }
-        switch confirmationPresenter.chooseAvailableUpdate(update) {
-        case .download:
-            suppressionStore.clearSuppression(for: update)
-            publish(.downloading(progress: stage == .downloaded ? 1 : nil))
-            return .install
-        case .later:
-            remindLater(update)
-            return .dismiss
-        case .skip:
-            skip(update)
-            return .skip
-        }
+        return .install
+    }
+
+    private func declineUpdate(
+        _ update: SparkleUpdatePromptInfo,
+        stage: SPUUserUpdateStage
+    ) -> SPUUserUpdateChoice {
+        defer { discardPendingInstalledReleaseNotes(clearCommittedNotes: false) }
+        guard stage == .installing else { return .dismiss }
+        // At this stage .dismiss keeps installation armed for the next quit.
+        let item = pendingReleaseNotesItem
+        let restore = suppressionStore.restoreAfterCancellingResumedInstall(
+            build: update.build,
+            majorVersion: item?.isMajorUpgrade == true ? item?.minimumAutoupdateVersion : nil
+        )
+        pendingInstallationCancellation = .resumed(restoreSkipPreference: restore)
+        return .skip
+    }
+
+    fileprivate func cancelPreparedInstallation() {
+        // Unlike showUpdateFound, a skip from showReady only cancels this attempt.
+        pendingInstallationCancellation = .prepared
+        discardPendingInstalledReleaseNotes(clearCommittedNotes: false)
     }
 
     fileprivate func confirmInstallAndRelaunch() -> Bool {
@@ -1150,7 +1196,7 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
             return false
         }
         guard confirmationPresenter.confirmInstallAndRelaunch(update) else {
-            remindLater(update)
+            postponeUpdate(update)
             return false
         }
         return true
@@ -1160,20 +1206,16 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
         applicationTerminated: Bool,
         retryTerminatingApplication: @escaping () -> Void
     ) {
-        guard applicationTerminated == false else {
-            pendingTerminationRetry = nil
-            publish(.installing)
-            return
-        }
-        guard confirmationPresenter.confirmRetryTerminatingApplication() else {
-            pendingTerminationRetry = retryTerminatingApplication
-            activeUpdateCheck = .none
-            publish(.failed(L10n.ProductOps.updateTerminationPaused))
-            return
-        }
-        pendingTerminationRetry = nil
+        // Sparkle can send this before it even asks the application to quit.
+        // A running app alone does not mean that termination was cancelled.
+        pendingTerminationRetry = applicationTerminated ? nil : retryTerminatingApplication
+        if !applicationTerminated, case .installationPaused = buttonState { return }
         publish(.installing)
-        retryTerminatingApplication()
+    }
+
+    public func applicationTerminationWasCancelled() {
+        guard case .installing = buttonState else { return }
+        publish(.installationPaused)
     }
 
     fileprivate func discardPendingInstalledReleaseNotes(clearCommittedNotes: Bool = true) {
@@ -1206,10 +1248,8 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
             return
         }
         activeUpdateCheck = .none
-        pendingManualDiscoveredUpdate = nil
         pendingInformationOnlyPromptDismissal = false
         pendingTerminationRetry = nil
-        preconfirmedDownloadInfo = nil
         discardPendingInstalledReleaseNotes(clearCommittedNotes: false)
         let outcome = noUpdateOutcome(from: error)
         switch check {
@@ -1228,12 +1268,16 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
                 handler?(.failed(message))
             }
         case .manualInstall:
-            switch outcome {
-            case .upToDate:
-                publish(.hidden)
-            case .failed(let message):
-                publish(.failed(message))
-            }
+            publishNoUpdateOutcome(outcome)
+        }
+    }
+
+    private func publishNoUpdateOutcome(_ outcome: NoUpdateOutcome) {
+        switch outcome {
+        case .upToDate:
+            publish(.hidden)
+        case .failed(let message):
+            publish(.failed(message))
         }
     }
 
@@ -1278,10 +1322,8 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
 
     fileprivate func handleUpdateInstalledAndRelaunched(_ relaunched: Bool) {
         activeUpdateCheck = .none
-        pendingManualDiscoveredUpdate = nil
         pendingInformationOnlyPromptDismissal = false
         pendingTerminationRetry = nil
-        preconfirmedDownloadInfo = nil
         discardPendingInstalledReleaseNotes(clearCommittedNotes: false)
         if relaunched == false {
             confirmationPresenter.showInstallCompletedWithoutRelaunch()
@@ -1292,7 +1334,6 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
     func handleUpdaterError(_ error: Error) {
         let check = activeUpdateCheck
         activeUpdateCheck = .none
-        pendingManualDiscoveredUpdate = nil
         pendingInformationOnlyPromptDismissal = false
         pendingTerminationRetry = nil
         switch check {
@@ -1310,7 +1351,6 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
             manualStatusHandler = nil
             handler?(.failed(error.localizedDescription))
         case .manualInstall:
-            preconfirmedDownloadInfo = nil
             discardPendingInstalledReleaseNotes()
             publish(.failed(error.localizedDescription))
         }
@@ -1424,7 +1464,6 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
         }
         if check == .manualProbe {
             activeUpdateCheck = .none
-            pendingManualDiscoveredUpdate = promptInfo
             publish(.hidden)
             let handler = manualStatusHandler
             manualStatusHandler = nil
@@ -1442,7 +1481,10 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
             return
         }
         latestUpdateInfo = promptInfo
-        guard check != .manualInstall else {
+        if case .manualInstall(.some) = check {
+            return
+        }
+        if case let .waitingForCheck(requested) = buttonState, requested.matchesRelease(promptInfo) {
             return
         }
         activeUpdateCheck = .none
@@ -1465,10 +1507,8 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
 
     public func updater(_ updater: SPUUpdater, failedToDownloadUpdate item: SUAppcastItem, error: Error) {
         activeUpdateCheck = .none
-        pendingManualDiscoveredUpdate = nil
         pendingInformationOnlyPromptDismissal = false
         pendingTerminationRetry = nil
-        preconfirmedDownloadInfo = nil
         discardPendingInstalledReleaseNotes()
         publish(.failed(error.localizedDescription))
     }
@@ -1491,16 +1531,24 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
     }
 
     private func handleDidFinishUpdateCycle(updateCheck: SPUUpdateCheck, error: Error?) {
+        if case let .resumed(restore) = pendingInstallationCancellation { restore() }
+        pendingInstallationCancellation = nil
+        if case let .waitingForCheck(requested) = buttonState {
+            discardPendingInstalledReleaseNotes(clearCommittedNotes: false)
+            if let error {
+                publishNoUpdateOutcome(noUpdateOutcome(from: error))
+            } else {
+                beginInstallCheck(requested: requested)
+            }
+            return
+        }
         guard let error else {
             if updateCheck == .updateInformation || updateCheck == .updates {
                 activeUpdateCheck = .none
-                pendingManualDiscoveredUpdate = nil
                 pendingInformationOnlyPromptDismissal = false
                 pendingTerminationRetry = nil
                 discardPendingInstalledReleaseNotes(clearCommittedNotes: false)
-                if updateCheck == .updates {
-                    preconfirmedDownloadInfo = nil
-                }
+                if case .installationPaused = buttonState { publish(.hidden) }
             }
             return
         }
@@ -1516,10 +1564,8 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
             }
             if nsError.code == Self.sparkleInstallationCanceledErrorCode {
                 activeUpdateCheck = .none
-                pendingManualDiscoveredUpdate = nil
                 pendingInformationOnlyPromptDismissal = false
                 pendingTerminationRetry = nil
-                preconfirmedDownloadInfo = nil
                 discardPendingInstalledReleaseNotes(clearCommittedNotes: false)
                 publish(.hidden)
                 return
@@ -1549,11 +1595,17 @@ public final class SparkleUpdateController: NSObject, SparkleUpdateButtonControl
         return "0"
     }
 
-    private enum ActiveUpdateCheck {
+    private enum ActiveUpdateCheck: Equatable {
         case none
         case launchProbe
         case manualProbe
-        case manualInstall
+        // Consume the requested release once when Sparkle asks for a download choice.
+        case manualInstall(requested: SparkleUpdatePromptInfo?)
+    }
+
+    private enum InstallationCancellation {
+        case prepared
+        case resumed(restoreSkipPreference: () -> Void)
     }
 
     private enum NoUpdateOutcome {
@@ -1769,6 +1821,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
     }
 
     public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(showDirectoryMountsFromMenu(_:)) {
+            let available = (workbenchWindowController as? WorkbenchWindowController)?.canShowDirectoryMounts == true
+            menuItem.toolTip = available ? nil : "需要当前连接的直连 SSH 会话"
+            return available
+        }
         let capability: WorkspaceCapability?
         switch menuItem.action {
         case #selector(showFilesFromMenu(_:)): capability = .files
@@ -1889,6 +1946,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        SSHDirectoryMountRunner.shared.shutdown()
         StyledTerminalRecording.finishAllAndWait()
         TransferHistoryWriter.shared.ordered(database: nil) {}
         TransferCompletionNotificationPresenter.dismissAllForApplicationTermination()
@@ -2204,8 +2262,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
         if pendingTerminationReplyID != nil {
             return .terminateLater
         }
-        if let updateTerminationProtection = sparkleUpdateChecker as? SparkleUpdateTerminationProtecting,
-           updateTerminationProtection.prepareForApplicationTermination() == false {
+        let updateTerminationProtection = sparkleUpdateChecker as? SparkleUpdateTerminationProtecting
+        if updateTerminationProtection?.prepareForApplicationTermination() == false {
             return .terminateCancel
         }
         let runningTunnelCount = (workbenchWindowController as? RunningTunnelReporting)?.runningTunnelCount ?? 0
@@ -2215,6 +2273,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
                 count: runningTunnelCount,
                 parentWindow: parentWindow
             ) else {
+                updateTerminationProtection?.applicationTerminationWasCancelled()
                 return .terminateCancel
             }
         }
@@ -2232,6 +2291,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
             if shouldTerminate {
                 self.agentBridgeServer?.stop()
                 self.agentBridgeServer = nil
+            } else {
+                updateTerminationProtection?.applicationTerminationWasCancelled()
             }
             self.terminationReply(sender ?? NSApplication.shared, shouldTerminate)
             self.pendingTerminationReplyID = nil
@@ -2335,11 +2396,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
     }
 
     private func showAutomaticallyDiscoveredUpdate(_ update: SparkleUpdatePromptInfo) {
-        // Automatic probes are intentionally quiet. The sidebar update
-        // status bar receives `.available` through onButtonStateChanged and
-        // exposes release notes on hover, so a modal window never interrupts
-        // an active session. The full update window remains available from
-        // the explicit “检查更新” menu action.
+        // The sidebar receives automatic updates through onButtonStateChanged.
+        // Only an explicit menu action opens the manual update window.
     }
 
     public func presentInstalledUpdateReleaseNotesIfNeeded(bundle: Bundle = .main) {
@@ -2511,6 +2569,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
     @objc
     public func showFilesFromMenu(_ sender: Any?) {
         (workbenchWindowController as? WorkbenchWindowController)?.showFilesFromToolbar(sender)
+    }
+
+    @objc
+    public func showDirectoryMountsFromMenu(_ sender: Any?) {
+        (workbenchWindowController as? WorkbenchWindowController)?.showDirectoryMounts()
     }
 
     @objc

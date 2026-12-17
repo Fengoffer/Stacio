@@ -272,6 +272,7 @@ public final class WorkspaceViewController: NSViewController {
     private let terminalSelectionContextDebounceInterval: TimeInterval = 0.08
     private var runtimeIDReattachments: [String: String] = [:]
     private var aiHistoryScopeIDs: [String: String] = [:]
+    private var connectionFingerprintsByPane: [ObjectIdentifier: String] = [:]
     private var savedSessionIDsByPane: [ObjectIdentifier: String] = [:]
     private var remoteOSProbeRuntimeIDs: [ObjectIdentifier: String] = [:]
     private var settingsObserver: NSObjectProtocol?
@@ -294,7 +295,9 @@ public final class WorkspaceViewController: NSViewController {
             updateEmptyState(animated: true)
         }
     }
-    public private(set) var currentTerminalPane: NSViewController?
+    public private(set) var currentTerminalPane: NSViewController? {
+        didSet { tabViewController.activeDesktopPane = currentTerminalPane as? GraphicsSessionPaneViewController }
+    }
     public var onRequestNewSession: (() -> Void)?
     var fileTransferRemoteDeviceOptionsProvider: (() -> [FileTransferRemoteDeviceOption])?
     var onRequestConnectFileTransferRemoteDevice: ((RemoteFilesPaneViewController, String) -> Void)?
@@ -969,6 +972,12 @@ public final class WorkspaceViewController: NSViewController {
         return nil
     }
 
+    public var currentSavedSessionID: String? {
+        syncCurrentTerminalPaneWithFirstResponder()
+        guard let currentTerminalPane else { return nil }
+        return savedSessionIDsByPane[ObjectIdentifier(currentTerminalPane)]
+    }
+
     public var currentSessionProtocol: WorkspaceSessionProtocol {
         syncCurrentTerminalPaneWithFirstResponder()
         return sessionProtocol(for: currentTerminalPane)
@@ -1016,6 +1025,7 @@ public final class WorkspaceViewController: NSViewController {
     public var currentPaneOwnsRemoteSessionContext: Bool {
         syncCurrentTerminalPaneWithFirstResponder()
         return currentTerminalPane is RemoteTerminalPaneViewController
+            || currentTerminalPane is GraphicsSessionPaneViewController
             || currentTerminalPane is RemoteFilesPaneViewController
     }
 
@@ -1263,13 +1273,19 @@ public final class WorkspaceViewController: NSViewController {
         focusCurrentTerminalPane()
     }
 
-    public func setSavedSessionID(_ sessionID: String, runtimeID: String) {
+    public func setSavedSessionID(_ sessionID: String, runtimeID: String, connectionFingerprint: String? = nil) {
         guard let pane = terminalPanes().first(where: { self.runtimeID(for: $0) == runtimeID }) else {
             return
         }
         let normalized = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard normalized.isEmpty == false else { return }
+        connectionFingerprintsByPane[ObjectIdentifier(pane)] = connectionFingerprint
         savedSessionIDsByPane[ObjectIdentifier(pane)] = normalized
+    }
+
+    func hasConnectionFingerprint(_ fingerprint: String, runtimeID: String) -> Bool {
+        guard let pane = agentTerminalTarget(runtimeID: runtimeID) else { return false }
+        return connectionFingerprintsByPane[ObjectIdentifier(pane)] == fingerprint
     }
 
     public func markCurrentWorkspaceSessionGroupRestored(
@@ -1385,6 +1401,7 @@ public final class WorkspaceViewController: NSViewController {
             self.tabDuplicateHandlers.removeAll()
             self.paneTabRestorations.removeAll()
             self.explicitSessionProtocols.removeAll()
+            self.connectionFingerprintsByPane.removeAll()
             self.savedSessionIDsByPane.removeAll()
             self.lastCommandTerminalPane = nil
             for item in self.tabViewController.tabViewItems {
@@ -1468,6 +1485,7 @@ public final class WorkspaceViewController: NSViewController {
         removePanesFromWorkspaces(selectedPanes)
 
         let workspace = TerminalSplitWorkspace(
+            initialContentSize: tabViewController.tabView.contentRect.size,
             baseLabel: title,
             firstPane: selectedPanes[0],
             titleProvider: { [weak self] pane in
@@ -1525,6 +1543,7 @@ public final class WorkspaceViewController: NSViewController {
         }
         removePanesFromWorkspaces(selectedPanes)
         let workspace = TerminalSplitWorkspace(
+            initialContentSize: tabViewController.tabView.contentRect.size,
             baseLabel: title,
             firstPane: selectedPanes[0],
             titleProvider: { [weak self] pane in self?.title(for: pane) ?? pane.title ?? "" },
@@ -1810,7 +1829,13 @@ public final class WorkspaceViewController: NSViewController {
             case .detach:
                 try detachTab(item)
             case .toggleFullscreen:
-                fullscreenToggler.toggleFullScreen(window: view.window)
+                if let desktop = tabWorkspaces[item]?.selectedPane as? GraphicsSessionPaneViewController,
+                   desktop.showsDesktopTools {
+                    if currentTerminalPane !== desktop { select(item, currentPane: desktop) }
+                    desktop.enterDesktopFullScreen()
+                } else {
+                    fullscreenToggler.toggleFullScreen(window: view.window)
+                }
             case .pin:
                 pinTab(item)
             case .saveTerminalOutput:
@@ -2303,6 +2328,7 @@ public final class WorkspaceViewController: NSViewController {
         deviceMetricsAccessoryFactory: (() -> NSViewController?)? = nil
     ) -> NSTabViewItem {
         let workspace = TerminalSplitWorkspace(
+            initialContentSize: tabViewController.tabView.contentRect.size,
             baseLabel: label,
             firstPane: firstPane,
             deviceDashboard: deviceDashboard,
@@ -2634,6 +2660,7 @@ public final class WorkspaceViewController: NSViewController {
         (pane as? BrowserPaneViewController)?.closeBrowserPane()
         paneTabRestorations.removeValue(forKey: ObjectIdentifier(pane))
         explicitSessionProtocols.removeValue(forKey: ObjectIdentifier(pane))
+        connectionFingerprintsByPane.removeValue(forKey: ObjectIdentifier(pane))
         savedSessionIDsByPane.removeValue(forKey: ObjectIdentifier(pane))
         let runtimeAliasesToRemove = runtimeIDReattachments.compactMap { alias, targetRuntimeID in
             alias == paneRuntimeID || targetRuntimeID == paneRuntimeID ? alias : nil
@@ -3866,7 +3893,13 @@ private final class TerminalSplitPaneContainerViewController: NSViewController, 
         headerView.addSubview(accessoryContainer)
 
         let headerHeight = headerView.heightAnchor.constraint(equalToConstant: isHeaderVisible ? 32 : 0)
+        // A split item can briefly collapse to zero while its tab is detached.
+        headerHeight.priority = NSLayoutConstraint.Priority(999)
         headerHeightConstraint = headerHeight
+        // AppKit installs the pane at zero width before assigning its tab frame.
+        // Allow the title gap to yield while the hidden header has no space.
+        let titleEnd = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: accessoryContainer.leadingAnchor, constant: -8)
+        titleEnd.priority = NSLayoutConstraint.Priority(999)
         let constraints = [
             headerView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             headerView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
@@ -3890,7 +3923,7 @@ private final class TerminalSplitPaneContainerViewController: NSViewController, 
 
             titleLabel.leadingAnchor.constraint(equalTo: paneIndexLabel.trailingAnchor, constant: 6),
             titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: accessoryContainer.leadingAnchor, constant: -8),
+            titleEnd,
 
             accessoryContainer.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -8),
             accessoryContainer.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
@@ -4218,6 +4251,68 @@ private final class WorkspaceTabViewController: NSTabViewController, NSMenuDeleg
     var menuProvider: ((Int) -> NSMenu?)?
     var menuActionHandler: ((WorkspaceTabContextAction, Int) throws -> Void)?
     var closeHoveredTabHandler: ((Int) throws -> Void)?
+    weak var activeDesktopPane: GraphicsSessionPaneViewController? {
+        didSet {
+            guard activeDesktopPane !== oldValue else { return }
+            oldValue?.onDesktopToolsChanged = nil
+            oldValue?.exitDesktopFullScreen()
+            activeDesktopPane?.onDesktopToolsChanged = { [weak self] in self?.refreshDesktopTools() }
+            refreshDesktopTools()
+        }
+    }
+
+    private func desktopButton(label: String, title: String, icon: String, identifier: String, action: Selector) -> NSButton {
+        let button = NSButton(title: label, target: self, action: action)
+        button.identifier = NSUserInterfaceItemIdentifier(identifier)
+        button.setAccessibilityLabel(title)
+        button.toolTip = title
+        button.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+        button.imagePosition = .imageLeading
+        button.bezelStyle = .accessoryBarAction
+        button.controlSize = .small
+        button.setButtonType(.momentaryPushIn)
+        button.refusesFirstResponder = true
+        return button
+    }
+
+    private lazy var rdpControls = RDPDesktopTool.allCases.map { item in
+        let button = desktopButton(label: item.label, title: item.title, icon: item.symbol,
+            identifier: "Stacio.RDP.tools.\(item.identifier)", action: #selector(openDesktopTool(_:)))
+        button.tag = item.rawValue
+        return button
+    }
+
+    private lazy var desktopTools: NSStackView = {
+        let fullScreen = desktopButton(label: L10n.WorkspaceTabs.fullscreen, title: "全屏显示远程桌面",
+            icon: "arrow.up.left.and.arrow.down.right", identifier: "Stacio.Graphics.tools.fullScreen",
+            action: #selector(enterDesktopFullScreen))
+        let stack = NSStackView(views: rdpControls + [fullScreen])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 5
+        stack.isHidden = true
+        return stack
+    }()
+
+    private func refreshDesktopTools() {
+        guard isViewLoaded else { return }
+        let showRDP = activeDesktopPane?.showsRDPTools == true
+        for control in rdpControls { control.isHidden = !showRDP }
+        desktopTools.isHidden = activeDesktopPane?.showsDesktopTools != true
+        view.needsLayout = true
+    }
+
+    @objc private func enterDesktopFullScreen() {
+        activeDesktopPane?.enterDesktopFullScreen()
+    }
+
+    @objc private func openDesktopTool(_ sender: NSButton) {
+        guard let tool = RDPDesktopTool(rawValue: sender.tag), let pane = activeDesktopPane,
+              pane.showsRDPTools else { return }
+        pane.onRDPTool?(tool)
+    }
+
     private lazy var addLocalTerminalButton: NSSegmentedControl = {
         let control = NSSegmentedControl(
             labels: ["+"],
@@ -4283,6 +4378,12 @@ private final class WorkspaceTabViewController: NSTabViewController, NSMenuDeleg
         tabView.menu = nil
         StacioDesignSystem.setLayerBackgroundColor(view, color: .windowBackgroundColor)
         view.addSubview(addLocalTerminalButton)
+        view.addSubview(desktopTools)
+        NSLayoutConstraint.activate([
+            desktopTools.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            desktopTools.centerYAnchor.constraint(equalTo: addLocalTerminalButton.centerYAnchor)
+        ])
+        refreshDesktopTools()
         view.addSubview(closeHoveredTabButton)
         installAddButtonConstraintsIfNeeded()
         installCloseButtonConstraintsIfNeeded()
@@ -4499,8 +4600,17 @@ private final class WorkspaceTabViewController: NSTabViewController, NSMenuDeleg
     private func updateTabSegmentWidthsIfNeeded() {
         guard let tabControl = tabSegmentedControl else { return }
 
+        var width = Self.fixedTabSegmentWidth
+        if !desktopTools.isHidden && view.bounds.width > 0 {
+            let compact = view.bounds.width < 550 || CGFloat(tabControl.segmentCount) * width + 286 > view.bounds.width
+            for case let button as NSButton in desktopTools.arrangedSubviews {
+                let position: NSControl.ImagePosition = compact ? .imageOnly : .imageLeading
+                if button.imagePosition != position { button.imagePosition = position }
+            }
+            let available = view.bounds.width - desktopTools.fittingSize.width - Self.addButtonWidth - 42
+            width = max(48, min(width, floor(available / CGFloat(max(1, tabControl.segmentCount)))))
+        }
         for index in 0..<min(tabViewItems.count, tabControl.segmentCount) {
-            let width = Self.fixedTabSegmentWidth
             if abs(tabControl.width(forSegment: index) - width) > 0.5 {
                 tabControl.setWidth(width, forSegment: index)
             }
@@ -4733,12 +4843,14 @@ private final class TerminalSplitWorkspace: NSViewController, StacioEffectiveApp
     private var deviceMetricsAccessoryFactory: (() -> NSViewController?)?
     private weak var selectedPaneReference: NSViewController?
     private var isDeviceDashboardGloballyVisible: Bool
+    private let initialContentSize: NSSize
     private var layoutMode: TerminalSplitLayoutMode = .vertical
     private var gridColumnCount = 0
     private var gridRowCount = 0
     private var paneContainers: [ObjectIdentifier: TerminalSplitPaneContainerViewController] = [:]
 
     init(
+        initialContentSize: NSSize,
         baseLabel: String,
         firstPane: NSViewController,
         deviceDashboard: NSViewController? = nil,
@@ -4748,6 +4860,7 @@ private final class TerminalSplitWorkspace: NSViewController, StacioEffectiveApp
         isDeviceDashboardGloballyVisible: Bool = true,
         kind: TerminalWorkspaceKind = .standard
     ) {
+        self.initialContentSize = initialContentSize
         self.baseLabel = baseLabel
         self.kind = kind
         self.panes = [firstPane]
@@ -4858,7 +4971,9 @@ private final class TerminalSplitWorkspace: NSViewController, StacioEffectiveApp
     }
 
     override func loadView() {
-        let container = NSView()
+        // AppKit lays out the split view while installing the tab, before
+        // the first viewDidLayout. Give it the available tab area immediately.
+        let container = NSView(frame: NSRect(origin: .zero, size: initialContentSize))
 
         splitViewController.splitView.isVertical = true
         addChild(splitViewController)
@@ -5221,6 +5336,17 @@ private final class TerminalSplitWorkspace: NSViewController, StacioEffectiveApp
             width: bounds.width,
             height: max(0, bounds.height - statusBarHeight)
         )
+        // Tab transitions can report zero height before the final frame.
+        // Keep the last usable pane sizes until AppKit supplies real bounds.
+        if terminalBounds.isEmpty {
+            if layoutMode == .grid {
+                layoutGridPanes(in: terminalBounds)
+            } else {
+                gridColumnCount = 0
+                gridRowCount = 0
+            }
+            return
+        }
         switch layoutMode {
         case .single, .vertical, .horizontal:
             splitViewController.view.isHidden = false
@@ -5283,6 +5409,11 @@ private final class TerminalSplitWorkspace: NSViewController, StacioEffectiveApp
             Self.dashboardPreferredWidth,
             availableWidth
         )
+        // Measuring a constrained subtree in a zero-sized dashboard forces
+        // AppKit to break constraints before it can compute its fitting height.
+        if dashboardView.bounds.isEmpty {
+            dashboardView.setFrameSize(NSSize(width: dashboardWidth, height: Self.dashboardMinimumHeight))
+        }
         let fittingHeight = (deviceDashboard as? DeviceMetricsDashboardViewController)?
             .preferredFloatingHeight(width: dashboardWidth)
             ?? dashboardView.fittingSize.height
@@ -5317,6 +5448,7 @@ private final class TerminalSplitWorkspace: NSViewController, StacioEffectiveApp
         gridColumnCount = columns
         gridRowCount = rows
 
+        guard !bounds.isEmpty else { return }
         let cellWidth = bounds.width / CGFloat(columns)
         let cellHeight = bounds.height / CGFloat(rows)
         for (index, pane) in panes.enumerated() {

@@ -85,7 +85,7 @@ public struct StacioMenuBuilder {
                 key: ""
             )
             sourceItem.representedObject = source.type.rawValue
-            sourceItem.image = SessionImportSourceIconCatalog.image(for: source)
+            SessionImportSourceIconCatalog.configure(sourceItem, for: source)
             SessionImportSourceAvailability.configure(
                 sourceItem,
                 for: source,
@@ -217,6 +217,7 @@ public struct StacioMenuBuilder {
             action: #selector(AppDelegate.showFilesFromMenu(_:)),
             shortcut: .showFiles
         ))
+        submenu.addItem(menuItem(title: "SSHFS 目录挂载…", action: #selector(AppDelegate.showDirectoryMountsFromMenu(_:)), key: ""))
         submenu.addItem(menuItem(
             title: L10n.Inspector.browser,
             action: #selector(AppDelegate.showBrowserFromMenu(_:)),

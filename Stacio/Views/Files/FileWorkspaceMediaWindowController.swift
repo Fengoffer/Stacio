@@ -44,8 +44,12 @@ public final class FileWorkspaceMediaViewController: NSViewController, WKNavigat
     private var webView: WKWebView?
     private var scriptMessageHandler: FileWorkspaceMediaScriptMessageHandler?
 
+    private nonisolated let mediaSourceURL: URL
+
     public init(document: FileWorkspaceMediaDocument) {
-        self.document = document
+        let playbackDocument = (try? document.preparedForPlayback()) ?? document
+        self.document = playbackDocument
+        mediaSourceURL = playbackDocument.sourceURL
         super.init(nibName: nil, bundle: nil)
         title = document.fileName
     }
@@ -53,6 +57,10 @@ public final class FileWorkspaceMediaViewController: NSViewController, WKNavigat
     @available(*, unavailable)
     public required init?(coder: NSCoder) {
         nil
+    }
+
+    deinit {
+        RemoteFileOnlineMediaRegistry.shared.unregister(url: mediaSourceURL)
     }
 
     public var htmlForTesting: String {
@@ -453,12 +461,10 @@ public final class FileWorkspaceMediaViewController: NSViewController, WKNavigat
 public final class FileWorkspaceMediaWindowController: NSWindowController, NSWindowDelegate {
     public let mediaViewController: FileWorkspaceMediaViewController
     public var onClose: ((FileWorkspaceMediaWindowController) -> Void)?
-    private nonisolated let mediaSourceURL: URL
     private var didReleaseMediaSource = false
 
     public init(document: FileWorkspaceMediaDocument) {
         mediaViewController = FileWorkspaceMediaViewController(document: document)
-        mediaSourceURL = document.sourceURL
         let isAudio = document.contentKind == .audio
         let initialSize = isAudio ? NSSize(width: 520, height: 156) : NSSize(width: 960, height: 640)
         var styleMask: NSWindow.StyleMask = [.borderless, .closable]
@@ -505,10 +511,6 @@ public final class FileWorkspaceMediaWindowController: NSWindowController, NSWin
         onClose?(self)
     }
 
-    deinit {
-        RemoteFileOnlineMediaRegistry.shared.unregister(url: mediaSourceURL)
-    }
-
     private func applyPreferredAspectRatio(width: CGFloat, height: CGFloat) {
         guard let window,
               mediaViewController.document.contentKind != .audio,
@@ -535,7 +537,7 @@ public final class FileWorkspaceMediaWindowController: NSWindowController, NSWin
     private func releaseMediaSource() {
         guard didReleaseMediaSource == false else { return }
         didReleaseMediaSource = true
-        RemoteFileOnlineMediaRegistry.shared.unregister(url: mediaSourceURL)
+        RemoteFileOnlineMediaRegistry.shared.unregister(url: mediaViewController.document.sourceURL)
     }
 }
 

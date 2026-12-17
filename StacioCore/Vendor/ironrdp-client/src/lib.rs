@@ -12,6 +12,9 @@
 pub mod config;
 pub mod rdp;
 
+#[cfg(feature = "usb")]
+mod usb;
+
 #[cfg(all(windows, feature = "clipboard"))]
 mod clipboard;
 

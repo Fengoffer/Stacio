@@ -42,6 +42,7 @@ public protocol SessionSidebarSettingsCopying {
 
 public enum SessionSidebarContextMenuAction: Equatable {
     case execute
+    case rdpOptions
     case connectAs
     case pingHost
     case rename

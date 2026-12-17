@@ -26,6 +26,68 @@ final class AddAIProviderSheetControllerTests: XCTestCase {
         XCTAssertEqual(fixture.coordinator.apiKeyUpdates, [.replace("secret")])
     }
 
+    func testFailedOrMismatchedCredentialReadBackSkipsNetworkAndCancelCleansUp() throws {
+        for value in [nil, "unexpected-key"] as [String?] {
+            let id = UUID()
+            let fixture = makeFixture(providerID: id)
+            let controller = fixture.controller
+            controller.loadView()
+            controller.setDraft(name: "Demo", baseURL: "https://gateway.example/v1", apiKey: "typed-key")
+            fixture.coordinator.readBack = { value }
+            controller.fetchModelsForTesting()
+            XCTAssertTrue(fixture.loader.calls.isEmpty)
+            XCTAssertTrue(controller.statusTextForTesting.contains("API Key"))
+            XCTAssertFalse(controller.statusTextForTesting.contains("typed-key"))
+            XCTAssertFalse(controller.statusTextForTesting.contains("unexpected-key"))
+
+            fixture.coordinator.readBack = nil
+            controller.cancelForTesting()
+            XCTAssertEqual(fixture.coordinator.deletedProviderIDs, [id])
+            XCTAssertNil(try fixture.coordinator.readAPIKey(for: id))
+        }
+    }
+
+    func testCatalogErrorWrapsWithinAddSheetAndClearsAfterRetry() throws {
+        let fixture = makeFixture()
+        let controller = fixture.controller
+        let window = NSWindow(contentViewController: controller)
+        window.styleMask = [.titled]
+        defer { window.close() }
+        controller.setDraft(name: "Demo", baseURL: "https://gateway.example/v1", apiKey: "dummy-value")
+        let status = try XCTUnwrap(
+            controller.view.firstSubview(withIdentifier: "Stacio.Settings.addAIProvider.status") as? NSTextField
+        )
+        window.layoutIfNeeded()
+        let initialSize = window.frame.size
+        let initialHeight = status.frame.height
+        let requestID = String(repeating: "R", count: 300)
+        fixture.loader.result = .failure(AIAssistantProviderError.apiError(
+            statusCode: 401, message: "无效的令牌 dummy-value (request id: \(requestID))"
+        ))
+        controller.fetchModelsForTesting()
+        window.layoutIfNeeded()
+        XCTAssertEqual(window.frame.size, initialSize)
+        XCTAssertGreaterThan(status.frame.height, initialHeight)
+        XCTAssertTrue(status.stringValue.contains("已保存的 API Key"))
+        XCTAssertTrue(status.toolTip?.contains(requestID) == true)
+        XCTAssertFalse(status.stringValue.contains("dummy-value"))
+        XCTAssertFalse(status.toolTip?.contains("dummy-value") == true)
+
+        let field = try XCTUnwrap(
+            controller.view.firstSubview(withIdentifier: "Stacio.Settings.addAIProvider.apiKey") as? NSSecureTextField
+        )
+        field.stringValue = "replacement-value"
+        controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        XCTAssertFalse(status.toolTip?.contains(requestID) == true)
+
+        fixture.loader.result = .success(["demo"])
+        controller.fetchModelsForTesting()
+        window.layoutIfNeeded()
+        XCTAssertEqual(window.frame.size, initialSize)
+        XCTAssertEqual(status.frame.height, initialHeight)
+        XCTAssertFalse(status.toolTip?.contains(requestID) == true)
+    }
+
     func testEmptyFetchResponseIsFailureAndMarksPreviouslyFetchedModelsStale() {
         let fixture = makeFixture()
         fixture.loader.results = [
@@ -842,6 +904,7 @@ private struct AddProviderFixture {
 }
 
 private final class AddProviderCoordinator: AIProviderMutationCoordinating {
+    var readBack: (() -> String?)?
     private(set) var savedProviders: [AIProviderConfiguration] = []
     private(set) var apiKeyUpdates: [AIProviderAPIKeyUpdate] = []
     private var apiKeys: [UUID: String] = [:]
@@ -880,7 +943,8 @@ private final class AddProviderCoordinator: AIProviderMutationCoordinating {
     }
 
     func readAPIKey(for providerID: UUID) throws -> String? {
-        apiKeys[providerID]
+        if let readBack { return readBack() }
+        return apiKeys[providerID]
     }
 }
 

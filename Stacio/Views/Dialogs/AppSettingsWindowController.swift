@@ -329,6 +329,8 @@ private enum AppSettingsLayout {
     static let settingsListContentWidth: CGFloat = groupWidth - (settingsListHorizontalInset * 2)
     static let settingsListSeparatorInset: CGFloat = 14
     static let labelColumnWidth: CGFloat = 218
+    static let controlRowSpacing: CGFloat = 12
+    static let controlRowAvailableWidth = settingsListContentWidth - labelColumnWidth - 2 * controlRowSpacing
     static let controlColumnWidth: CGFloat = 448
     static let formColumnSpacing: CGFloat = 16
     static let preferenceRowControlSpacing: CGFloat = 16
@@ -3312,20 +3314,20 @@ private final class AppSettingsViewController: NSViewController, NSTextFieldDele
         actions.spacing = 6
         actions.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            actions.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlColumnWidth),
-            selectorRow.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlColumnWidth),
+            actions.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlRowAvailableWidth),
+            selectorRow.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlRowAvailableWidth),
             credentialCenterListPopup.heightAnchor.constraint(equalToConstant: 34),
             credentialCenterRefreshButton.widthAnchor.constraint(equalToConstant: 32),
             credentialCenterRefreshButton.heightAnchor.constraint(equalToConstant: 32),
             credentialCenterDeleteButton.widthAnchor.constraint(equalToConstant: 32),
             credentialCenterDeleteButton.heightAnchor.constraint(equalToConstant: 32),
-            credentialCenterNewLabelField.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlColumnWidth),
-            credentialCenterNewAccountField.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlColumnWidth),
-            credentialCenterNewSecretField.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlColumnWidth),
+            credentialCenterNewLabelField.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlRowAvailableWidth),
+            credentialCenterNewAccountField.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlRowAvailableWidth),
+            credentialCenterNewSecretField.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlRowAvailableWidth),
             credentialCenterAddPasswordButton.heightAnchor.constraint(equalToConstant: 30),
             credentialCenterAddPrivateKeyPassphraseButton.heightAnchor.constraint(equalToConstant: 30),
             credentialCenterAddTokenButton.heightAnchor.constraint(equalToConstant: 30),
-            credentialCenterSummaryLabel.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlColumnWidth)
+            credentialCenterSummaryLabel.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlRowAvailableWidth)
         ])
 
         let newCredentialForm = makeForm(rows: [
@@ -3343,7 +3345,7 @@ private final class AppSettingsViewController: NSViewController, NSTextFieldDele
         createRow.distribution = .fillEqually
         createRow.spacing = 8
         createRow.translatesAutoresizingMaskIntoConstraints = false
-        createRow.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlColumnWidth).isActive = true
+        createRow.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlRowAvailableWidth).isActive = true
 
         return makeSettingsGroup(
             title: L10n.Settings.credentialCenterGroupTitle,
@@ -4048,7 +4050,7 @@ private final class AppSettingsViewController: NSViewController, NSTextFieldDele
         let row = NSStackView(views: [label, spacer, control])
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 12
+        row.spacing = AppSettingsLayout.controlRowSpacing
         row.translatesAutoresizingMaskIntoConstraints = false
         row.setAccessibilityIdentifier(rowIdentifier)
         NSLayoutConstraint.activate([
@@ -4498,7 +4500,7 @@ private final class AppSettingsViewController: NSViewController, NSTextFieldDele
             terminalCommandSuggestionHistoryMinLengthField.heightAnchor.constraint(equalToConstant: AppSettingsLayout.settingsTextFieldHeight),
             terminalCommandSuggestionHistoryMaxLengthField.widthAnchor.constraint(equalToConstant: AppSettingsLayout.compactFieldWidth),
             terminalCommandSuggestionHistoryMaxLengthField.heightAnchor.constraint(equalToConstant: AppSettingsLayout.settingsTextFieldHeight),
-            terminalCommandSuggestionWordSeparatorsField.widthAnchor.constraint(equalToConstant: AppSettingsLayout.settingsListContentWidth - AppSettingsLayout.labelColumnWidth - 24),
+            terminalCommandSuggestionWordSeparatorsField.widthAnchor.constraint(equalToConstant: AppSettingsLayout.controlRowAvailableWidth),
             terminalCommandSuggestionWordSeparatorsField.heightAnchor.constraint(equalToConstant: AppSettingsLayout.settingsTextFieldHeight),
             terminalDuplicateSessionCommandDelayMillisecondsField.widthAnchor.constraint(equalToConstant: AppSettingsLayout.compactFieldWidth),
             terminalDuplicateSessionCommandDelayMillisecondsField.heightAnchor.constraint(equalToConstant: AppSettingsLayout.settingsTextFieldHeight),
