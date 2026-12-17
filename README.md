@@ -8,7 +8,7 @@
 
 Terminal · SCP/SFTP · Remote Files · SSH Tunnels · Device Metrics · AI Agent
 
-[![Version](https://img.shields.io/badge/version-0.15.3%20Stable-2dd4bf)](https://www.stacio.cn/)
+[![Version](https://img.shields.io/badge/version-0.15.4%20Stable-2dd4bf)](https://www.stacio.cn/)
 [![macOS](https://img.shields.io/badge/macOS-14%2B-000000)](https://www.stacio.cn/)
 [![License](https://img.shields.io/badge/license-Source%20Available%20NC-blue)](LICENSE)
 [![Swift](https://img.shields.io/badge/Swift-5-F05138)](https://www.swift.org/)
@@ -106,9 +106,32 @@ Terminal · SCP/SFTP · Remote Files · SSH Tunnels · Device Metrics · AI Agen
 - **Custom alerts**: Threshold-based notifications
 - **System overview**: Hostname, OS, kernel, uptime, network interfaces
 
+### Remote Desktop (0.15.4)
+
+- **RDP over SSH gateway**: Connect to remote Windows desktops through a saved SSH tunnel; choose Direct or via SSH Gateway in session settings.
+- **Per-tab certificate verification**: Untrusted certificates show their SHA-256 fingerprint and can be trusted for the current tab only; USB redirection is not offered when verification is ignored.
+- **USB redirection**: Share selected local USB devices with the remote Windows host (unique serial required, up to32 devices), without reconnecting when the selection changes.
+- **Shared folders & file paste**: Map local folders into the remote desktop and paste local files into it.
+- **Display**: Retina resolution, resolution/quality controls, native cursor in fullscreen following the display refresh rate, and VNC frame rate up to240 fps.
+- **Clear failure hints**: Timeouts, certificate, SSH gateway, and target port errors are translated into actionable messages, with a connecting state until the first frame.
+
+### SSHFS Directory Mounts (0.15.4)
+
+- Mount remote directories on your Mac or Mac directories on a remote host, in both directions.
+- Optional read-only mode and automatic reconnect; mount points are checked to be empty directories with correct ownership, and unmount removes only its own mounts.
+- Requires macFUSE and SSHFS on the Mac and SFTP/sshfs on the remote host as appropriate.
+
+### Tunnels & Session Tools (0.15.4)
+
+- **Global tunnel list**: Shows listening endpoints, target endpoints, status, connection details, and source sessions, with copy-local-address support.
+- **Local port checks**: Detect occupied local ports before starting a tunnel and show a clear hint instead of connecting to another program.
+- **XTerminal import**: Import sessions from XTerminal clipboard text; fixed missing source icons in the import menu on macOS27.
+- **Session settings**: Draft fields are preserved when switching protocols; session settings open scrolled to the top.
+
 ### AI Agent
 
 - **Rewritten assistant (0.15.3)**: Single-column session panel with a collapsible rail and a draggable width that is remembered.
+- **Long-task budgets (0.15.4)**: When tool turns pile up or context fills, the assistant summarizes gathered results and stops calling tools instead of losing earlier evidence; in full-access mode routine operations run automatically while complex or high-risk commands still need approval. Saved sessions can be connected from chat by name, address, or ID without giving the assistant a password, and long conversations page older messages on demand.
 - **Three permission levels**: confirm every command, smart approval for recognized read-only commands, or full access behind an explicit risk gate.
 - **Approval cards**: Show the command and its purpose, grant per command, and expire after ten minutes instead of locking the composer.
 - **Real terminal execution**: Commands run in the bound terminal and are judged by the real exit code, never by an echoed command line.
@@ -130,6 +153,14 @@ Terminal · SCP/SFTP · Remote Files · SSH Tunnels · Device Metrics · AI Agen
 - **Breakpoint resume**: SCP/SFTP transfers resume after interruption with atomic checkpoint metadata and rollback on failure.
 - **Accurate progress**: Real transfer rates (a previous build could report absurd values such as12732 MB/s) and no delay on large files.
 - **Verified overwrite**: Existing remote files are checksum-verified before being replaced, and mismatches are reported instead of silently overwritten.
+
+### Terminal & Settings Fixes (0.15.4)
+
+- **Prompt redraw**: Fixed misaligned newline redraw and leftover characters after SSH login initialization.
+- **Line number gutter**: Stable in fullscreen editors (vi/vim) without drifting, with the current cursor line highlighted in the theme accent color; editor state survives font-size changes.
+- **Path completion**: Tab refreshes the current directory with a shorter cache lifetime so stale lists are avoided.
+- **Title bar**: Double-clicking empty title-bar space follows the system zoom setting.
+- **Packaging**: Fixed Mach-O symbol-table alignment issues from newer linkers and moved the installer to a release-built Rust Core.
 
 ### Professional
 
@@ -171,14 +202,14 @@ Each platform uses its native UI (macOS: Swift/AppKit, Windows: WinUI 3, Linux: 
 
 | Platform | Status | Tech Stack |
 |----------|--------|------------|
-| macOS | Available now (0.15.3) | Swift + AppKit + Rust Core |
+| macOS | Available now (0.15.4) | Swift + AppKit + Rust Core |
 | Windows | In development | WinUI 3 / .NET 8 + Rust Core |
 | Linux | Architecture baseline ready | GTK4 / libadwaita + Rust Core |
 | Domestic OS | Planned | UOS · Deepin · Kylin · openEuler · HarmonyOS |
 
 ## Quick Facts
 
-- **Current Version:** Stacio0.15.3 Stable (Build889)
+- **Current Version:** Stacio0.15.4 Stable (Build914)
 - **System Requirements:** macOS 14 or later
 - **Installer:** Separate downloads for Apple Silicon and Intel Macs
 - **First Launch:** Installer is not yet notarized. If macOS blocks first launch, right-click `Stacio.app` in Finder → Open
